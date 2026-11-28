@@ -67,6 +67,7 @@ const householdEater: HouseholdEater = {
   userId: 1,
   defaultDietTypes: ["Vegetarian"],
   hardRestrictions: [],
+  category: "unspecified",
 };
 
 // ─── Helper: simulate adaptation input builder ────────────────────────────────

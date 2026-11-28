@@ -3901,6 +3901,24 @@ const MIGRATIONS: Migration[] = [
     ],
   },
 
+  {
+    id: "2026-11-28_household_eaters_age_categorization",
+    statements: [
+      // Decision record: docs/investigations/house/MEMBER_CATEGORY_DATA_OWNER_PROPOSAL_20261121.md.
+      // At most one of date_of_birth/age_years may be set — enforced here and again in
+      // storage.ts. manual_category is the hand-set fallback when neither is given.
+      `ALTER TABLE household_eaters ADD COLUMN IF NOT EXISTS date_of_birth DATE`,
+      `ALTER TABLE household_eaters ADD COLUMN IF NOT EXISTS age_years INTEGER`,
+      `ALTER TABLE household_eaters ADD COLUMN IF NOT EXISTS manual_category TEXT`,
+      `ALTER TABLE household_eaters DROP CONSTRAINT IF EXISTS household_eaters_age_one_of`,
+      `ALTER TABLE household_eaters ADD CONSTRAINT household_eaters_age_one_of
+         CHECK (date_of_birth IS NULL OR age_years IS NULL)`,
+      `ALTER TABLE household_eaters DROP CONSTRAINT IF EXISTS household_eaters_manual_category_valid`,
+      `ALTER TABLE household_eaters ADD CONSTRAINT household_eaters_manual_category_valid
+         CHECK (manual_category IS NULL OR manual_category IN ('adult', 'child', 'baby'))`,
+    ],
+  },
+
   // ← Add new migrations here, appended to the end
 ];
 

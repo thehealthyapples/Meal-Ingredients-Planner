@@ -877,6 +877,7 @@ export async function registerRoutes(
 
       const { household, members } = householdData;
       const eaters = await storage.getHouseholdEaters(household.id);
+      const { deriveEaterCategory } = await import("@shared/household-eater.js");
 
       // Map eaters by userId for quick lookup
       const eatersByUserId = new Map();
@@ -898,20 +899,54 @@ export async function registerRoutes(
         return {
           id: member.id,
           userId: member.userId,
+          eaterId: eater?.id ?? null,
           displayName,
           role: member.role,
           relationshipLabel: member.relationshipLabel || null,
           dietTypes: eater?.defaultDietTypes || [],
           hardRestrictions: eater?.hardRestrictions || [],
+          dateOfBirth: eater?.dateOfBirth ?? null,
+          ageYears: eater?.ageYears ?? null,
+          manualCategory: eater?.manualCategory ?? null,
+          category: deriveEaterCategory({
+            dateOfBirth: eater?.dateOfBirth ?? null,
+            ageYears: eater?.ageYears ?? null,
+            manualCategory: (eater?.manualCategory ?? null) as "adult" | "child" | "baby" | null,
+          }),
         };
       });
 
       const members_resolved = await Promise.all(enrichedMembers);
 
+      // 2026-11-28 — no-account eaters (e.g. children with no login) were never
+      // represented here before: this GET only ever enriched account-linked
+      // members. Append one row per no-account eater so they appear in the
+      // Household page at all, not just in planner/diet-restriction flows.
+      const noAccountEaters = eaters
+        .filter(eater => eater.userId == null)
+        .map(eater => ({
+          id: null,
+          userId: null,
+          eaterId: eater.id,
+          displayName: eater.displayName,
+          role: "no-account",
+          relationshipLabel: null,
+          dietTypes: eater.defaultDietTypes || [],
+          hardRestrictions: eater.hardRestrictions || [],
+          dateOfBirth: eater.dateOfBirth ?? null,
+          ageYears: eater.ageYears ?? null,
+          manualCategory: eater.manualCategory ?? null,
+          category: deriveEaterCategory({
+            dateOfBirth: eater.dateOfBirth ?? null,
+            ageYears: eater.ageYears ?? null,
+            manualCategory: (eater.manualCategory ?? null) as "adult" | "child" | "baby" | null,
+          }),
+        }));
+
       res.json({
         id: household.id,
         name: household.name,
-        members: members_resolved,
+        members: [...members_resolved, ...noAccountEaters],
       });
     } catch (err) {
       console.error("Error fetching household:", err);
@@ -10514,7 +10549,21 @@ Example output: [{"productName":"Chicken breast","quantity":null,"unit":null},{"
         defaultDietTypes: z.array(z.string()).optional(),
         // SURF1B2 — a child's eater row is the canonical owner of their allergens.
         hardRestrictions: hardRestrictionsSchema.optional(),
+        // Household-member-age categorization — gated behind its own consent, below.
+        dateOfBirth: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).nullable().optional(),
+        ageYears: z.number().int().min(0).max(130).nullable().optional(),
+        manualCategory: z.enum(["adult", "child", "baby"]).nullable().optional(),
+      }).refine(d => !(d.dateOfBirth != null && d.ageYears != null), {
+        message: "Provide at most one of dateOfBirth or ageYears, not both",
       }).parse(req.body);
+
+      if (parsed.dateOfBirth !== undefined || parsed.ageYears !== undefined || parsed.manualCategory !== undefined) {
+        const { hasHouseholdMemberAgeConsent } = await import("./privacy/household-member-age-consent.js");
+        if (!(await hasHouseholdMemberAgeConsent(req.user!.id))) {
+          return res.status(403).json({ message: "household-member-age consent required" });
+        }
+      }
+
       const row = await storage.createHouseholdEater(householdId, parsed);
       const { dbEaterToHouseholdEater } = await import("@shared/household-eater.js");
       res.status(201).json(dbEaterToHouseholdEater(row));
@@ -10543,7 +10592,20 @@ Example output: [{"productName":"Chicken breast","quantity":null,"unit":null},{"
         displayName: z.string().min(1).max(100).optional(),
         defaultDietTypes: z.array(z.string()).optional(),
         hardRestrictions: hardRestrictionsSchema.optional(),   // SURF1B2
+        // Household-member-age categorization — gated behind its own consent, below.
+        dateOfBirth: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).nullable().optional(),
+        ageYears: z.number().int().min(0).max(130).nullable().optional(),
+        manualCategory: z.enum(["adult", "child", "baby"]).nullable().optional(),
+      }).refine(d => !(d.dateOfBirth != null && d.ageYears != null), {
+        message: "Provide at most one of dateOfBirth or ageYears, not both",
       }).parse(req.body);
+
+      if (parsed.dateOfBirth !== undefined || parsed.ageYears !== undefined || parsed.manualCategory !== undefined) {
+        const { hasHouseholdMemberAgeConsent } = await import("./privacy/household-member-age-consent.js");
+        if (!(await hasHouseholdMemberAgeConsent(req.user!.id))) {
+          return res.status(403).json({ message: "household-member-age consent required" });
+        }
+      }
 
       const row = await storage.updateHouseholdEater(eaterId, parsed);
       if (!row) return res.status(404).json({ message: "Eater not found" });

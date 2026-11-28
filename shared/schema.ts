@@ -1,4 +1,4 @@
-import { pgTable, text, serial, integer, real, boolean, unique, uniqueIndex, timestamp, varchar, index, jsonb } from "drizzle-orm/pg-core";
+import { pgTable, text, serial, integer, real, boolean, unique, uniqueIndex, timestamp, varchar, index, jsonb, date } from "drizzle-orm/pg-core";
 import type { AdaptationResult, HouseholdSafeForSnapshot } from "./meal-adaptation";
 import type { KnowledgeSourceRef } from "./knowledge/evidence";
 import type { GuestEater } from "./household-eater";
@@ -1289,6 +1289,17 @@ export const householdEaters = pgTable("household_eaters", {
     reportedByUserId: number;
     reportedAt: string;
   }>>().notNull().default(sql`'[]'::jsonb`),
+  /**
+   * Household-member-age categorization (decision record, docs/investigations/house/
+   * MEMBER_CATEGORY_DATA_OWNER_PROPOSAL_20261121.md, 2026-11-28). At most one of
+   * dateOfBirth/ageYears may be set — enforced in storage.ts and by a DB CHECK
+   * constraint (see server/migrations/runner.ts). Gated behind the
+   * "household-member-age" consent type; never projected to AI/intelligence.
+   */
+  dateOfBirth: date("date_of_birth"),
+  ageYears: integer("age_years"),
+  /** Hand-set fallback label when neither dateOfBirth nor ageYears is given. */
+  manualCategory: text("manual_category"),
 }, (table) => [
   // CONV1 P4 (WRITE-3): one eater row per account per household. Without this,
   // concurrent creation could duplicate a person. Account-less eaters (userId NULL)

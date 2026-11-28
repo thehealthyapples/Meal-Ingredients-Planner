@@ -304,8 +304,8 @@ export interface IStorage {
   clearReportedHealthContextForHouseholdMember(userId: number): Promise<void>;
   updatePersonDiet(userId: number, data: { dietPattern?: string | null; hardRestrictions?: string[] }): Promise<void>;
   getHouseholdEaters(householdId: number): Promise<HouseholdEaterRow[]>;
-  createHouseholdEater(householdId: number, data: { displayName: string; userId?: number; defaultDietTypes?: string[]; hardRestrictions?: string[] }): Promise<HouseholdEaterRow>;
-  updateHouseholdEater(eaterId: number, data: { displayName?: string; defaultDietTypes?: string[]; hardRestrictions?: string[] }): Promise<HouseholdEaterRow | undefined>;
+  createHouseholdEater(householdId: number, data: { displayName: string; userId?: number; defaultDietTypes?: string[]; hardRestrictions?: string[]; dateOfBirth?: string | null; ageYears?: number | null; manualCategory?: string | null }): Promise<HouseholdEaterRow>;
+  updateHouseholdEater(eaterId: number, data: { displayName?: string; defaultDietTypes?: string[]; hardRestrictions?: string[]; dateOfBirth?: string | null; ageYears?: number | null; manualCategory?: string | null }): Promise<HouseholdEaterRow | undefined>;
   getPlannerEntryEaters(entryId: number): Promise<HouseholdEaterRow[]>;
   setPlannerEntryEaters(entryId: number, eaterIds: number[]): Promise<void>;
   // Week eater overrides (Phase 4)
@@ -3574,24 +3574,34 @@ export class DatabaseStorage implements IStorage {
 
   async createHouseholdEater(
     householdId: number,
-    data: { displayName: string; userId?: number; defaultDietTypes?: string[]; hardRestrictions?: string[] },
+    data: { displayName: string; userId?: number; defaultDietTypes?: string[]; hardRestrictions?: string[]; dateOfBirth?: string | null; ageYears?: number | null; manualCategory?: string | null },
   ): Promise<HouseholdEaterRow> {
+    // At most one of dateOfBirth/ageYears — dateOfBirth wins if both given.
+    const dateOfBirth = data.dateOfBirth ?? null;
+    const ageYears = dateOfBirth ? null : (data.ageYears ?? null);
     const [row] = await db.insert(householdEaters).values({
       householdId,
       displayName: data.displayName,
       userId: data.userId ?? null,
       defaultDietTypes: data.defaultDietTypes ?? [],
       hardRestrictions: data.hardRestrictions ?? [],
+      dateOfBirth,
+      ageYears,
+      manualCategory: data.manualCategory ?? null,
     }).returning();
     return row;
   }
 
-  async updateHouseholdEater(eaterId: number, data: { displayName?: string; defaultDietTypes?: string[]; hardRestrictions?: string[] }): Promise<HouseholdEaterRow | undefined> {
+  async updateHouseholdEater(eaterId: number, data: { displayName?: string; defaultDietTypes?: string[]; hardRestrictions?: string[]; dateOfBirth?: string | null; ageYears?: number | null; manualCategory?: string | null }): Promise<HouseholdEaterRow | undefined> {
     const [row] = await db.update(householdEaters)
       .set({
         ...(data.displayName !== undefined ? { displayName: data.displayName } : {}),
         ...(data.defaultDietTypes !== undefined ? { defaultDietTypes: data.defaultDietTypes } : {}),
         ...(data.hardRestrictions !== undefined ? { hardRestrictions: data.hardRestrictions } : {}),
+        // Setting one of dateOfBirth/ageYears clears the other — at most one is ever stored.
+        ...(data.dateOfBirth !== undefined ? { dateOfBirth: data.dateOfBirth, ageYears: null } : {}),
+        ...(data.ageYears !== undefined && data.dateOfBirth === undefined ? { ageYears: data.ageYears, dateOfBirth: null } : {}),
+        ...(data.manualCategory !== undefined ? { manualCategory: data.manualCategory } : {}),
       })
       .where(eq(householdEaters.id, eaterId))
       .returning();

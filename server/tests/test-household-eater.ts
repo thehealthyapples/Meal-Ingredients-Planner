@@ -40,6 +40,7 @@ const adultUser: HouseholdEater = {
   userId: 42,
   defaultDietTypes: ["Vegan"],
   hardRestrictions: ["nuts"],
+  category: "unspecified",
 };
 
 const accountlessMember: HouseholdEater = {
@@ -48,6 +49,7 @@ const accountlessMember: HouseholdEater = {
   kind: "no-account",
   defaultDietTypes: ["Vegetarian"],
   hardRestrictions: ["Gluten-Free", "dairy"],
+  category: "unspecified",
 };
 
 const noPreferences: HouseholdEater = {
@@ -57,6 +59,7 @@ const noPreferences: HouseholdEater = {
   userId: 99,
   defaultDietTypes: [],
   hardRestrictions: [],
+  category: "unspecified",
 };
 
 // ─── Tests ────────────────────────────────────────────────────────────────────

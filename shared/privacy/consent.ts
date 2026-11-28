@@ -48,6 +48,7 @@ export const CONSENT_TYPES = [
   "terms-of-service",
   "privacy-policy",
   "health-data-processing",
+  "household-member-age",
 ] as const;
 
 export type ConsentType = (typeof CONSENT_TYPES)[number];
@@ -114,6 +115,18 @@ export const CONSENT_DEFINITIONS: Readonly<Record<ConsentType, ConsentDefinition
     lawfulBasis: "Article 9(2)(a) — explicit consent for special category data",
     withdrawalConsequence:
       "We erase the reported health information on your own profile and dependent-child health entries you reported. Companion stops using those details for you. Another adult's private profile information is not removed.",
+  },
+  "household-member-age": {
+    type: "household-member-age",
+    prompt:
+      "I consent to recording a date of birth or age for people in my household, so the Household page can group them as Adults, Children or Babies",
+    why:
+      "This is a household-declared planning label, not a verified age. It is visible to every active household member, used only for Household display and meal-planning portions, and is never sent to Companion or any other intelligence feature.",
+    document: null,
+    required: false,
+    lawfulBasis: "Article 6(1)(a) — consent",
+    withdrawalConsequence:
+      "The age/date-of-birth input is hidden again. Values already stored are not deleted by withdrawing consent — delete them per-person from the Household page, or erase your account to remove them with everything else.",
   },
 };
 
