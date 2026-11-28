@@ -3979,7 +3979,25 @@ const KEYWORD_FALLBACKS: KeywordFallback[] = [
     confidence: 0.55,
   },
   {
-    pattern: /\b(?:household|family\s+members?|housemates?|everyone\s+in)\b/i,
+    // COMP-DET1 (2026-11-29) — "household" DELIBERATELY removed from this
+    // alternation, same bug/fix as the shopping-list and pantry removals
+    // above. "household" is a common QUALIFIER inside otherwise single-
+    // capability questions ("can my household eat brisket?", "is this safe
+    // for my household?") — the dedicated compound/specific matchers that
+    // genuinely answer a household-primary question already return
+    // `capability: "household"` at 0.84+ confidence, so removing the bare
+    // word from this 0.60 catch-all loses no real coverage. Leaving it in
+    // added a spurious second resolved intent to every such question,
+    // pushing `routedQueried.length` to 2 and skipping the precise
+    // handler-computed `deterministicAnswer` short-circuit in favour of
+    // full LLM generation — live-caught: "can my household eat brisket?"
+    // got "conflicts with your household's vegetarian restriction, which
+    // applies to everyone at the table" (wrong — only one member is
+    // vegetarian) instead of the handler's own correct, per-member answer.
+    // family members?/housemates?/everyone in stay — none of those appear
+    // as a stray qualifier inside an unrelated single-capability question
+    // the way the bare word "household" does.
+    pattern: /\b(?:family\s+members?|housemates?|everyone\s+in)\b/i,
     capability: "household",
     parameters: { scope: "household" },
     confidence: 0.60,
