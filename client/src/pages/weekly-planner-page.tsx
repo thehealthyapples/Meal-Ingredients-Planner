@@ -1728,9 +1728,9 @@ export default function WeeklyPlannerPage() {
   const confirmPlanShopping = (selections: PlanShoppingSelection[]) => {
     addToBasketMutation.mutate(selections, { onSuccess: () => setPlanShoppingReviewOpen(false) });
   };
-  const openFreezerConfirmation = (meal: Meal) => {
+  const openFreezerConfirmation = (meal: Meal, prefillServings?: number) => {
     setFreezerCandidate(meal);
-    setFrozenServings("");
+    setFrozenServings(prefillServings && prefillServings > 0 ? String(prefillServings) : "");
   };
 
   // HOUSE2: the Planner had a loading branch (PX1-W4.8) and a failed-load branch
@@ -3179,6 +3179,10 @@ export default function WeeklyPlannerPage() {
         consumedProposalId={consumedProposalId}
         onSharePlan={() => setSharePlanOpen(true)}
         shoppingHandoff={shoppingHandoff}
+        onRecordFreezer={(mealId, toFreeze) => {
+          const meal = mealById.get(mealId);
+          if (meal) openFreezerConfirmation(meal, toFreeze);
+        }}
         basketMealsCount={basketMealIds.length}
         buildInitialTitle={resolveSession?.mealName ?? undefined}
         onBuildCreated={(mealId) => {

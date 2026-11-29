@@ -3,7 +3,7 @@ import { useLocation } from "wouter";
 import { useQueryClient } from "@tanstack/react-query";
 import { subscribeStagingBus } from "@/lib/planner-staging-bus";
 import { AlertTriangle, Camera, Upload, X, Loader2, ScanLine, Sparkles, DollarSign, Shield, Fish, Beef, Salad, LayoutGrid, Plus, Calendar, CalendarDays, ScanSearch, Settings, Baby, PersonStanding, Wine, Search, Wand2, BookOpen, ChevronLeft, ChevronDown, ChefHat, CheckCircle2, ClipboardList, Lightbulb, Coffee, Sun, Moon, Cookie, GripVertical, Globe, Copy, Share2, Microscope, ShoppingCart, Snowflake, PackageCheck } from "lucide-react";
-import type { ShoppingHandoffData, FreezerDeduction } from "@/hooks/use-planner-operations";
+import type { ShoppingHandoffData, FreezerDeduction, FreezerTarget } from "@/hooks/use-planner-operations";
 import { PlannerAnalyserContent } from "@/components/PlannerAnalyserContent";
 import { useToast } from "@/hooks/use-toast";
 import { DraggableProposalCard } from "@/components/PlannerDragDrop";
@@ -105,6 +105,9 @@ interface PlannerAssistantPanelProps {
   onSharePlan?: () => void;
   /** Phase 3: post-generation shopping handoff data */
   shoppingHandoff?: ShoppingHandoffData | null;
+  /** P3 — open the freezer-recording dialog pre-filled with this meal's toFreeze
+   *  target, instead of the household retyping the number from the review summary. */
+  onRecordFreezer?: (mealId: number, toFreeze: number) => void;
   /** Phase 3: number of distinct meals currently in shopping list (from basketMealIds) */
   basketMealsCount?: number;
   /** Embedded build-a-meal mode: prefill title (e.g. from placeholder resolve context) */
@@ -1467,9 +1470,11 @@ interface ShoppingHandoffPanelProps {
   itemCount: number;
   needsReviewCount: number;
   freezerDeductions: FreezerDeduction[];
+  freezerTargets: FreezerTarget[];
+  onRecordFreezer?: (mealId: number, toFreeze: number) => void;
 }
 
-function ShoppingHandoffPanel({ itemCount, needsReviewCount, freezerDeductions }: ShoppingHandoffPanelProps) {
+function ShoppingHandoffPanel({ itemCount, needsReviewCount, freezerDeductions, freezerTargets, onRecordFreezer }: ShoppingHandoffPanelProps) {
   const [, navigate] = useLocation();
   return (
     <div className="space-y-3" data-testid="panel-shopping-ready">
@@ -1515,6 +1520,35 @@ function ShoppingHandoffPanel({ itemCount, needsReviewCount, freezerDeductions }
             <p className="text-[11px] text-muted-foreground/60 mt-1.5 pl-5">
               Ingredients for these meals removed from shopping
             </p>
+          </div>
+        )}
+
+        {/* P3 — the household said how many extra servings this cook should yield for
+            the freezer (review dialog's "more family meals to freeze"); that number
+            is handed straight to the freezer-recording dialog here instead of asking
+            them to remember and retype it. */}
+        {freezerTargets.length > 0 && (
+          <div className="rounded-lg border border-sky-200/60 dark:border-sky-700/40 bg-sky-50/40 dark:bg-sky-950/10 px-3 py-2.5" data-testid="shopping-handoff-freezer-targets">
+            <div className="flex items-center gap-1.5 mb-1.5">
+              <Snowflake className="h-3.5 w-3.5 shrink-0 text-sky-500" />
+              <p className="text-xs font-medium text-sky-700 dark:text-sky-400">Record for the freezer after cooking</p>
+            </div>
+            <ul className="space-y-1.5">
+              {freezerTargets.map((t) => (
+                <li key={t.mealId} className="flex items-center justify-between gap-2 text-xs">
+                  <span className="text-muted-foreground leading-snug min-w-0 truncate">
+                    {t.mealName} — {t.toFreeze} serving{t.toFreeze === 1 ? "" : "s"}
+                  </span>
+                  <button
+                    onClick={() => onRecordFreezer?.(t.mealId, t.toFreeze)}
+                    className="shrink-0 rounded-md border border-sky-300/60 dark:border-sky-700/60 px-2 py-1 text-[11px] font-medium text-sky-700 dark:text-sky-400 hover:bg-sky-100/60 dark:hover:bg-sky-900/30 transition-colors"
+                    data-testid={`button-record-freezer-${t.mealId}`}
+                  >
+                    Record {t.toFreeze}
+                  </button>
+                </li>
+              ))}
+            </ul>
           </div>
         )}
       </div>
@@ -1615,6 +1649,7 @@ export function PlannerAssistantPanel({
   freezerMeals = [],
   onSharePlan,
   shoppingHandoff,
+  onRecordFreezer,
   basketMealsCount = 0,
   buildInitialTitle,
   onBuildCreated,
@@ -1747,6 +1782,8 @@ export function PlannerAssistantPanel({
           itemCount={shoppingHandoff.itemCount}
           needsReviewCount={shoppingHandoff.needsReviewCount}
           freezerDeductions={shoppingHandoff.freezerDeductions}
+          freezerTargets={shoppingHandoff.freezerTargets}
+          onRecordFreezer={onRecordFreezer}
         />
       )}
       {mode === "templates" && (

@@ -7,6 +7,7 @@ import type { FullWeek, FullDay } from "@/lib/planner-types";
 import type { PlannerEntry } from "@shared/schema";
 import type { EntryTarget } from "@/components/PlannerMealPickerPanel";
 import { invalidateMealLibrary } from "@/hooks/use-meals";
+import type { PlanShoppingSelection } from "@/lib/plan-to-shopping-review-model";
 
 export interface FreezerDeduction {
   mealId: number;
@@ -15,10 +16,24 @@ export interface FreezerDeduction {
   portionsDeducted: number;
 }
 
+/**
+ * 2026-11-27 (P3) — the household told the review dialog how many servings of this
+ * meal's cook are destined for the freezer (toFreeze), separate from what's deducted
+ * FROM existing frozen stock (FreezerDeduction, above). Aggregated by mealId in case
+ * the same meal was planned on more than one day this batch — one freezer-recording
+ * prompt per meal, not one per planner entry.
+ */
+export interface FreezerTarget {
+  mealId: number;
+  mealName: string;
+  toFreeze: number;
+}
+
 export interface ShoppingHandoffData {
   itemCount: number;
   needsReviewCount: number;
   freezerDeductions: FreezerDeduction[];
+  freezerTargets: FreezerTarget[];
 }
 
 // Minimal duplicates of page-level slot helpers — kept local to avoid a shared-utils file
@@ -312,7 +327,7 @@ export function usePlannerOperations({
   });
 
   const addToBasketMutation = useMutation({
-    mutationFn: async (mealSelections: { mealId: number; count: number }[]) => {
+    mutationFn: async (mealSelections: PlanShoppingSelection[]) => {
       const res = await apiRequest("POST", api.shoppingList.generateFromMeals.path, { mealSelections });
       return res.json();
     },
@@ -328,10 +343,23 @@ export function usePlannerOperations({
       const deductions: FreezerDeduction[] = Array.isArray(data) ? [] : (data?.freezerDeductions ?? []);
       const needsReviewCount = items.filter(i => i.needsReview).length;
 
+      // P3 — toFreeze is computed client-side only (in the review dialog), never sent
+      // back by the server, so it's aggregated from the ORIGINAL selections here, not
+      // from `data`. Summed by mealId: the same meal planned on more than one day this
+      // batch should prompt the household to record ONE freezer total, not several.
+      const freezerTargetsByMeal = new Map<number, FreezerTarget>();
+      for (const sel of mealSelections) {
+        if (!sel.toFreeze || sel.toFreeze <= 0) continue;
+        const existing = freezerTargetsByMeal.get(sel.mealId);
+        if (existing) existing.toFreeze += sel.toFreeze;
+        else freezerTargetsByMeal.set(sel.mealId, { mealId: sel.mealId, mealName: sel.mealName, toFreeze: sel.toFreeze });
+      }
+      const freezerTargets = Array.from(freezerTargetsByMeal.values());
+
       if (onShoppingHandoff && items.length > 0) {
-        onShoppingHandoff({ itemCount: items.length, needsReviewCount, freezerDeductions: deductions });
+        onShoppingHandoff({ itemCount: items.length, needsReviewCount, freezerDeductions: deductions, freezerTargets });
       } else {
-        const totalServings = mealSelections.reduce((sum, s) => sum + s.count, 0);
+        const totalServings = mealSelections.reduce((sum, s) => sum + s.servingsNeeded, 0);
         toast({ title: "Added to basket", description: `${totalServings} meal serving${totalServings !== 1 ? "s" : ""}` });
       }
     },
@@ -343,11 +371,11 @@ export function usePlannerOperations({
   // PX1-W0 (fnd-px-technical-errors-to-household): was printing the raw response body
   // ("500: Internal Server Error") into the freezer toast. Declared copy only now.
   const addToFreezerMutation = useTrackedMutation({
-    mutationFn: async (mealId: number) => {
+    mutationFn: async ({ mealId, servings }: { mealId: number; servings: number }) => {
       // CONV1 P6 / BEH-6: `frozenDate` is NOT sent — the server stamps the
       // household's civil day (HT12). This was the second copy of the client's
       // UTC "today"; both are retired.
-      const res = await apiRequest("POST", "/api/freezer", { mealId, totalPortions: 1, remainingPortions: 1 });
+      const res = await apiRequest("POST", "/api/freezer", { mealId, totalPortions: servings, remainingPortions: servings });
       if (!res.ok) {
         const b = await res.json().catch(() => ({}));
         throw new Error(b.message ?? "Failed to add to freezer");
@@ -448,44 +476,6 @@ export function usePlannerOperations({
     duplicateEntryMutation.mutate({ entryId: entry.id, targetDayId: sortedDays[idx + 1].id });
   };
 
-  const collectMealSelections = (days: FullDay[], mealTypeFilter?: string): { mealId: number; count: number }[] => {
-    const counts = new Map<number, number>();
-    for (const day of days) {
-      for (const entry of day.entries) {
-        if (mealTypeFilter && entry.mealType !== mealTypeFilter) continue;
-        counts.set(entry.mealId, (counts.get(entry.mealId) ?? 0) + 1);
-      }
-    }
-    return Array.from(counts.entries()).map(([mealId, count]) => ({ mealId, count }));
-  };
-
-  const addDayToBasket = (day: FullDay) => {
-    const selections = collectMealSelections([day]);
-    if (selections.length === 0) {
-      toast({ title: "No meals to add for this day" });
-      return;
-    }
-    addToBasketMutation.mutate(selections);
-  };
-
-  const addSlotToBasket = (mealType: string, sortedDays: FullDay[]) => {
-    const selections = collectMealSelections(sortedDays, mealType);
-    if (selections.length === 0) {
-      toast({ title: "No meals in this slot" });
-      return;
-    }
-    addToBasketMutation.mutate(selections);
-  };
-
-  const addAllToBasket = (sortedDays: FullDay[]) => {
-    const selections = collectMealSelections(sortedDays);
-    if (selections.length === 0) {
-      toast({ title: "No meals planned this week" });
-      return;
-    }
-    addToBasketMutation.mutate(selections);
-  };
-
   return {
     upsertEntryMutation,
     addEntryMutation,
@@ -501,9 +491,5 @@ export function usePlannerOperations({
     createPlannerIntent,
     clearEntry,
     handleRepeatTomorrow,
-    collectMealSelections,
-    addDayToBasket,
-    addSlotToBasket,
-    addAllToBasket,
   };
 }
