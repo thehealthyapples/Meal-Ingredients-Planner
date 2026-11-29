@@ -39,7 +39,7 @@ import type { NutritionKnowledgeReadPort, FoodKnowledgeEncyclopediaEntry } from 
 import type { FoodDetailView } from "../../services/nutrition-knowledge-registry.js";
 import type { EvidenceConfidence } from "@shared/knowledge/evidence";
 import { gap } from "./_read-kit.js";
-import { checkFoodCompatibility } from "./nutrition-diet-compatibility.js";
+import { checkFoodCompatibility, resolveHouseholdDietContext, checkFoodCompatibilityWithContext } from "./nutrition-diet-compatibility.js";
 
 // ---------------------------------------------------------------------------
 // Result shapes (read projections — the owner's source-gated, display-safe data)
@@ -159,6 +159,16 @@ export interface NutritionNutrientReadResult {
   readonly foods: readonly { readonly slug: string; readonly name: string }[];
   readonly benefits: readonly { readonly slug: string; readonly name: string }[];
   readonly source: "nutrition-knowledge-registry";
+  /** 2026-11-29 (live-caught) — "what are the 5 foods highest in protein" resolves
+   *  here with `foods` already populated, but without a `deterministicAnswer` this
+   *  always went through full LLM generation, which sometimes refused outright
+   *  ("I can't identify the five highest... the data doesn't include amounts") —
+   *  true (THA records no per-food gram amount, only a this-food-contains-this-
+   *  nutrient fact), but a flat refusal when real food names ARE on hand is less
+   *  honest than naming them with the caveat attached. This surfaces a capped,
+   *  EXPLICITLY-unranked sample instead, so "I don't have precise amounts" is a
+   *  caveat on a real answer, not instead of one. */
+  readonly deterministicAnswer?: string;
 }
 
 export interface NutritionBenefitReadResult {
@@ -575,6 +585,7 @@ async function readPreparations(
 async function readNutrient(
   intent: Intent,
   port: NutritionKnowledgeReadPort,
+  userId?: number,
 ): Promise<NutritionNutrientReadResult> {
   const slug = toSlug(intent.parameters?.slug);
   if (!slug) throw gap('Reading a nutrient needs { slug } — the nutrient\'s canonical key.');
@@ -586,14 +597,38 @@ async function readNutrient(
         "The Intelligence Platform will not fabricate nutrient data.",
     );
   }
+  const SPOKEN_FOOD_LIMIT = 5;
+  const foods = detail.foods.map((f) => ({ slug: f.slug, name: f.name }));
+  const base = detail.nutrient.description ?? `${detail.nutrient.name} is recorded in the Nutrition / Knowledge registry.`;
+
+  // Filter the spoken sample to the household's actual diet before naming names —
+  // without this, an unfiltered "first N" sample can recommend foods the household
+  // cannot eat (live-caught: cheese and pork named to a vegetarian, dairy-free
+  // household). Only filters the SAMPLE shown in speech; `foods` itself stays the
+  // complete, unfiltered registry list for any other consumer of this result.
+  const householdContext = await resolveHouseholdDietContext(userId);
+  const candidateFoods = householdContext
+    ? foods.filter((f) => checkFoodCompatibilityWithContext(f.name, householdContext).compatible)
+    : foods;
+  const shownFoods = candidateFoods.slice(0, SPOKEN_FOOD_LIMIT).map((f) => f.name);
+
+  const foodsNote = shownFoods.length > 0
+    ? ` Foods recorded as containing ${detail.nutrient.name}${householdContext ? " that fit your household's diet" : ""}: ${shownFoods.join(", ")}` +
+      `${candidateFoods.length > SPOKEN_FOOD_LIMIT ? ", and others" : ""}. ` +
+      "THA does not record a precise amount per food, so this list is not ranked by how much each food contains."
+    : householdContext && foods.length > 0
+      ? ` THA has foods recorded for ${detail.nutrient.name}, but none are confirmed compatible with your household's diet.`
+      : "";
+
   return {
     scope: "nutrient",
     slug: detail.nutrient.slug,
     name: detail.nutrient.name,
     description: detail.nutrient.description,
-    foods: detail.foods.map((f) => ({ slug: f.slug, name: f.name })),
+    foods,
     benefits: detail.benefits.map((b) => ({ slug: b.slug, name: b.name })),
     source: "nutrition-knowledge-registry",
+    deterministicAnswer: `${base}${foodsNote}`,
   };
 }
 
@@ -649,7 +684,7 @@ async function handleRead(intent: Intent, port: NutritionKnowledgeReadPort, user
     case "food":
       return readFood(intent, port, userId);
     case "nutrient":
-      return readNutrient(intent, port);
+      return readNutrient(intent, port, userId);
     case "benefit":
       return readBenefit(intent, port);
     case "categories":

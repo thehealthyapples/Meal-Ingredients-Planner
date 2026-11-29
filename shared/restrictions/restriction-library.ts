@@ -241,6 +241,37 @@ export const RESTRICTION_DEFINITIONS: RestrictionDefinition[] = [
       'manchego',
       'provolone',
       'wensleydale',
+      // 2026-11-29 (live-caught) — same gap this definition's own header describes
+      // ("the canonical path had never been told what X is"), found again: 24 of
+      // 56 knowledge-base foods tagged category:"dairy" had no entry here at all,
+      // so a Dairy-Free household was told Comté and Raclette had "no known
+      // dietary conflicts". Checked the FULL list of category:"dairy" foods
+      // against this definition to close the gap completely, not just the two
+      // names that happened to surface it.
+      'comte',
+      'raclette',
+      'red leicester',
+      'asiago',
+      'bocconcini',
+      'caerphilly',
+      'cambozola',
+      "cornish yarg",
+      'dolcelatte',
+      'double gloucester',
+      'emmenthal',
+      'fontina',
+      'goat curd',
+      'goat milk',
+      'goats log',
+      'jarlsberg',
+      'labneh',
+      'limburger',
+      'morbier',
+      'reblochon',
+      'scamorza',
+      'st agur',
+      'taleggio',
+      'yorkshire blue',
       // Other dairy products
       'kefir',
       'quark',

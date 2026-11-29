@@ -520,10 +520,42 @@ const NUTRITION_NUTRIENT_MATCHERS: Matcher[] = [
   },
 
   // "what is vitamin C?" / "what are omega-3 fatty acids?" (nutrient guard)
+  //
+  // 2026-11-29 (live-caught) — "what are the 5 highest proteins I can eat" captured
+  // the ENTIRE remainder "the 5 highest proteins I can eat" as the candidate entity.
+  // KNOWN_NUTRIENT_TERMS.test() is an unanchored substring check, so it passed (the
+  // word "protein" occurs somewhere in there), and nutrientRead() slugified the WHOLE
+  // sentence into garbage ("the-5-highest-protein-i-can-eat") instead of recognising
+  // "protein" as the nutrient. This is a genuinely different question — "rank foods by
+  // this nutrient", not "what is this nutrient" — and the dedicated matcher immediately
+  // below exists for exactly that shape. Bailing out here when ranking/quantity language
+  // is present lets that matcher's higher confidence (or, with this guard, its being the
+  // only one that fires at all) win instead of a mangled slug.
   (u) => {
     const m = u.match(/\bwhat\s+(?:is|are)\s+(.+?)[\?.]?\s*$/i);
     if (!m?.[1]) return null;
+    if (/\b(?:highest|lowest|most|least|top|best|richest)\b|^\s*\d+\b/i.test(m[1])) return null;
     return nutrientRead(m[1].trim(), 0.82);
+  },
+
+  // 2026-11-29 (live-caught) — "what are the 5 highest proteins I can eat" / "top 5
+  // foods for protein" / "foods richest in iron". Extracts ONLY the nutrient term via
+  // KNOWN_NUTRIENT_TERMS' own match, never the surrounding ranking/quantity words, and
+  // routes to the same read{scope:"nutrient"} path "what is X" uses above — whose
+  // `foods` list already comes back ordered by notability
+  // (knowledgeFoodNutrients.ranking, ascending = most notable first; see
+  // getFoodsForNutrient in nutrition-knowledge-registry.ts), so "N highest" is already
+  // the list's natural order. No new data or ranking logic needed, just correct
+  // extraction. A specific count ("top 5") is not separately honoured — the handler
+  // returns every ranked food it has; trimming to exactly N is a presentation choice
+  // for composition, not a routing concern. Deliberately narrow to
+  // highest/most/top/richest — "good sources of X" already has its own correctly-
+  // scoped matcher a few lines below (search, not read), and is left untouched.
+  (u) => {
+    if (!/\b(?:highest|most|top|richest)\b/i.test(u)) return null;
+    const match = u.match(KNOWN_NUTRIENT_TERMS);
+    if (!match) return null;
+    return nutrientRead(match[0], 0.83);
   },
 
   // "what does vitamin C do?" / "what does iron do for you?"
