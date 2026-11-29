@@ -681,6 +681,16 @@ export const RESTRICTION_DEFINITIONS: RestrictionDefinition[] = [
       'squid',
       'calamari',
       'octopus',
+      // 2026-11-29 (live-caught, same gap as the Dairy restriction's 2026-11-29
+      // cheese addition) — found by auditing every knowledge-base food tagged
+      // category:"seafood" against this list. Molluscs, same family as mussel/
+      // clam/scallop above, but their own names weren't here.
+      'cockles',
+      'cockle',
+      'whelks',
+      'whelk',
+      'winkles',
+      'winkle',
     ],
     hiddenIngredients: [
       'oyster sauce',
@@ -902,6 +912,14 @@ export const RESTRICTION_DEFINITIONS: RestrictionDefinition[] = [
       'barramundi',
       'lemon sole',
       'dover sole',
+      // 2026-11-29 (live-caught) — found by auditing every knowledge-base food
+      // tagged category:"fish" against this list. ("Fish Bones"/"Fish Head",
+      // filed under category:"offal_or_animal_bone", already matched via the
+      // "fish" alias above — no entry needed for those.)
+      'basa',
+      'red mullet',
+      'skate',
+      'whiting',
       // Products
       'fish sauce',
       'fish stock',
@@ -1091,6 +1109,22 @@ export const RESTRICTION_DEFINITIONS: RestrictionDefinition[] = [
       'chicken fat',
       'duck fat',
       'goose fat',
+      // 2026-11-29 (live-caught) — found by auditing every knowledge-base food
+      // tagged category:"meat_or_game" or "offal_or_animal_bone", plus the
+      // genuinely-poultry names inside the mixed "poultry_or_egg" category
+      // (its eggs correctly do NOT appear here — eggs are a separate
+      // restriction, vegetarian-safe, only vegan-excluded).
+      'bison',
+      'elk',
+      'kangaroo',
+      'ostrich',
+      'guinea fowl',
+      'pigeon',
+      'bone marrow',
+      'ox cheek',
+      'ox heart',
+      'sweetbreads',
+      'sweetbread',
     ],
     hiddenIngredients: [
       // Animal-derived and not obvious from the name.
