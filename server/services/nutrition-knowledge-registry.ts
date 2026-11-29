@@ -46,6 +46,7 @@ import {
   knowledgeNutrients,
   knowledgeHealthBenefits,
   knowledgeFoodNutrients,
+  knowledgeFoodNutrientAmounts,
   knowledgeFoodBenefits,
   knowledgeNutrientBenefits,
   knowledgePreparations,
@@ -123,6 +124,12 @@ export interface FoodNutrientLink {
   reviewedBy: string | null;
   /** Derived from the citations + sign-off above. Never authored. */
   evidenceConfidence: EvidenceConfidence;
+  /** KNOW5E — a gram figure from the dedicated `knowledge_food_nutrient_amounts`
+   *  table, gated by THAT row's own reviewedAt (never the composition edge's).
+   *  Null until a human runs the amount sign-off for this exact (food, nutrient)
+   *  pair — a gram figure and the qualitative claim above are different
+   *  decisions and must not share a sign-off. */
+  numericAmount: string | null;
 }
 
 /** Nutrients a food notably contributes, most prominent first.
@@ -132,18 +139,26 @@ export interface FoodNutrientLink {
  *  Each link reports its own `evidenceConfidence` so a caller can see which
  *  premises are cited and which are still Under Review. */
 export async function getNutrientsForFood(foodSlug: string): Promise<FoodNutrientLink[]> {
-  const links = await db
-    .select()
-    .from(knowledgeFoodNutrients)
-    .where(and(eq(knowledgeFoodNutrients.foodSlug, foodSlug), eq(knowledgeFoodNutrients.isActive, true)))
-    .orderBy(asc(knowledgeFoodNutrients.ranking));
+  const [links, amountRows] = await Promise.all([
+    db
+      .select()
+      .from(knowledgeFoodNutrients)
+      .where(and(eq(knowledgeFoodNutrients.foodSlug, foodSlug), eq(knowledgeFoodNutrients.isActive, true)))
+      .orderBy(asc(knowledgeFoodNutrients.ranking)),
+    db
+      .select()
+      .from(knowledgeFoodNutrientAmounts)
+      .where(and(eq(knowledgeFoodNutrientAmounts.foodSlug, foodSlug), eq(knowledgeFoodNutrientAmounts.isActive, true))),
+  ]);
   if (links.length === 0) return [];
   const nutrients = await listNutrients();
   const bySlug = new Map(nutrients.map((n) => [n.slug, n]));
+  const amountByNutrientSlug = new Map(amountRows.map((a) => [a.nutrientSlug, a]));
   return links
     .map((l) => {
       const nutrient = bySlug.get(l.nutrientSlug);
       if (!nutrient) return null;
+      const amountRow = amountByNutrientSlug.get(l.nutrientSlug);
       return {
         nutrient,
         amount: l.amount,
@@ -154,6 +169,7 @@ export async function getNutrientsForFood(foodSlug: string): Promise<FoodNutrien
         reviewedAt: l.reviewedAt,
         reviewedBy: l.reviewedBy,
         evidenceConfidence: deriveClaimConfidence(l),
+        numericAmount: amountRow?.reviewedAt ? amountRow.amount : null,
       };
     })
     .filter((x): x is FoodNutrientLink => x !== null);
@@ -763,7 +779,20 @@ export async function getFoodDetailView(slug: string): Promise<FoodDetailView | 
     },
     benefits: benefits.map((b) => toBenefitChip(b.benefit)),
     cautions: cautions.map((c) => toCautionChip(c.caution)),
-    nutrients: nutrients.map((n) => ({ slug: n.nutrient.slug, name: n.nutrient.name, amount: n.amount })),
+    // KNOW5E — the gram figure lives ONLY in `knowledge_food_nutrient_amounts`,
+    // a table dedicated to that one decision, gated by its own reviewedAt
+    // (n.numericAmount, already gated in getNutrientsForFood). Deliberately NOT
+    // falling back to the legacy `knowledge_food_nutrients.amount` column here:
+    // that column shares its row (and its reviewedAt) with the unrelated
+    // qualitative "notable source of" claim, so a non-null value there with a
+    // set reviewedAt proves nothing about whether any human ever reviewed it as
+    // a NUMBER — which is exactly the entanglement this table was built to
+    // avoid (Codex review, 2026-11-29: a fallback here would have reopened it).
+    nutrients: nutrients.map((n) => ({
+      slug: n.nutrient.slug,
+      name: n.nutrient.name,
+      amount: n.numericAmount,
+    })),
     preparations,
   };
 }

@@ -1860,6 +1860,50 @@ export const knowledgeFoodCautions = pgTable("knowledge_food_cautions", {
 export const insertKnowledgeFoodSchema = createInsertSchema(knowledgeFoods).omit({ id: true, createdAt: true });
 export const insertKnowledgeNutrientSchema = createInsertSchema(knowledgeNutrients).omit({ id: true, createdAt: true });
 export const insertKnowledgeHealthBenefitSchema = createInsertSchema(knowledgeHealthBenefits).omit({ id: true, createdAt: true });
+// ── Food ↔ Nutrient AMOUNT (KNOW5E, 2026-11-29) ──────────────────────────────
+//
+// A separate table, not a column reuse, and deliberately so. `amount` on
+// knowledgeFoodNutrients above shares ONE row (and one reviewedAt) with the
+// qualitative "this food is a notable source of this nutrient" claim that
+// Admin's Nutrition Claim Review page reviews — approving that sentence is a
+// different decision from approving a specific gram figure, and a single
+// reviewedAt cannot represent both without one silently riding on the
+// other's sign-off (live-caught: writing a number onto an already-reviewed
+// composition row made it instantly "reviewed" for a figure nobody had
+// looked at). This table gives the numeric claim its own row, its own
+// sourceRefs, and its own reviewedAt/reviewedBy — reviewing one never
+// touches the other, and dropping a bad figure never un-publishes the
+// qualitative claim sitting beside it.
+//
+// Still requires the underlying food→nutrient LINK to already exist in
+// knowledgeFoodNutrients — this table cites a number onto a link, it does
+// not create one (same "citations only" rule composition-sources.ts and
+// usda-composition-amounts.ts both already follow).
+export const knowledgeFoodNutrientAmounts = pgTable("knowledge_food_nutrient_amounts", {
+  id: serial("id").primaryKey(),
+  foodSlug: text("food_slug").notNull().references(() => knowledgeFoods.slug, { onDelete: "cascade" }),
+  nutrientSlug: text("nutrient_slug").notNull().references(() => knowledgeNutrients.slug, { onDelete: "cascade" }),
+  /** Editorial amount string, e.g. "2.8g per 100g". Never a fabricated precise figure. */
+  amount: text("amount").notNull(),
+  /** Editorial confidence in the figure: 'established' | 'good' | 'emerging'. */
+  confidence: text("confidence").notNull().default("established"),
+  source: text("source").notNull().default("THA editorial"),
+  sourceRefs: jsonb("source_refs").$type<KnowledgeSourceRef[]>().notNull().default(sql`'[]'::jsonb`),
+  reviewedAt: timestamp("reviewed_at", { withTimezone: true }),
+  reviewedBy: text("reviewed_by"),
+  rejectedAt: timestamp("rejected_at", { withTimezone: true }),
+  rejectedBy: text("rejected_by"),
+  rejectionReason: text("rejection_reason"),
+  isActive: boolean("is_active").notNull().default(true),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+}, (t) => [
+  uniqueIndex("uq_knowledge_food_nutrient_amount").on(t.foodSlug, t.nutrientSlug),
+]);
+
+export const insertKnowledgeFoodNutrientAmountSchema = createInsertSchema(knowledgeFoodNutrientAmounts).omit({ id: true, createdAt: true });
+export type KnowledgeFoodNutrientAmountRow = typeof knowledgeFoodNutrientAmounts.$inferSelect;
+export type InsertKnowledgeFoodNutrientAmount = z.infer<typeof insertKnowledgeFoodNutrientAmountSchema>;
+
 export const insertKnowledgeFoodNutrientSchema = createInsertSchema(knowledgeFoodNutrients, {
   sourceRefs: z.custom<KnowledgeSourceRef[]>().optional(),
 }).omit({ id: true, createdAt: true });

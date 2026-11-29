@@ -3919,6 +3919,35 @@ const MIGRATIONS: Migration[] = [
     ],
   },
 
+  {
+    id: "2026-11-29_knowledge_food_nutrient_amounts",
+    statements: [
+      // KNOW5E — a numeric composition claim gets its own row, own citation,
+      // own reviewedAt, decoupled from the qualitative "notable source of"
+      // claim knowledge_food_nutrients already carries (same food+nutrient
+      // pair, different decision — see shared/schema.ts for why one
+      // reviewedAt cannot represent both).
+      `CREATE TABLE IF NOT EXISTS knowledge_food_nutrient_amounts (
+         id SERIAL PRIMARY KEY,
+         food_slug TEXT NOT NULL REFERENCES knowledge_foods(slug) ON DELETE CASCADE,
+         nutrient_slug TEXT NOT NULL REFERENCES knowledge_nutrients(slug) ON DELETE CASCADE,
+         amount TEXT NOT NULL,
+         confidence TEXT NOT NULL DEFAULT 'established',
+         source TEXT NOT NULL DEFAULT 'THA editorial',
+         source_refs JSONB NOT NULL DEFAULT '[]'::jsonb,
+         reviewed_at TIMESTAMPTZ,
+         reviewed_by TEXT,
+         rejected_at TIMESTAMPTZ,
+         rejected_by TEXT,
+         rejection_reason TEXT,
+         is_active BOOLEAN NOT NULL DEFAULT true,
+         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+       )`,
+      `CREATE UNIQUE INDEX IF NOT EXISTS uq_knowledge_food_nutrient_amount
+         ON knowledge_food_nutrient_amounts (food_slug, nutrient_slug)`,
+    ],
+  },
+
   // ← Add new migrations here, appended to the end
 ];
 

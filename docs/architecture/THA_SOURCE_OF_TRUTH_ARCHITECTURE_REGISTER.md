@@ -105,7 +105,7 @@ The following domains have been identified by reading all TypeScript files under
 
 | Attribute | Value |
 |-----------|-------|
-| Authoritative Source | **WS0 Knowledge Registry** (`shared/knowledge/` → DB `knowledge_foods`, `knowledge_nutrients`, `knowledge_health_benefits`, `knowledge_food_nutrients`, `knowledge_food_benefits`, `knowledge_nutrient_benefits`) |
+| Authoritative Source | **WS0 Knowledge Registry** (`shared/knowledge/` → DB `knowledge_foods`, `knowledge_nutrients`, `knowledge_health_benefits`, `knowledge_food_nutrients`, `knowledge_food_nutrient_amounts`, `knowledge_food_benefits`, `knowledge_nutrient_benefits`). `knowledge_food_nutrient_amounts` (KNOW5E, added 2026-11-29) is a dedicated table for the numeric gram figure on an existing composition edge — independent row, independent `reviewedAt`, so reviewing the qualitative "notable source of" claim on `knowledge_food_nutrients` never silently publishes a number. |
 | Read layer | `server/services/nutrition-knowledge-registry.ts` |
 | Seed data | `shared/knowledge/foods.ts`, `nutrients.ts`, `health-benefits.ts`, `relationships.ts` |
 | DB seed runner | `server/seeds/seed-knowledge-registry.ts` (upsert + KNOW5 reconcile) |

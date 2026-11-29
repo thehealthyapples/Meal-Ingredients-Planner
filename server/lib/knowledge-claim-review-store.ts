@@ -36,6 +36,7 @@ import { and, asc, desc, eq, isNotNull, isNull, sql } from "drizzle-orm";
 import { db } from "../db";
 import {
   knowledgeFoodNutrients,
+  knowledgeFoodNutrientAmounts,
   knowledgeFoodBenefits,
   knowledgeNutrientBenefits,
   knowledgePreparationEffects,
@@ -177,10 +178,11 @@ export class ClaimReviewError extends Error {
 // across approve / reject / reopen / list / history is four chances to add an
 // edge to three of them.
 
-export type ClaimEdge = "composition" | "food-benefit" | "nutrient-benefit" | "preparation-effect" | "food-caution";
+export type ClaimEdge = "composition" | "composition-amount" | "food-benefit" | "nutrient-benefit" | "preparation-effect" | "food-caution";
 
 export const CLAIM_EDGES: readonly ClaimEdge[] = [
   "composition",
+  "composition-amount",
   "food-benefit",
   "nutrient-benefit",
   "preparation-effect",
@@ -202,6 +204,7 @@ export function isClaimEdge(value: unknown): value is ClaimEdge {
  */
 const AUDIT_ENTITY: Readonly<Record<ClaimEdge, string>> = {
   composition: "claim:composition",
+  "composition-amount": "claim:composition-amount",
   "food-benefit": "claim:food-benefit",
   "nutrient-benefit": "claim:nutrient-benefit",
   "preparation-effect": "claim:preparation-effect",
@@ -210,6 +213,7 @@ const AUDIT_ENTITY: Readonly<Record<ClaimEdge, string>> = {
 
 const TABLES = {
   composition: knowledgeFoodNutrients,
+  "composition-amount": knowledgeFoodNutrientAmounts,
   "food-benefit": knowledgeFoodBenefits,
   "nutrient-benefit": knowledgeNutrientBenefits,
   "preparation-effect": knowledgePreparationEffects,
@@ -218,6 +222,7 @@ const TABLES = {
 
 export const CLAIM_EDGE_LABELS: Readonly<Record<ClaimEdge, string>> = {
   composition: "Food → nutrient (composition)",
+  "composition-amount": "Food → nutrient (gram amount)",
   "food-benefit": "Food → benefit (direct)",
   "nutrient-benefit": "Nutrient → benefit (physiological)",
   "preparation-effect": "Food + preparation → effect",
@@ -233,6 +238,7 @@ export const CLAIM_EDGE_LABELS: Readonly<Record<ClaimEdge, string>> = {
  */
 export const CLAIM_EDGE_MEANINGS: Readonly<Record<ClaimEdge, string>> = {
   composition: "You are approving that this food is a notable source of this nutrient — not that the nutrient is beneficial.",
+  "composition-amount": "You are approving the specific gram figure quoted for this food and nutrient — a different decision from the composition claim above, with its own sign-off, even when both exist for the same food and nutrient.",
   "food-benefit": "You are approving a source that speaks about this food and this benefit together. Optional corroboration: it raises confidence but never licenses a chip on its own.",
   "nutrient-benefit": "You are approving the physiological claim that this nutrient supports this benefit — not that any particular food provides it.",
   "preparation-effect": "You are approving the exact wording shown to households, not only the underlying effect.",
@@ -265,6 +271,7 @@ export interface ClaimReviewItem {
 function subjectOf(edge: ClaimEdge, row: any): string {
   switch (edge) {
     case "composition":
+    case "composition-amount":
       return `${row.foodSlug} → ${row.nutrientSlug}`;
     case "food-benefit":
       return `${row.foodSlug} → ${row.benefitSlug}`;

@@ -39,6 +39,7 @@ import {
   NUTRIENT_BENEFIT_SEED,
   KNOWLEDGE_SEED_COUNTS,
   attachCompositionSources,
+  FOOD_NUTRIENT_AMOUNT_SEED,
   validateKnowledgeSeed,
 } from "@shared/knowledge";
 import {
@@ -128,6 +129,7 @@ async function run() {
   // recorded only in the DB (npm run knowledge:signoff). Re-seeding must never
   // grant or revoke a sign-off (Rule KC9).
   await upsertFoodNutrients(db);
+  await upsertFoodNutrientAmounts(db);
 
   await db.insert(schema.knowledgeFoodBenefits).values(FOOD_BENEFIT_SEED).onConflictDoUpdate({
     target: [schema.knowledgeFoodBenefits.foodSlug, schema.knowledgeFoodBenefits.benefitSlug],
@@ -183,6 +185,7 @@ async function run() {
     activeCount(schema.knowledgeNutrients),
     activeCount(schema.knowledgeHealthBenefits),
     activeCount(schema.knowledgeFoodNutrients),
+    activeCount(schema.knowledgeFoodNutrientAmounts),
     activeCount(schema.knowledgeFoodBenefits),
     activeCount(schema.knowledgeNutrientBenefits),
     activeCount(schema.knowledgePreparations),
@@ -194,11 +197,12 @@ async function run() {
   console.log(`  knowledge_nutrients           : ${counts[1]}`);
   console.log(`  knowledge_health_benefits     : ${counts[2]}`);
   console.log(`  knowledge_food_nutrients      : ${counts[3]}`);
-  console.log(`  knowledge_food_benefits       : ${counts[4]}`);
-  console.log(`  knowledge_nutrient_benefits   : ${counts[5]}`);
-  console.log(`  knowledge_preparations        : ${counts[6]}`);
-  console.log(`  knowledge_food_preparations   : ${counts[7]}`);
-  console.log(`  knowledge_preparation_effects : ${counts[8]}  (seed writes none — evidence-gated, human sign-off only)`);
+  console.log(`  knowledge_food_nutrient_amounts: ${counts[4]}`);
+  console.log(`  knowledge_food_benefits       : ${counts[5]}`);
+  console.log(`  knowledge_nutrient_benefits   : ${counts[6]}`);
+  console.log(`  knowledge_preparations        : ${counts[7]}`);
+  console.log(`  knowledge_food_preparations   : ${counts[8]}`);
+  console.log(`  knowledge_preparation_effects : ${counts[9]}  (seed writes none — evidence-gated, human sign-off only)`);
 
   await pool.end();
 }
@@ -225,6 +229,21 @@ export async function upsertFoodNutrients(dbLike: Db): Promise<void> {
 }
 
 /**
+ * KNOW5E — upsert the NUMERIC composition claim pack into its own table.
+ * Never touches `knowledge_food_nutrients.amount` (retired in favour of
+ * this table — see shared/schema.ts). Sign-off (reviewed_at/reviewed_by) is
+ * untouched here for the same reason as the row above: automation authors
+ * candidates, a human publishes them (Rule KC9).
+ */
+export async function upsertFoodNutrientAmounts(dbLike: Db): Promise<void> {
+  if (FOOD_NUTRIENT_AMOUNT_SEED.length === 0) return;
+  await dbLike.insert(schema.knowledgeFoodNutrientAmounts).values([...FOOD_NUTRIENT_AMOUNT_SEED]).onConflictDoUpdate({
+    target: [schema.knowledgeFoodNutrientAmounts.foodSlug, schema.knowledgeFoodNutrientAmounts.nutrientSlug],
+    set: { amount: sqlExcluded("amount"), confidence: sqlExcluded("confidence"), source: sqlExcluded("source"), sourceRefs: sqlExcluded("source_refs"), isActive: sqlExcluded("is_active") },
+  });
+}
+
+/**
  * Identity keys the seed currently authors, per table.
  *
  * NOTE what is deliberately absent: `knowledge_preparation_effects`. The seed
@@ -241,6 +260,7 @@ function ownedKeys() {
     knowledge_nutrients: new Set(NUTRIENT_SEED.map((n) => n.slug)),
     knowledge_health_benefits: new Set(HEALTH_BENEFIT_SEED.map((b) => b.slug)),
     knowledge_food_nutrients: new Set(FOOD_NUTRIENT_SEED.map((r) => `${r.foodSlug}→${r.nutrientSlug}`)),
+    knowledge_food_nutrient_amounts: new Set(FOOD_NUTRIENT_AMOUNT_SEED.map((r) => `${r.foodSlug}→${r.nutrientSlug}`)),
     knowledge_food_benefits: new Set(FOOD_BENEFIT_SEED.map((r) => `${r.foodSlug}→${r.benefitSlug}`)),
     knowledge_nutrient_benefits: new Set(NUTRIENT_BENEFIT_SEED.map((r) => `${r.nutrientSlug}→${r.benefitSlug}`)),
     knowledge_preparations: new Set(PREPARATION_SEED.map((p) => p.slug)),
@@ -253,11 +273,12 @@ function ownedKeys() {
 /** Active DB rows whose identity the seed no longer authors, per table. */
 async function orphanedRows(): Promise<Record<string, string[]>> {
   const owned = ownedKeys();
-  const [foods, nutrients, benefits, fn, fb, nb, preps, fp] = await Promise.all([
+  const [foods, nutrients, benefits, fn, fna, fb, nb, preps, fp] = await Promise.all([
     db.select({ k: schema.knowledgeFoods.slug }).from(schema.knowledgeFoods).where(eq(schema.knowledgeFoods.isActive, true)),
     db.select({ k: schema.knowledgeNutrients.slug }).from(schema.knowledgeNutrients).where(eq(schema.knowledgeNutrients.isActive, true)),
     db.select({ k: schema.knowledgeHealthBenefits.slug }).from(schema.knowledgeHealthBenefits).where(eq(schema.knowledgeHealthBenefits.isActive, true)),
     db.select({ a: schema.knowledgeFoodNutrients.foodSlug, b: schema.knowledgeFoodNutrients.nutrientSlug }).from(schema.knowledgeFoodNutrients).where(eq(schema.knowledgeFoodNutrients.isActive, true)),
+    db.select({ a: schema.knowledgeFoodNutrientAmounts.foodSlug, b: schema.knowledgeFoodNutrientAmounts.nutrientSlug }).from(schema.knowledgeFoodNutrientAmounts).where(eq(schema.knowledgeFoodNutrientAmounts.isActive, true)),
     db.select({ a: schema.knowledgeFoodBenefits.foodSlug, b: schema.knowledgeFoodBenefits.benefitSlug }).from(schema.knowledgeFoodBenefits).where(eq(schema.knowledgeFoodBenefits.isActive, true)),
     db.select({ a: schema.knowledgeNutrientBenefits.nutrientSlug, b: schema.knowledgeNutrientBenefits.benefitSlug }).from(schema.knowledgeNutrientBenefits).where(eq(schema.knowledgeNutrientBenefits.isActive, true)),
     db.select({ k: schema.knowledgePreparations.slug }).from(schema.knowledgePreparations).where(eq(schema.knowledgePreparations.isActive, true)),
@@ -269,6 +290,7 @@ async function orphanedRows(): Promise<Record<string, string[]>> {
     knowledge_nutrients: nutrients.map((r) => r.k).filter((k) => !owned.knowledge_nutrients.has(k)),
     knowledge_health_benefits: benefits.map((r) => r.k).filter((k) => !owned.knowledge_health_benefits.has(k)),
     knowledge_food_nutrients: pairKeys(fn).filter((k) => !owned.knowledge_food_nutrients.has(k)),
+    knowledge_food_nutrient_amounts: pairKeys(fna).filter((k) => !owned.knowledge_food_nutrient_amounts.has(k)),
     knowledge_food_benefits: pairKeys(fb).filter((k) => !owned.knowledge_food_benefits.has(k)),
     knowledge_nutrient_benefits: pairKeys(nb).filter((k) => !owned.knowledge_nutrient_benefits.has(k)),
     knowledge_preparations: preps.map((r) => r.k).filter((k) => !owned.knowledge_preparations.has(k)),
@@ -313,6 +335,8 @@ export async function deactivateAbsentRows(dbLike: Db): Promise<Record<string, n
       { id: t.knowledgeHealthBenefits.id, a: t.knowledgeHealthBenefits.slug }),
     knowledge_food_nutrients: await deactivateOrphans(dbLike, t.knowledgeFoodNutrients, owned.knowledge_food_nutrients,
       { id: t.knowledgeFoodNutrients.id, a: t.knowledgeFoodNutrients.foodSlug, b: t.knowledgeFoodNutrients.nutrientSlug }),
+    knowledge_food_nutrient_amounts: await deactivateOrphans(dbLike, t.knowledgeFoodNutrientAmounts, owned.knowledge_food_nutrient_amounts,
+      { id: t.knowledgeFoodNutrientAmounts.id, a: t.knowledgeFoodNutrientAmounts.foodSlug, b: t.knowledgeFoodNutrientAmounts.nutrientSlug }),
     knowledge_food_benefits: await deactivateOrphans(dbLike, t.knowledgeFoodBenefits, owned.knowledge_food_benefits,
       { id: t.knowledgeFoodBenefits.id, a: t.knowledgeFoodBenefits.foodSlug, b: t.knowledgeFoodBenefits.benefitSlug }),
     knowledge_nutrient_benefits: await deactivateOrphans(dbLike, t.knowledgeNutrientBenefits, owned.knowledge_nutrient_benefits,

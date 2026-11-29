@@ -16,6 +16,7 @@ import { HEALTH_BENEFIT_SEED } from "./health-benefits";
 import { FOOD_NUTRIENTS, FOOD_BENEFITS, NUTRIENT_BENEFITS } from "./relationships";
 import { NUTRIENT_BENEFIT_SOURCES } from "./claim-sources";
 import { FOOD_NUTRIENT_SOURCES } from "./composition-sources";
+import { FOOD_NUTRIENT_AMOUNT_SEED } from "./usda-composition-amounts";
 import { validateSourceRef } from "./evidence";
 // KNOW2 — the draft-authored half of the seed, promoted out of the retired
 // second writer (the NK6D importer, now the write-free canonical-foods-gate.ts).
@@ -47,6 +48,14 @@ export {
   attachCompositionSources,
   type SourcedFoodNutrientClaim,
 } from "./composition-sources";
+// KNOW5E — the composition edge's NUMERIC claim pack (grams, not a
+// sentence), seeded into its OWN table (knowledge_food_nutrient_amounts),
+// not merged into FOOD_NUTRIENT_SEED. Same not-through-food-relationships
+// reasoning as KNOW5 above.
+export {
+  FOOD_NUTRIENT_AMOUNT_SEED,
+  type SourcedFoodNutrientAmount,
+} from "./usda-composition-amounts";
 export * from "./evidence";
 // GOV2 Canonical Alias Principle — the single shared vocabulary resolver.
 export * from "./canonical-vocabulary-resolver";
@@ -181,6 +190,26 @@ export function validateKnowledgeSeed(): string[] {
       for (const p of validateSourceRef(ref)) problems.push(`composition-sources: ${pair}: ${p}`);
     }
   }
+
+  // KNOW5E — the numeric composition pack obeys the same two rules as the
+  // sentence-based composition pack directly above: cite only an existing
+  // food→nutrient link, never create one, and every citation clears Layer 1.
+  // It seeds a SEPARATE table (knowledge_food_nutrient_amounts), but the
+  // link it cites onto still must already exist in FOOD_NUTRIENT_SEED.
+  const seenAmountPairs = new Set<string>();
+  for (const s of FOOD_NUTRIENT_AMOUNT_SEED) {
+    const pair = `${s.foodSlug}→${s.nutrientSlug}`;
+    if (seenAmountPairs.has(pair)) problems.push(`usda-composition-amounts: duplicate entry for ${pair}`);
+    seenAmountPairs.add(pair);
+    if (!fnPairs.has(pair)) {
+      problems.push(`usda-composition-amounts: ${pair} is not an existing food→nutrient link — citations may not introduce new claims`);
+    }
+    if (!s.amount) problems.push(`usda-composition-amounts: ${pair} has no amount`);
+    if (s.sourceRefs.length === 0) problems.push(`usda-composition-amounts: ${pair} has no sourceRefs`);
+    for (const ref of s.sourceRefs) {
+      for (const p of validateSourceRef(ref)) problems.push(`usda-composition-amounts: ${pair}: ${p}`);
+    }
+  }
   return problems;
 }
 
@@ -194,4 +223,7 @@ export const KNOWLEDGE_SEED_COUNTS = {
   // KNOW5 — how many composition links carry a citation. Everything else is an
   // uncited premise and can license no benefit chip.
   citedFoodNutrients: FOOD_NUTRIENT_SOURCES.length,
+  // KNOW5E — how many composition links carry a NUMERIC amount, in the
+  // separate table. Distinct from citedFoodNutrients above (qualitative).
+  foodNutrientAmounts: FOOD_NUTRIENT_AMOUNT_SEED.length,
 } as const;
