@@ -3948,6 +3948,24 @@ const MIGRATIONS: Migration[] = [
     ],
   },
 
+  // household_members.relationship_label (shared/schema.ts) has existed in code
+  // since 2026-11-21, but its only migration lived in the separate, non-canonical
+  // migrations/0003_add_household_relationship_label.sql file — never in this
+  // runner, the one the README names as what actually reaches a database. Any
+  // environment whose DB only ever ran THIS array (e.g. a freshly retargeted
+  // Render service) never got the column, so every query selecting it 500s
+  // (found live on staging, 2026-11-30: "column \"relationship_label\" does not
+  // exist", breaking both /api/planner/full and /api/home/intelligence).
+  {
+    id: "2026-11-30_add_household_members_relationship_label",
+    statements: [
+      `ALTER TABLE household_members ADD COLUMN IF NOT EXISTS relationship_label TEXT`,
+      `CREATE INDEX IF NOT EXISTS household_members_relationship_idx
+         ON household_members (household_id, relationship_label)
+         WHERE relationship_label IS NOT NULL`,
+    ],
+  },
+
   // ← Add new migrations here, appended to the end
 ];
 
