@@ -3107,14 +3107,20 @@ Rules:
 - No markdown, no explanation, no extra keys. Just the JSON object.`;
 
       irtLog('sending openai request');
+      // 2026-12-01 (live-caught, P2 import fallback) — gpt-6-luna rejects
+      // `max_tokens` and any temperature other than 1 (JUDGE_LIVE6, see
+      // llm-provider.ts's OpenAIProvider.complete). This call used the legacy
+      // params for BOTH, so every single request here threw a 400 and silently
+      // fell through to the much weaker heuristic parser below — the AI path
+      // for text recipe extraction had never actually run.
       const completion = await client.chat.completions.create({
         model: 'gpt-6-luna',
         messages: [
           { role: 'system', content: systemPrompt },
           { role: 'user', content: text },
         ],
-        temperature: 0,
-        max_tokens: 1500,
+        temperature: 1,
+        max_completion_tokens: 1500,
         response_format: { type: 'json_object' },
       });
       irtLog('openai request succeeded');
@@ -3354,14 +3360,16 @@ Return ONLY a valid JSON array, no markdown, no explanation, no extra fields.
 Example input: ["cheeky chicken breast","some greek yoghurt","a bit of olive oil"]
 Example output: [{"productName":"Chicken breast","quantity":null,"unit":null},{"productName":"Greek yoghurt","quantity":null,"unit":null},{"productName":"Olive oil","quantity":null,"unit":null}]`;
 
+        // 2026-12-01 — same gpt-6-luna param bug as import-recipe-from-text
+        // above (rejects max_tokens and any temperature other than 1).
         const response = await client.chat.completions.create({
           model: 'gpt-6-luna',
           messages: [
             { role: 'system', content: systemPrompt },
             { role: 'user', content: JSON.stringify(ambiguousLines) },
           ],
-          temperature: 0,
-          max_tokens: 800,
+          temperature: 1,
+          max_completion_tokens: 800,
         });
 
         const raw = response.choices[0]?.message?.content?.trim() ?? '';
@@ -12346,14 +12354,16 @@ Rules:
 - "extraIngredients" is an array of key additional ingredients not in the user's list (empty array if none needed)
 - Return exactly 3 suggestions, no duplicates
 - No markdown, no explanation, no extra keys${restrictionBlock}${preferenceBlock}`;
+      // 2026-12-01 — same gpt-6-luna param bug as import-recipe-from-text
+      // (rejects max_tokens and any temperature other than 1).
       const completion = await client.chat.completions.create({
         model: 'gpt-6-luna',
         messages: [
           { role: 'system', content: systemPrompt },
           { role: 'user', content: `Ingredients I have: ${ingredients}` },
         ],
-        temperature: 0.7,
-        max_tokens: 600,
+        temperature: 1,
+        max_completion_tokens: 600,
         response_format: { type: 'json_object' },
       });
       const raw = completion.choices[0]?.message?.content?.trim() ?? '{}';
@@ -12470,14 +12480,16 @@ Rules:
       const userMsg = `Recipe: "${title}"${description ? ` — ${description}` : ''}
 Base ingredients the user has: ${ingredients}
 Generate a complete recipe using these as the foundation.`;
+      // 2026-12-01 — same gpt-6-luna param bug as import-recipe-from-text
+      // (rejects max_tokens and any temperature other than 1).
       const completion = await client.chat.completions.create({
         model: 'gpt-6-luna',
         messages: [
           { role: 'system', content: systemPrompt },
           { role: 'user', content: userMsg },
         ],
-        temperature: 0.3,
-        max_tokens: 1200,
+        temperature: 1,
+        max_completion_tokens: 1200,
         response_format: { type: 'json_object' },
       });
       const raw = completion.choices[0]?.message?.content?.trim() ?? '{}';

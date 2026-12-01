@@ -400,14 +400,18 @@ async function extractWithTextAI(text: string, mode: ScanMode): Promise<Destinat
     const client = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
 
     const t0 = Date.now();
+    // 2026-12-01 — gpt-6-luna rejects max_tokens and any temperature other
+    // than 1 (see server/intelligence/conversation/llm-provider.ts's
+    // OpenAIProvider.complete, JUDGE_LIVE6); same bug fixed in routes.ts's
+    // import-recipe-from-text route.
     const response = await client.chat.completions.create({
       model: "gpt-6-luna",
       messages: [
         { role: "system", content: systemPrompt },
         { role: "user", content: text },
       ],
-      temperature: 0,
-      max_tokens: 2000,
+      temperature: 1,
+      max_completion_tokens: 2000,
     });
     const usage = response.usage;
     console.log(`[scan-timing] ocr-text-${mode} duration=${Date.now() - t0}ms promptTokens=${usage?.prompt_tokens ?? "?"} completionTokens=${usage?.completion_tokens ?? "?"}`);
@@ -867,14 +871,15 @@ Unknown:
 Return only the JSON, no markdown, no explanation.`;
 
     const t0 = Date.now();
+    // 2026-12-01 — same gpt-6-luna param bug as above.
     const response = await client.chat.completions.create({
       model: "gpt-6-luna",
       messages: [
         { role: "system", content: systemPrompt },
         { role: "user", content: text },
       ],
-      temperature: 0,
-      max_tokens: 1500,
+      temperature: 1,
+      max_completion_tokens: 1500,
     });
     const usage = response.usage;
     console.log(`[recipe-scan-timing] ai-openai-call duration=${Date.now() - t0}ms model=${response.model} promptTokens=${usage?.prompt_tokens ?? "?"} completionTokens=${usage?.completion_tokens ?? "?"}`);
