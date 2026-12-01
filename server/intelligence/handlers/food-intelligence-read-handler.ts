@@ -331,12 +331,22 @@ async function handleRead(
   const foodName = foodSlug.replace(/-/g, " ");
   const displayName = foodName.charAt(0).toUpperCase() + foodName.slice(1);
   const unit = snapshot!.units[highlightNutrient];
-  // "calories" already names itself via the kcal unit — "39kcal of calories" is
-  // a redundant mouthful every other nutrient (e.g. "20g of protein") doesn't have.
+  // Codex review (2026-12-01) — value and unit were glued with no space
+  // ("39kcal", "0.9g"), unlike the Food page's own "39 kcal" / "0.9 g".
+  const amount = `${value} ${unit}`;
+  // Codex re-review (2026-12-01) — the Source of Truth register's Domain 1b
+  // entry claims every answer cites USDA "by name and record (fdcId)"; this
+  // said only "(USDA FoodData Central)" with no record, which Codex caught
+  // as a documentation/code mismatch. Fixed the code to match the claim
+  // rather than weakening the claim: a citation that can't be traced to the
+  // specific record it came from is a name-drop, not a citation.
+  const citation = `USDA FoodData Central, FDC ID ${snapshot!.fdcId}`;
+  // "calories" already names itself via the kcal unit — "39 kcal of calories" is
+  // a redundant mouthful every other nutrient (e.g. "20 g of protein") doesn't have.
   const deterministicAnswer =
     highlightNutrient === "calories"
-      ? `${displayName} has about ${value}${unit} per 100g, raw (USDA FoodData Central).`
-      : `${displayName} has about ${value}${unit} of ${label} per 100g, raw (USDA FoodData Central).`;
+      ? `${displayName} has about ${amount} per 100g, raw (${citation}).`
+      : `${displayName} has about ${amount} of ${label} per 100g, raw (${citation}).`;
 
   return {
     foodSlug,

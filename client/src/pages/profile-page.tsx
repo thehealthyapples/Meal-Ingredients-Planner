@@ -51,6 +51,7 @@ import {
 } from "@shared/companion-personality";
 import { WorkspaceHeader, pageContainerClass } from "@/components/workspace-header";
 import LearningSignalsPanel from "@/components/LearningSignalsPanel";
+import { HouseholdUnifiedTable } from "@/components/household-unified-table";
 import { apiRequest, queryClient as qc } from "@/lib/queryClient";
 import { DIET_PATTERNS, DIET_RESTRICTIONS, EATING_SCHEDULES, ONBOARDING_DIET_OPTIONS, ALLERGY_OPTIONS, DIET_PATTERN_OPTIONS, ALLERGY_INTOLERANCE_OPTIONS, formatDietLabel, isDietaryExclusionOnly } from "@/lib/diets";
 import { GOAL_OPTIONS, STORE_OPTIONS, UPF_OPTIONS, BUDGET_OPTIONS, deriveGoalType } from "@/lib/shared-options";
@@ -66,6 +67,10 @@ export interface ProfileData {
   measurementPreference: string;
   isBetaUser: boolean;
   dietPattern: string | null;
+  /** 2026-11-22 — every simultaneous hard pattern the person holds (e.g.
+   *  Vegetarian AND Keto). `dietPattern` (singular, the first of these) is kept
+   *  for older clients; this is the authoritative list. */
+  dietPatterns: string[];
   dietRestrictions: string[];
   reportedHealthContext?: Array<{ id: string; fact: string; reportedAt: string }>;
   nutritionFocuses?: Array<{ id: string; focus: string; reportedAt: string }>;
@@ -118,7 +123,7 @@ function SectionGroup({
 }) {
   const [expanded, setExpanded] = useState(defaultExpanded);
   return (
-    <div data-testid={testId}>
+    <div id={testId} className="scroll-mt-24" data-testid={testId}>
       <button
         type="button"
         className="w-full flex items-center justify-between px-3 py-2 rounded-lg bg-muted/35 hover:bg-muted/55 transition-colors group"
@@ -175,8 +180,9 @@ function ProfileSummary({ profile }: { profile: ProfileData }) {
   const prefs = profile.preferences || {};
   const primaryName = profile.firstName || profile.displayName || profile.username;
 
-  const cuisine = profile.dietPattern
-    ? (DIET_PATTERNS.find(d => d.value === profile.dietPattern)?.label ?? profile.dietPattern)
+  const patterns = profile.dietPatterns ?? (profile.dietPattern ? [profile.dietPattern] : []);
+  const cuisine = patterns.length > 0
+    ? patterns.map(p => DIET_PATTERNS.find(d => d.value === p)?.label ?? p).join(" + ")
     : null;
 
   const allergies = profile.dietRestrictions.length > 0
@@ -371,32 +377,29 @@ function ProfilePageContent() {
         follows the nav's one label (NAV_ITEMS owns every room's name). */}
     <WorkspaceHeader
       realm="home"
-      title="Household"
+      title={`${profile.username.includes("@") ? profile.username : profile.displayName || profile.username}'s Household`}
       wide
       contextBar={
-        <div className="flex items-center gap-1 overflow-x-auto scrollbar-hide">
+        <nav aria-label="Household page sections" className="flex items-center gap-1 overflow-x-auto scrollbar-hide">
           <div className="flex items-center gap-0.5 rounded-lg bg-muted/50 p-1 border border-border/40">
             {(
               [
-                { id: "section-personal", label: "Personal" },
                 { id: "section-household", label: "Household" },
-                { id: "section-account", label: "Account" },
+                { id: "section-personal", label: "Your preferences" },
+                { id: "section-account", label: "Account & support" },
               ] as const
             ).map(({ id, label }) => (
-              <button
+              <a
                 key={id}
-                type="button"
-                onClick={() => {
-                  document.querySelector(`[data-testid="${id}"]`)?.scrollIntoView({ behavior: "smooth", block: "start" });
-                }}
+                href={`#${id}`}
                 className="flex items-center gap-1.5 px-3 py-1 rounded-md text-sm font-medium text-muted-foreground hover:text-foreground hover:bg-background/70 transition-all shrink-0"
                 data-testid={`tab-profile-${id}`}
               >
                 {label}
-              </button>
+              </a>
             ))}
           </div>
-        </div>
+        </nav>
       }
     />
     <div className={`${pageContainerClass(true)} space-y-4 sm:space-y-6`} data-testid="page-profile">
@@ -417,33 +420,6 @@ function ProfilePageContent() {
         isSaving={updateMutation.isPending}
       />
 
-      {/* ─── PERSONAL ─────────────────────────────────────────── */}
-      <SectionGroup
-        icon={<Target className="h-4 w-4" />}
-        title="Personal"
-        defaultExpanded={true}
-        testId="section-personal"
-      >
-        <GoalsPreferences
-          profile={profile}
-          onSave={(data) => updateMutation.mutate(data)}
-          showDiet={true}
-        />
-        <ShoppingPreferences
-          prefs={prefs}
-          onSave={(prefs) => savePreferences(prefs)}
-        />
-        <MealPlanSection />
-        <CompanionVoiceSettings
-          prefs={prefs}
-          onSelect={(personalityId) => saveField("companionPersonality", personalityId)}
-        />
-        <FeatureToggles
-          prefs={prefs}
-          onToggle={(field, value) => saveField(field, value)}
-        />
-      </SectionGroup>
-
       {/* ─── HOUSEHOLD ────────────────────────────────────────── */}
       <SectionGroup
         icon={<Home className="h-4 w-4" />}
@@ -455,10 +431,11 @@ function ProfilePageContent() {
           household={profile.household}
           onSave={(prefs) => savePreferences(prefs)}
         />
-        <HouseholdEatersSection />
-
-        {/* 2026-11-21 (household relations): set family member relationships */}
-        <HouseholdMembersRelationships />
+        <ShoppingPreferences
+          prefs={prefs}
+          onSave={(prefs) => savePreferences(prefs)}
+        />
+        <MealPlanSection />
 
         {/* PHASE5C — Household Learning feedback, mounted at the placement
             LearningSignalsPanel itself declares: the Household section of Profile.
@@ -472,36 +449,35 @@ function ProfilePageContent() {
             surfaces. Declining is equally terminal and equally recorded. Nothing
             here changes a preference or a restriction by itself. */}
         <LearningSignalsPanel data-testid="panel-household-learning" />
+      </SectionGroup>
 
-        {/* Manage Household — secondary, collapsed by default */}
-        <div>
-          <button
-            type="button"
-            className="w-full flex items-center justify-between py-2 px-3 rounded-lg bg-muted/40 hover:bg-muted/60 transition-colors"
-            onClick={() => setShowHouseholdManagement(v => !v)}
-            aria-expanded={showHouseholdManagement}
-            data-testid="button-toggle-household-management"
-          >
-            <div className="flex items-center gap-2">
-              <Users className="h-3.5 w-3.5 text-muted-foreground" />
-              <span className="text-sm text-muted-foreground">Manage Household</span>
-            </div>
-            <ChevronDown
-              className={`h-4 w-4 text-muted-foreground transition-transform duration-200 ${showHouseholdManagement ? "rotate-180" : ""}`}
-            />
-          </button>
-          {showHouseholdManagement && (
-            <div className="mt-3">
-              <HouseholdManagementSection currentUserId={profile.id} />
-            </div>
-          )}
-        </div>
+      {/* ─── PERSONAL PREFERENCES ─────────────────────────────── */}
+      <SectionGroup
+        icon={<Target className="h-4 w-4" />}
+        title="Your preferences"
+        defaultExpanded={true}
+        testId="section-personal"
+      >
+        <GoalsPreferences
+          profile={profile}
+          onSave={(data) => updateMutation.mutate(data)}
+          showDiet={true}
+        />
+        <CompanionVoiceSettings
+          prefs={prefs}
+          onSelect={(personalityId) => saveField("companionPersonality", personalityId)}
+        />
+        <MealEditSaveSettings />
+        <FeatureToggles
+          prefs={prefs}
+          onToggle={(field, value) => saveField(field, value)}
+        />
       </SectionGroup>
 
       {/* ─── SETTINGS & SUPPORT ───────────────────────────────── */}
       <SectionGroup
         icon={<Shield className="h-4 w-4" />}
-        title="Settings & Support"
+        title="Account & support"
         defaultExpanded={false}
         testId="section-account"
       >
@@ -725,6 +701,7 @@ function HouseholdSettings({ household, onSave }: { household: ProfileData["hous
   const mealModeLabel = mealMode === "exact" ? "Same Recipe" : "Shared + Swaps";
 
   return (
+    <>
     <Card className="p-4 sm:p-5" data-testid="card-household">
       {/* Summary row — tap to expand editing controls */}
       <button
@@ -822,6 +799,10 @@ function HouseholdSettings({ household, onSave }: { household: ProfileData["hous
         </div>
       )}
     </Card>
+
+    {/* Members, relationships, dietary requirements management */}
+    <HouseholdUnifiedTable />
+  </>
   );
 }
 
@@ -854,515 +835,6 @@ interface HouseholdData {
   inviteCode: string;
   myRole: string;
   members: { userId: number; displayName: string; role: string; status: string }[];
-}
-
-function HouseholdManagementSection({ currentUserId }: { currentUserId: number }) {
-  const { toast } = useToast();
-  const queryClient = useQueryClient();
-  const [joinCode, setJoinCode] = useState("");
-  const [showJoin, setShowJoin] = useState(false);
-  const [showLeaveConfirm, setShowLeaveConfirm] = useState(false);
-  const [editingName, setEditingName] = useState(false);
-  const [newName, setNewName] = useState("");
-
-  const { data: household, isPending: isLoading } = useQuery<HouseholdData>({
-    queryKey: ["/api/household"],
-  });
-
-  const invalidate = () => queryClient.invalidateQueries({ queryKey: ["/api/household"] });
-
-  const joinMutation = useMutation({
-    mutationFn: (inviteCode: string) => apiRequest("POST", "/api/household/join", { inviteCode }),
-    onSuccess: () => { toast({ title: "Joined household" }); setJoinCode(""); setShowJoin(false); invalidate(); },
-    onError: (err: any) => toast({ variant: "destructive", title: "Could not join", description: err?.message || "Invalid invite code." }),
-  });
-
-  const leaveMutation = useMutation({
-    mutationFn: () => apiRequest("POST", "/api/household/leave"),
-    onSuccess: () => { toast({ title: "Left household" }); setShowLeaveConfirm(false); invalidate(); },
-    onError: (err: any) => toast({ variant: "destructive", title: "Couldn't leave the household", description: err?.message || "Nothing has changed — try again in a moment." }),
-  });
-
-  const renameMutation = useMutation({
-    mutationFn: (name: string) => apiRequest("PATCH", "/api/household", { name }),
-    onSuccess: () => { toast({ title: "Household renamed" }); setEditingName(false); invalidate(); },
-    onError: (err: any) => toast({ variant: "destructive", title: "Couldn't rename the household", description: err?.message || "Nothing has changed — try again in a moment." }),
-  });
-
-  const removeMemberMutation = useMutation({
-    mutationFn: (userId: number) => apiRequest("DELETE", `/api/household/members/${userId}`),
-    onSuccess: () => { toast({ title: "Member removed" }); invalidate(); },
-    onError: (err: any) => toast({ variant: "destructive", title: "Couldn't remove that member", description: err?.message || "Nothing has changed — try again in a moment." }),
-  });
-
-  const copyInviteCode = () => {
-    if (!household) return;
-    navigator.clipboard.writeText(household.inviteCode).then(() => {
-      toast({ title: "Invite code copied", description: household.inviteCode });
-    });
-  };
-
-  const isOwner = household?.myRole === "owner";
-
-  if (isLoading) {
-    return (
-      <Card className="p-4 sm:p-5">
-        <Skeleton className="h-4 w-40 mb-3" />
-        <Skeleton className="h-4 w-full mb-2" />
-        <Skeleton className="h-4 w-3/4" />
-      </Card>
-    );
-  }
-
-  if (!household) return null;
-
-  return (
-    <Card className="p-4 sm:p-5 space-y-4 sm:space-y-5" data-testid="card-household-management">
-      {/* Header */}
-      <div className="flex items-center gap-2">
-        <Users className="h-4 w-4 text-muted-foreground" />
-        <h3 className="text-sm font-medium">Household Management</h3>
-        <Badge variant="secondary" className="ml-auto text-xs capitalize" data-testid="badge-my-role">{household.myRole}</Badge>
-      </div>
-
-      {/* Household Name */}
-      <div>
-        {editingName && isOwner ? (
-          <div className="flex gap-2 items-center">
-            <Input
-              value={newName}
-              onChange={e => setNewName(e.target.value)}
-              className="h-8 text-sm"
-              placeholder="Household name"
-              aria-label="Household name"
-              data-testid="input-household-name"
-              onKeyDown={e => { if (e.key === "Enter") renameMutation.mutate(newName.trim()); if (e.key === "Escape") setEditingName(false); }}
-            />
-            <Button variant="default" size="sm" onClick={() => renameMutation.mutate(newName.trim())} disabled={renameMutation.isPending || !newName.trim()} aria-label="Save household name" data-testid="button-rename-confirm">
-              {renameMutation.isPending ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Check className="h-3.5 w-3.5" />}
-            </Button>
-            <Button size="sm" variant="ghost" onClick={() => setEditingName(false)} aria-label="Cancel renaming household" data-testid="button-rename-cancel"><X className="h-3.5 w-3.5" /></Button>
-          </div>
-        ) : (
-          <div className="flex items-center gap-2">
-            <span className="text-sm font-medium" data-testid="text-household-name">{household.name}</span>
-            {isOwner && (
-              <button
-                className="text-muted-foreground hover:text-foreground transition-colors"
-                onClick={() => { setNewName(household.name); setEditingName(true); }}
-                aria-label="Edit household name"
-                data-testid="button-rename-household"
-              >
-                <Pencil className="h-3.5 w-3.5" />
-              </button>
-            )}
-          </div>
-        )}
-      </div>
-
-      {/* Invite Code */}
-      <div className="space-y-1">
-        <p className="text-xs text-muted-foreground">Invite code - share this to invite someone to your household</p>
-        <div className="flex items-center gap-2">
-          <code className="bg-muted px-3 py-1.5 rounded text-sm font-mono tracking-wider min-w-0 flex-1 break-all" data-testid="text-invite-code">{household.inviteCode}</code>
-          <Button size="sm" variant="outline" onClick={copyInviteCode} data-testid="button-copy-invite-code" className="shrink-0">
-            <Copy className="h-3.5 w-3.5 mr-1" /> Copy
-          </Button>
-        </div>
-      </div>
-
-      {/* Members */}
-      <div className="space-y-2">
-        <p className="text-[10px] uppercase tracking-[0.12em] text-muted-foreground/70">Members</p>
-        {household.members.map(member => (
-          <div key={member.userId} className="flex items-center gap-3" data-testid={`row-member-${member.userId}`}>
-            <Avatar className="h-7 w-7">
-              <AvatarFallback className="text-xs bg-primary/10 text-primary">
-                {(member.displayName || "?").charAt(0).toUpperCase()}
-              </AvatarFallback>
-            </Avatar>
-            <div className="flex-1 min-w-0">
-              <p className="text-sm font-medium truncate" data-testid={`text-member-name-${member.userId}`}>{member.displayName}</p>
-            </div>
-            <Badge variant={member.role === "owner" ? "default" : "secondary"} className="text-xs capitalize shrink-0">{member.role}</Badge>
-            {isOwner && member.userId !== currentUserId && (
-              <Button
-                size="icon"
-                variant="ghost"
-                className="h-7 w-7 text-destructive hover:text-destructive shrink-0"
-                onClick={() => removeMemberMutation.mutate(member.userId)}
-                disabled={removeMemberMutation.isPending}
-                aria-label={`Remove ${member.displayName} from household`}
-                data-testid={`button-remove-member-${member.userId}`}
-              >
-                <UserMinus className="h-3.5 w-3.5" />
-              </Button>
-            )}
-          </div>
-        ))}
-      </div>
-
-      {/* Shared vs Private info */}
-      <div className="grid grid-cols-2 gap-3 rounded-lg bg-muted/40 px-4 py-3 text-xs">
-        <div>
-          <p className="font-semibold text-foreground mb-1">Shared with household</p>
-          <ul className="text-muted-foreground space-y-0.5">
-            <li>Planner</li>
-            <li>Shopping basket</li>
-            <li>Larder</li>
-            <li>Freezer meals</li>
-          </ul>
-        </div>
-        <div>
-          <p className="font-semibold text-foreground mb-1">Stays private</p>
-          <ul className="text-muted-foreground space-y-0.5">
-            <li>Goals</li>
-            <li>Preferences</li>
-            <li>Health data</li>
-          </ul>
-        </div>
-      </div>
-
-      <Separator />
-
-      {/* Join household */}
-      {!showJoin ? (
-        <Button variant="outline" size="sm" className="w-full" onClick={() => setShowJoin(true)} data-testid="button-show-join">
-          Join a different household
-        </Button>
-      ) : (
-        <div className="space-y-2">
-          <p className="text-xs text-muted-foreground">Enter an invite code to join another household. Your current household data will remain behind.</p>
-          <div className="flex gap-2">
-            <Input
-              value={joinCode}
-              onChange={e => setJoinCode(e.target.value.toUpperCase())}
-              placeholder="INVITE CODE"
-              aria-label="Invite code"
-              className="h-8 text-sm font-mono tracking-wider uppercase"
-              data-testid="input-join-code"
-              onKeyDown={e => { if (e.key === "Enter") joinMutation.mutate(joinCode.trim()); if (e.key === "Escape") setShowJoin(false); }}
-            />
-            <Button variant="default" size="sm" onClick={() => joinMutation.mutate(joinCode.trim())} disabled={joinMutation.isPending || !joinCode.trim()} data-testid="button-join-household">
-              {joinMutation.isPending ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : "Join"}
-            </Button>
-            <Button size="sm" variant="ghost" onClick={() => setShowJoin(false)} aria-label="Cancel joining household" data-testid="button-cancel-join"><X className="h-3.5 w-3.5" /></Button>
-          </div>
-        </div>
-      )}
-
-      {/* Leave household */}
-      {!showLeaveConfirm ? (
-        <Button variant="ghost" size="sm" className="w-full text-destructive hover:text-destructive" onClick={() => setShowLeaveConfirm(true)} data-testid="button-leave-household">
-          <LogOut className="h-3.5 w-3.5 mr-1.5" /> Leave household
-        </Button>
-      ) : (
-        <div className="rounded-lg border border-destructive/30 bg-destructive/5 p-3 space-y-2">
-          <p className="text-sm text-destructive font-medium">Leave this household?</p>
-          <p className="text-xs text-muted-foreground">You'll be moved to a new solo household. Your personal data stays with you; shared household data stays here.</p>
-          <div className="flex gap-2">
-            <Button size="sm" variant="destructive" onClick={() => leaveMutation.mutate()} disabled={leaveMutation.isPending} data-testid="button-confirm-leave">
-              {leaveMutation.isPending ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : "Confirm leave"}
-            </Button>
-            <Button size="sm" variant="ghost" onClick={() => setShowLeaveConfirm(false)} data-testid="button-cancel-leave">Cancel</Button>
-          </div>
-        </div>
-      )}
-    </Card>
-  );
-}
-
-// ─── Household Eaters Section ────────────────────────────────────────────────
-
-const DIET_OPTIONS_FOR_EATER = DIET_PATTERN_OPTIONS;
-
-function EaterForm({
-  displayName, setDisplayName,
-  selectedDiets, toggleDiet,
-  selectedRestrictions, toggleRestriction,
-}: {
-  displayName: string; setDisplayName: (v: string) => void;
-  selectedDiets: string[]; toggleDiet: (v: string) => void;
-  selectedRestrictions: string[]; toggleRestriction: (v: string) => void;
-}) {
-  return (
-    <div className="space-y-4 py-1">
-      <div className="space-y-1.5">
-        <Label htmlFor="eater-name" className="text-sm">Name</Label>
-        <Input
-          id="eater-name"
-          value={displayName}
-          onChange={e => setDisplayName(e.target.value)}
-          placeholder="e.g. Lily"
-          className="h-8 text-sm"
-          data-testid="input-eater-name"
-        />
-      </div>
-      <div className="space-y-1.5">
-        <Label className="text-sm">Diet (optional)</Label>
-        <div className="flex flex-wrap gap-1.5">
-          {DIET_OPTIONS_FOR_EATER.map(opt => (
-            <button key={opt.value} type="button" onClick={() => toggleDiet(opt.value)}
-              className={`text-xs px-2.5 py-1 rounded-full border transition-colors ${selectedDiets.includes(opt.value) ? "bg-primary text-primary-foreground border-primary" : "border-border text-muted-foreground hover:border-foreground"}`}
-              data-testid={`toggle-diet-${opt.value}`}>{opt.label}</button>
-          ))}
-        </div>
-      </div>
-      <div className="space-y-1.5">
-        <Label className="text-sm">Allergies &amp; intolerances (optional)</Label>
-        <div className="flex flex-wrap gap-1.5">
-          {ALLERGY_INTOLERANCE_OPTIONS.map(opt => (
-            <button key={opt.value} type="button" onClick={() => toggleRestriction(opt.value)}
-              className={`text-xs px-2.5 py-1 rounded-full border transition-colors ${selectedRestrictions.includes(opt.value) ? "bg-destructive text-destructive-foreground border-destructive" : "border-border text-muted-foreground hover:border-foreground"}`}
-              data-testid={`toggle-restriction-${opt.value}`}>{opt.label}</button>
-          ))}
-        </div>
-      </div>
-    </div>
-  );
-}
-
-function HouseholdEatersSection() {
-  const { toast } = useToast();
-  const queryClient = useQueryClient();
-
-  // add dialog state
-  const [open, setOpen] = useState(false);
-  const [displayName, setDisplayName] = useState("");
-  const [selectedDiets, setSelectedDiets] = useState<string[]>([]);
-  const [selectedRestrictions, setSelectedRestrictions] = useState<string[]>([]);
-
-  // edit dialog state
-  const [editingEater, setEditingEater] = useState<HouseholdEater | null>(null);
-  const [editName, setEditName] = useState("");
-  const [editDiets, setEditDiets] = useState<string[]>([]);
-  const [editRestrictions, setEditRestrictions] = useState<string[]>([]);
-
-  const { data: eaters = [], isPending: isLoading } = useQuery<Array<HouseholdEater & {
-    reportedHealthContext?: Array<{ id: string; fact: string; reportedAt: string }>;
-    nutritionFocuses?: Array<{ id: string; focus: string; reportedAt: string }>;
-  }>>({
-    queryKey: ["/api/household/eaters"],
-  });
-
-  const addMutation = useMutation({
-    mutationFn: (body: { displayName: string; defaultDietTypes: string[]; hardRestrictions: string[] }) =>
-      apiRequest("POST", "/api/household/eaters", body),
-    onSuccess: () => {
-      toast({ title: "Child eater added" });
-      queryClient.invalidateQueries({ queryKey: ["/api/household/eaters"] });
-      setOpen(false);
-      setDisplayName("");
-      setSelectedDiets([]);
-      setSelectedRestrictions([]);
-    },
-    onError: (err: any) => toast({ variant: "destructive", title: "Could not add eater", description: err?.message || "Please try again." }),
-  });
-
-  const editMutation = useMutation({
-    mutationFn: ({ id, body }: { id: string; body: { displayName: string; defaultDietTypes: string[]; hardRestrictions: string[] } }) =>
-      apiRequest("PATCH", `/api/household/eaters/${id}`, body),
-    onSuccess: () => {
-      toast({ title: "Eater updated" });
-      queryClient.invalidateQueries({ queryKey: ["/api/household/eaters"] });
-      // NSR1 Phase 1 (allergy safety): editing an eater can be the account holder's own
-      // row, whose restrictions the Personal "Allergies & Intolerances" surface reads
-      // from /api/profile. Invalidate it too so the two allergy surfaces never diverge.
-      queryClient.invalidateQueries({ queryKey: ["/api/profile"] });
-      setEditingEater(null);
-    },
-    onError: (err: any) => toast({ variant: "destructive", title: "Could not update eater", description: err?.message || "Please try again." }),
-  });
-
-  const openEdit = (eater: HouseholdEater) => {
-    setEditingEater(eater);
-    setEditName(eater.displayName);
-    setEditDiets([...eater.defaultDietTypes]);
-    setEditRestrictions([...eater.hardRestrictions]);
-  };
-
-  const toggleDiet = (v: string) =>
-    setSelectedDiets(prev => prev.includes(v) ? prev.filter(x => x !== v) : [...prev, v]);
-
-  const toggleRestriction = (v: string) =>
-    setSelectedRestrictions(prev => prev.includes(v) ? prev.filter(x => x !== v) : [...prev, v]);
-
-  const toggleEditDiet = (v: string) =>
-    setEditDiets(prev => prev.includes(v) ? prev.filter(x => x !== v) : [...prev, v]);
-
-  const toggleEditRestriction = (v: string) =>
-    setEditRestrictions(prev => prev.includes(v) ? prev.filter(x => x !== v) : [...prev, v]);
-
-  if (isLoading) return null;
-
-  return (
-    <>
-      <Card className="p-4 sm:p-5 space-y-3 sm:space-y-4" data-testid="card-household-eaters">
-        <div className="flex items-center gap-2 min-w-0">
-          <Baby className="h-4 w-4 text-muted-foreground shrink-0" />
-          <h3 className="text-sm font-medium shrink-0">Household Eaters</h3>
-          <span className="text-xs text-muted-foreground min-w-0 truncate">— who gets meals planned for them</span>
-        </div>
-
-        {eaters.length === 0 ? (
-          <EmptyState
-            variant="empty"
-            size="compact"
-            icon={Baby}
-            title="No eaters yet"
-            description="Adult members are synced automatically."
-          />
-        ) : (
-          <div className="space-y-2">
-            {eaters.map(eater => (
-              <div key={eater.id} className="flex items-start gap-3" data-testid={`row-eater-${eater.id}`}>
-                {/* CONV1 BEH-1 — this was a Baby icon for kind === "child". `kind` is
-                    about account backing, never age (THA holds no age for anyone), so a
-                    live-in grandparent with no account was drawn as a baby. One icon for
-                    every eater: THA does not claim to know who is a child. */}
-                <div className="h-7 w-7 rounded-full bg-muted flex items-center justify-center shrink-0 mt-0.5">
-                  <PersonStanding className="h-3.5 w-3.5 text-muted-foreground" />
-                </div>
-                <div className="flex-1 min-w-0">
-                  <p className="text-sm font-medium" data-testid={`text-eater-name-${eater.id}`}>{eater.displayName}</p>
-                  {(eater.defaultDietTypes.length > 0 || eater.hardRestrictions.length > 0) && (
-                    <div className="flex flex-wrap gap-1 mt-1">
-                      {eater.defaultDietTypes.map(diet => (
-                        <span key={diet} className="text-xs px-2 py-0.5 rounded-full bg-muted border border-border text-muted-foreground">
-                          {formatDietLabel(diet)}
-                        </span>
-                      ))}
-                      {eater.hardRestrictions.map(r => (
-                        isDietaryExclusionOnly(r) ? (
-                          <span key={r} className="text-xs px-2 py-0.5 rounded-full bg-muted border border-border text-muted-foreground" title="Dietary exclusion — not a declared allergy">
-                            {formatDietLabel(r)}
-                          </span>
-                        ) : (
-                          <span key={r} className="text-xs px-2 py-0.5 rounded-full bg-destructive/10 border border-destructive/20 text-destructive">
-                            {formatDietLabel(r)}
-                          </span>
-                        )
-                      ))}
-                    </div>
-                  )}
-                  {eater.reportedHealthContext?.length ? (
-                    <div className="mt-2 rounded-md border border-border/60 bg-muted/20 px-2.5 py-2" data-testid={`reported-health-context-${eater.id}`}>
-                      <p className="text-xs font-medium text-muted-foreground">Reported health information</p>
-                      <ul className="mt-1 space-y-1">
-                        {eater.reportedHealthContext.map((entry) => (
-                          <li key={entry.id} className="text-sm text-foreground">{entry.fact}</li>
-                        ))}
-                      </ul>
-                      <p className="mt-1 text-[11px] text-muted-foreground">Shared with Companion; not independently verified.</p>
-                    </div>
-                  ) : null}
-                  {eater.nutritionFocuses?.length ? (
-                    <div className="mt-2" data-testid={`nutrition-focuses-${eater.id}`}>
-                      <p className="text-xs font-medium text-muted-foreground">Nutrition focus</p>
-                      <div className="flex flex-wrap gap-1 mt-1">
-                        {eater.nutritionFocuses.map((entry) => (
-                          <Badge key={entry.id} variant="secondary">{nutritionFocusLabel(entry.focus) ?? entry.focus}</Badge>
-                        ))}
-                      </div>
-                      <p className="mt-1 text-[11px] text-muted-foreground">A food preference, not a medical target.</p>
-                    </div>
-                  ) : null}
-                </div>
-                <div className="flex items-center gap-1 shrink-0 mt-0.5">
-                  {/* CONV1 BEH-1 — this rendered the raw `kind` value ("Child" / "User").
-                      The badge states only what is known, and only when it explains
-                      something: this eater has no account of their own. */}
-                  {eater.kind === "no-account" && (
-                    <Badge variant="secondary" className="text-xs">
-                      No account
-                    </Badge>
-                  )}
-                  {/* CONV1 P4 (WRITE-2) — every eater is editable here now. The eater
-                      row is the canonical owner of each member's diets and
-                      restrictions; the old "adults are synced from their profile"
-                      read-time enrichment (and the 403 that enforced it) is retired. */}
-                  <Button
-                    size="icon"
-                    variant="ghost"
-                    className="h-7 w-7"
-                    onClick={() => openEdit(eater)}
-                    data-testid={`button-edit-eater-${eater.id}`}
-                    aria-label={`Edit ${eater.displayName}`}
-                  >
-                    <Pencil className="h-3.5 w-3.5" />
-                  </Button>
-                </div>
-              </div>
-            ))}
-          </div>
-        )}
-
-        <Button
-          size="sm"
-          variant="outline"
-          className="w-full"
-          onClick={() => setOpen(true)}
-          data-testid="button-add-child-eater"
-        >
-          <Plus className="h-3.5 w-3.5 mr-1.5" /> Add child eater
-        </Button>
-      </Card>
-
-      {/* Add dialog */}
-      <Dialog open={open} onOpenChange={v => { if (!v) { setOpen(false); setDisplayName(""); setSelectedDiets([]); setSelectedRestrictions([]); } }}>
-        <DialogContent className="max-w-sm" data-testid="dialog-add-child-eater">
-          <DialogHeader>
-            <DialogTitle>Add child eater</DialogTitle>
-            <DialogDescription>Add a child or household member without an account.</DialogDescription>
-          </DialogHeader>
-          <EaterForm
-            displayName={displayName} setDisplayName={setDisplayName}
-            selectedDiets={selectedDiets} toggleDiet={toggleDiet}
-            selectedRestrictions={selectedRestrictions} toggleRestriction={toggleRestriction}
-          />
-          <DialogFooter>
-            <Button variant="ghost" size="sm" onClick={() => setOpen(false)}>Cancel</Button>
-            <Button variant="default"
-              size="sm"
-              disabled={!displayName.trim() || addMutation.isPending}
-              onClick={() => addMutation.mutate({ displayName: displayName.trim(), defaultDietTypes: selectedDiets, hardRestrictions: selectedRestrictions })}
-              data-testid="button-confirm-add-eater"
-            >
-              {addMutation.isPending ? <Loader2 className="h-3.5 w-3.5 animate-spin mr-1" /> : null}
-              Add
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
-
-      {/* Edit dialog */}
-      <Dialog open={!!editingEater} onOpenChange={v => { if (!v) setEditingEater(null); }}>
-        <DialogContent className="max-w-sm" data-testid="dialog-edit-child-eater">
-          <DialogHeader>
-            <DialogTitle>Edit child eater</DialogTitle>
-            <DialogDescription>Update name and dietary preferences.</DialogDescription>
-          </DialogHeader>
-          <EaterForm
-            displayName={editName} setDisplayName={setEditName}
-            selectedDiets={editDiets} toggleDiet={toggleEditDiet}
-            selectedRestrictions={editRestrictions} toggleRestriction={toggleEditRestriction}
-          />
-          <DialogFooter>
-            <Button variant="ghost" size="sm" onClick={() => setEditingEater(null)}>Cancel</Button>
-            <Button variant="default"
-              size="sm"
-              disabled={!editName.trim() || editMutation.isPending}
-              onClick={() => editingEater && editMutation.mutate({ id: editingEater.id, body: { displayName: editName.trim(), defaultDietTypes: editDiets, hardRestrictions: editRestrictions } })}
-              data-testid="button-confirm-edit-eater"
-            >
-              {editMutation.isPending ? <Loader2 className="h-3.5 w-3.5 animate-spin mr-1" /> : null}
-              Save
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
-    </>
-  );
 }
 
 function ReportedHealthContextCard({ entries }: {
@@ -1557,7 +1029,13 @@ export function CalorieSettings({ profile, onSave }: { profile: ProfileData; onS
 export function GoalsPreferences({ profile, onSave, showDiet = true }: { profile: ProfileData; onSave: (data: any) => void; showDiet?: boolean }) {
   const prefs = profile.preferences || {};
   const [activity, setActivity] = useState<string>(prefs.activityLevel || profile.health.activityLevel || "moderate");
-  const [dietPattern, setDietPattern] = useState<string | null>(profile.dietPattern ?? null);
+  // 2026-11-22 — a person may hold more than one simultaneous hard pattern
+  // (Vegetarian AND Keto is a real, common combination). `dietPatterns` (plural)
+  // is now the authoritative selection state; `profile.dietPattern` (singular)
+  // only covers older responses, so it seeds the array when `dietPatterns` is absent.
+  const [dietPatterns, setDietPatterns] = useState<string[]>(
+    profile.dietPatterns ?? (profile.dietPattern ? [profile.dietPattern] : []),
+  );
   const [dietRestrictions, setDietRestrictions] = useState<string[]>(profile.dietRestrictions ?? []);
   const [eatingSchedule, setEatingSchedule] = useState<string | null>(profile.eatingSchedule ?? null);
   const [healthGoals, setHealthGoals] = useState<string[]>(prefs.healthGoals || []);
@@ -1569,7 +1047,7 @@ export function GoalsPreferences({ profile, onSave, showDiet = true }: { profile
 
   useEffect(() => {
     setActivity(prefs.activityLevel || profile.health.activityLevel || "moderate");
-    setDietPattern(profile.dietPattern ?? null);
+    setDietPatterns(profile.dietPatterns ?? (profile.dietPattern ? [profile.dietPattern] : []));
     setDietRestrictions(profile.dietRestrictions ?? []);
     setEatingSchedule(profile.eatingSchedule ?? null);
     setHealthGoals(prefs.healthGoals || []);
@@ -1577,8 +1055,13 @@ export function GoalsPreferences({ profile, onSave, showDiet = true }: { profile
   }, [
     prefs.activityLevel, JSON.stringify(prefs.healthGoals),
     profile.health.activityLevel,
-    profile.dietPattern, JSON.stringify(profile.dietRestrictions), profile.eatingSchedule,
+    profile.dietPattern, JSON.stringify(profile.dietPatterns), JSON.stringify(profile.dietRestrictions), profile.eatingSchedule,
   ]);
+
+  const toggleDietPattern = (pattern: string) => {
+    setDietPatterns(prev => prev.includes(pattern) ? prev.filter(x => x !== pattern) : [...prev, pattern]);
+    setDirty(true);
+  };
 
   const toggleRestriction = (r: string) => {
     setDietRestrictions(prev => prev.includes(r) ? prev.filter(x => x !== r) : [...prev, r]);
@@ -1592,7 +1075,7 @@ export function GoalsPreferences({ profile, onSave, showDiet = true }: { profile
 
   const save = () => {
     onSave({
-      dietPattern: dietPattern ?? null,
+      dietPatterns,
       dietRestrictions,
       eatingSchedule: eatingSchedule ?? null,
       preferences: { goalType: deriveGoalType(healthGoals), activityLevel: activity, healthGoals },
@@ -1601,8 +1084,8 @@ export function GoalsPreferences({ profile, onSave, showDiet = true }: { profile
   };
 
   // Summary text for each setting row
-  const cuisineSummary = dietPattern
-    ? (DIET_PATTERNS.find(d => d.value === dietPattern)?.label ?? dietPattern)
+  const cuisineSummary = dietPatterns.length > 0
+    ? dietPatterns.map(p => DIET_PATTERNS.find(d => d.value === p)?.label ?? p).join(" + ")
     : "Add yours";
   // NSR1 follow-up: stored dietRestrictions mixes declared medical allergies with
   // hard dietary exclusions the canonical restriction library itself tags as "not
@@ -1642,41 +1125,45 @@ export function GoalsPreferences({ profile, onSave, showDiet = true }: { profile
         {showDiet && (
           <>
             <SettingRow label="Dietary Pattern" summary={cuisineSummary} testId="row-cuisine">
+              {/* 2026-11-22 — multi-select: a person may hold more than one
+                  simultaneous hard pattern (Vegetarian AND Keto is a real, common
+                  combination). "None" clears every selection; any other badge
+                  toggles independently of the others. */}
               <div className="flex flex-wrap gap-2 pt-1">
                 <Badge
-                  variant={!dietPattern ? "default" : "outline"}
+                  variant={dietPatterns.length === 0 ? "default" : "outline"}
                   role="button"
                   tabIndex={0}
                   className="cursor-pointer"
-                  onClick={() => { setDietPattern(null); setDirty(true); }}
+                  onClick={() => { setDietPatterns([]); setDirty(true); }}
                   onKeyDown={(e) => {
                     if (e.key === "Enter" || e.key === " ") {
                       if (e.key === " ") e.preventDefault();
-                      setDietPattern(null); setDirty(true);
+                      setDietPatterns([]); setDirty(true);
                     }
                   }}
                   data-testid="badge-diet-pattern-none"
                 >
-                  {!dietPattern && <Check className="h-3 w-3 mr-1" />}
+                  {dietPatterns.length === 0 && <Check className="h-3 w-3 mr-1" />}
                   None
                 </Badge>
                 {DIET_PATTERNS.map((d) => (
                   <Badge
                     key={d.value}
-                    variant={dietPattern === d.value ? "default" : "outline"}
+                    variant={dietPatterns.includes(d.value) ? "default" : "outline"}
                     role="button"
                     tabIndex={0}
                     className="cursor-pointer"
-                    onClick={() => { setDietPattern(dietPattern === d.value ? null : d.value); setDirty(true); }}
+                    onClick={() => toggleDietPattern(d.value)}
                     onKeyDown={(e) => {
                       if (e.key === "Enter" || e.key === " ") {
                         if (e.key === " ") e.preventDefault();
-                        setDietPattern(dietPattern === d.value ? null : d.value); setDirty(true);
+                        toggleDietPattern(d.value);
                       }
                     }}
                     data-testid={`badge-diet-pattern-${d.value}`}
                   >
-                    {dietPattern === d.value && <Check className="h-3 w-3 mr-1" />}
+                    {dietPatterns.includes(d.value) && <Check className="h-3 w-3 mr-1" />}
                     {d.label}
                   </Badge>
                 ))}
@@ -2210,6 +1697,84 @@ function CompanionVoiceSettings({
               </div>
               <p className="text-xs text-muted-foreground mt-0.5 leading-snug">
                 {display.description}
+              </p>
+            </button>
+          );
+        })}
+      </div>
+    </Card>
+  );
+}
+
+/**
+ * 2026-12-01 (owner-reported) — the "Remember my choice" setting behind the
+ * recipe-edit Save prompt (client/src/pages/meal-detail-page.tsx). Lives in
+ * its own small table-backed setting (not the generic `prefs` object this
+ * page's other sections share) because it is written from two different
+ * places — the prompt's checkbox, and this page — and a dedicated
+ * GET/PATCH pair (/api/user/meal-edit-settings) keeps both honest about the
+ * one real value, the same pattern this app already uses for planner/
+ * intelligence settings.
+ */
+const SAVE_BEHAVIOR_OPTIONS: Array<{ id: "ask" | "overwrite" | "save-as"; label: string; description: string }> = [
+  { id: "ask", label: "Always ask", description: "Shows the choice every time you save an edited recipe." },
+  { id: "overwrite", label: "Always overwrite", description: "Updates the recipe everywhere it's used, including other weeks you've already planned it, no prompt." },
+  { id: "save-as", label: "Always save as new", description: "Keeps the original untouched and creates a new copy, no prompt." },
+];
+
+function MealEditSaveSettings() {
+  const queryClient = useQueryClient();
+  const { data } = useQuery<{ saveBehavior: "ask" | "overwrite" | "save-as" }>({
+    queryKey: ["/api/user/meal-edit-settings"],
+    queryFn: async () => {
+      const res = await fetch("/api/user/meal-edit-settings", { credentials: "include" });
+      if (!res.ok) return { saveBehavior: "ask" as const };
+      return res.json();
+    },
+  });
+  const selected = data?.saveBehavior ?? "ask";
+
+  const saveBehaviorMutation = useMutation({
+    mutationFn: async (saveBehavior: "ask" | "overwrite" | "save-as") => {
+      await apiRequest('PATCH', "/api/user/meal-edit-settings", { saveBehavior });
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["/api/user/meal-edit-settings"] });
+    },
+  });
+
+  return (
+    <Card className="p-4 sm:p-5" data-testid="card-meal-edit-save-settings">
+      <div className="flex items-center gap-2 mb-1">
+        <Save className="h-4 w-4 text-muted-foreground" />
+        <h3 className="text-sm font-medium">Saving an edited recipe</h3>
+      </div>
+      <p className="text-xs text-muted-foreground mb-3">
+        When you edit a recipe you own and hit Save, THA can ask what you want each time, or always do the same thing.
+      </p>
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+        {SAVE_BEHAVIOR_OPTIONS.map((option) => {
+          const isSelected = option.id === selected;
+          return (
+            <button
+              key={option.id}
+              type="button"
+              onClick={() => saveBehaviorMutation.mutate(option.id)}
+              aria-pressed={isSelected}
+              className={cn(
+                "text-left rounded-lg border p-3 transition-colors",
+                isSelected
+                  ? "border-primary bg-primary/5"
+                  : "border-border/60 hover:bg-muted/50",
+              )}
+              data-testid={`button-save-behavior-${option.id}`}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-sm font-medium">{option.label}</span>
+                {isSelected && <Check className="h-4 w-4 text-primary shrink-0" />}
+              </div>
+              <p className="text-xs text-muted-foreground mt-0.5 leading-snug">
+                {option.description}
               </p>
             </button>
           );

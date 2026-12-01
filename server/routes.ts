@@ -7528,6 +7528,41 @@ Example output: [{"productName":"Chicken breast","quantity":null,"unit":null},{"
     }
   });
 
+  // 2026-12-01 (owner-reported) — the remembered choice behind the recipe
+  // edit Save prompt's "Remember my choice" checkbox, surfaced separately in
+  // Profile so it can be reviewed/changed without re-triggering the prompt.
+  app.get("/api/user/meal-edit-settings", async (req, res) => {
+    if (!req.isAuthenticated()) return res.sendStatus(401);
+    try {
+      const prefs = await storage.getUserPreferences(req.user!.id);
+      res.json({ saveBehavior: prefs?.mealEditSaveBehavior ?? "ask" });
+    } catch (err) {
+      console.error("Error fetching meal edit settings:", err);
+      res.status(500).json({ message: "Failed to fetch settings" });
+    }
+  });
+
+  const mealEditSettingsSchema = z.object({
+    saveBehavior: z.enum(["ask", "overwrite", "save-as"]),
+  });
+
+  app.patch("/api/user/meal-edit-settings", async (req, res) => {
+    if (!req.isAuthenticated()) return res.sendStatus(401);
+    try {
+      const parsed = mealEditSettingsSchema.parse(req.body);
+      const existing = await storage.getUserPreferences(req.user!.id);
+      const merged = { ...(existing || {}), mealEditSaveBehavior: parsed.saveBehavior };
+      const result = await storage.upsertUserPreferences(req.user!.id, merged as any);
+      res.json({ saveBehavior: result.mealEditSaveBehavior });
+    } catch (err) {
+      if (err instanceof z.ZodError) {
+        return res.status(400).json({ message: "Invalid settings" });
+      }
+      console.error("Error updating meal edit settings:", err);
+      res.status(500).json({ message: "Failed to update settings" });
+    }
+  });
+
   app.get("/api/user/planner-settings", async (req, res) => {
     if (!req.isAuthenticated()) return res.sendStatus(401);
     try {

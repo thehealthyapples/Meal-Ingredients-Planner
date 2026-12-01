@@ -7,11 +7,12 @@ import { type Meal, type Nutrition, type MealAllergen, type Diet, type MealDiet,
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
+import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription } from "@/components/ui/dialog";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
-import { Loader2, ChefHat, Pencil, Trash2, ShoppingBasket, AlertTriangle, RefreshCw, Plus, X, Save, Minus, Flame, Beef, Wheat, Droplets, Cookie, Droplet, Users, Leaf, Zap, TrendingDown, Sprout, Clock, AlarmClock, ListPlus, Wand2, Check, ChevronDown } from "lucide-react";
+import { Loader2, ChefHat, Pencil, Trash2, ShoppingBasket, AlertTriangle, RefreshCw, Plus, X, Save, Minus, Flame, Beef, Wheat, Droplets, Cookie, Droplet, Users, Leaf, Zap, TrendingDown, Sprout, Clock, AlarmClock, ListPlus, Wand2, Check } from "lucide-react";
 import { WorkspaceHeader, pageContainerClass } from "@/components/workspace-header";
 import { EmptyState } from "@/components/ui/empty-state";
 import { appendPendingIngredient } from "@/lib/quick-list";
@@ -26,6 +27,7 @@ import { MealFamilyConfidence } from "@/components/meal-detail/MealFamilyConfide
 import { HouseholdAdaptationsSummary } from "@/components/meal-detail/HouseholdAdaptationsSummary";
 import { useMealFoodIntelligence, MealDiscoveryRow } from "@/components/meal-detail/MealFoodIntelligenceSection";
 import { invalidateMealLibrary } from "@/hooks/use-meals";
+import { useUser } from "@/hooks/use-user";
 
 type SwapGoal = "vegetarian" | "keto" | "lower-cost" | "less-processed" | "under-time" | "household";
 
@@ -78,6 +80,22 @@ function generateSchedule(
 
 type AdaptGoalResult = { goal: SwapGoal; result: AdaptResult };
 
+const GUIDED_COOKING_STORAGE_PREFIX = "tha:guided-cooking:v1:";
+
+function fingerprintInstructions(instructions: string[]): string {
+  const source = JSON.stringify(instructions);
+  let first = 2166136261;
+  let second = 5381;
+
+  for (let index = 0; index < source.length; index += 1) {
+    const code = source.charCodeAt(index);
+    first = Math.imul(first ^ code, 16777619);
+    second = Math.imul(second ^ code, 0x5bd1e995);
+  }
+
+  return `${instructions.length}:${source.length}:${(first >>> 0).toString(36)}:${(second >>> 0).toString(36)}`;
+}
+
 const ADAPT_ACTIONS: { goal: SwapGoal; icon: JSX.Element; label: string }[] = [
   { goal: "household",    icon: <Users      className="h-3.5 w-3.5" />, label: "Adapt for my household"   },
   { goal: "vegetarian",  icon: <Leaf       className="h-3.5 w-3.5" />, label: "Make this vegetarian"     },
@@ -92,6 +110,7 @@ export default function MealDetailPage() {
   const [, navigate] = useLocation();
   const { toast } = useToast();
   const { density } = useAdaptiveDensity();
+  const { user } = useUser();
   const queryClient = useQueryClient();
   const mealId = params?.id ? Number(params.id) : null;
 
@@ -112,8 +131,12 @@ export default function MealDetailPage() {
   // Edit mode: false by default; auto-enabled when URL contains ?edit=1 (set on copy creation).
   // Exiting edit mode (after save) hides inline controls until the user clicks Edit again.
   const [isEditing, setIsEditing] = useState(false);
-  const [saveMenuOpen, setSaveMenuOpen] = useState(false);
-  const saveMenuTimeRef = useRef<number>(0);
+  // 2026-12-01 (owner-reported) — replaces the old chevron/Popover "Save as"
+  // menu (easy to miss entirely) with an explicit dialog, and the old
+  // always-both-visible header+floating Save buttons with one responsive
+  // pair that share this same dialog/remembered-choice logic.
+  const [saveChoiceOpen, setSaveChoiceOpen] = useState(false);
+  const [rememberSaveChoice, setRememberSaveChoice] = useState(false);
 
   const [editName, setEditName] = useState("");
   const [editIngredients, setEditIngredients] = useState<string[]>([]);
@@ -127,6 +150,10 @@ export default function MealDetailPage() {
   const [activeComponent, setActiveComponent] = useState<string | null>(null);
   const [componentDurations, setComponentDurations] = useState<Record<string, number>>({});
   const [serveTime, setServeTime] = useState("17:00");
+  const [guidedCooking, setGuidedCooking] = useState(false);
+  const [guidedStepIndex, setGuidedStepIndex] = useState(0);
+  const [guidedCookingHydratedFor, setGuidedCookingHydratedFor] = useState("");
+  const guidedStepRef = useRef<HTMLDivElement>(null);
 
   const { data: meal, isPending: mealLoading } = useQuery<Meal>({
     queryKey: [api.meals.list.path, mealId],
@@ -139,6 +166,105 @@ export default function MealDetailPage() {
   });
 
   const isEditedCopy = !!meal?.originalMealId;
+  // 2026-12-01 (owner-reported) — editing used to ALWAYS fork a new "Edited
+  // copy" the instant you clicked Edit, even on a meal only you own with
+  // nothing else referencing it. That's the right protection for a meal you
+  // don't own (a shared system meal, or — defensively — anyone else's), since
+  // overwriting it would silently change what another household's planner
+  // entry or an already-open guided-cooking session points at. But it's pure
+  // friction for your own meal: a fork nobody asked for, invisible to
+  // whatever still has the original open. This mirrors PUT /api/meals/:id's
+  // own real authorization rule (meal.userId !== req.user.id → 404) instead
+  // of a separate client-side guess, so the UI never offers an "overwrite"
+  // path the server would refuse anyway.
+  const canEditInPlace = isEditedCopy || (!!meal && !!user && meal.userId === user.id);
+  const mealInstructions = meal?.instructions ?? [];
+  const visibleGuidedStepIndex = Math.min(
+    guidedStepIndex,
+    Math.max(0, mealInstructions.length - 1),
+  );
+  const guidedStorageKey = mealId ? `${GUIDED_COOKING_STORAGE_PREFIX}${mealId}` : "";
+  const guidedInstructionsFingerprint = useMemo(
+    () => fingerprintInstructions(mealInstructions),
+    [mealInstructions],
+  );
+  const guidedSnapshotKey = `${guidedStorageKey}:${guidedInstructionsFingerprint}`;
+  const canUseGuidedCooking = !!meal
+    && meal.mealFormat !== "grouped"
+    && mealInstructions.length > 0
+    && !isEditing;
+
+  useEffect(() => {
+    setGuidedCooking(false);
+    setGuidedStepIndex(0);
+    setGuidedCookingHydratedFor("");
+
+    if (!canUseGuidedCooking) return;
+
+    let restoredStepIndex = 0;
+    try {
+      const raw = window.sessionStorage.getItem(guidedStorageKey);
+      if (raw) {
+        const stored = JSON.parse(raw) as {
+          version?: number;
+          fingerprint?: string;
+          stepIndex?: number;
+        };
+        if (
+          stored.version === 1
+          && stored.fingerprint === guidedInstructionsFingerprint
+          && Number.isInteger(stored.stepIndex)
+          && (stored.stepIndex as number) >= 0
+          && (stored.stepIndex as number) < mealInstructions.length
+        ) {
+          restoredStepIndex = stored.stepIndex as number;
+        }
+      }
+    } catch {
+      // Session storage can be unavailable; guided cooking still works in memory.
+    }
+
+    setGuidedStepIndex(restoredStepIndex);
+    setGuidedCookingHydratedFor(guidedSnapshotKey);
+
+    const route = new URL(window.location.href);
+    if (route.searchParams.get("guided") === "1") {
+      setGuidedCooking(true);
+      route.searchParams.delete("guided");
+      window.history.replaceState(window.history.state, "", `${route.pathname}${route.search}${route.hash}`);
+    }
+  }, [
+    canUseGuidedCooking,
+    guidedInstructionsFingerprint,
+    guidedSnapshotKey,
+    guidedStorageKey,
+    mealInstructions.length,
+  ]);
+
+  useEffect(() => {
+    if (!canUseGuidedCooking || guidedCookingHydratedFor !== guidedSnapshotKey) return;
+
+    try {
+      window.sessionStorage.setItem(guidedStorageKey, JSON.stringify({
+        version: 1,
+        fingerprint: guidedInstructionsFingerprint,
+        stepIndex: guidedStepIndex,
+      }));
+    } catch {
+      // Session storage can be unavailable; guided cooking still works in memory.
+    }
+  }, [
+    canUseGuidedCooking,
+    guidedCookingHydratedFor,
+    guidedInstructionsFingerprint,
+    guidedSnapshotKey,
+    guidedStorageKey,
+    guidedStepIndex,
+  ]);
+
+  useEffect(() => {
+    if (guidedCooking && canUseGuidedCooking) guidedStepRef.current?.focus();
+  }, [guidedCooking, canUseGuidedCooking]);
 
   const initEditState = useCallback((m: Meal) => {
     setEditName(m.name);
@@ -149,10 +275,10 @@ export default function MealDetailPage() {
   }, []);
 
   useEffect(() => {
-    if (meal && isEditedCopy) {
+    if (meal && canEditInPlace) {
       initEditState(meal);
     }
-  }, [meal, isEditedCopy, initEditState]);
+  }, [meal, canEditInPlace, initEditState]);
 
   useEffect(() => {
     if (meal) {
@@ -317,6 +443,46 @@ export default function MealDetailPage() {
       toast({ title: "Couldn't save it as a new recipe", description: "Try again in a moment.", variant: "destructive" });
     },
   });
+
+  // 2026-12-01 — the "Remember my choice" setting behind the Save prompt.
+  // Lives in Profile too (client/src/pages/profile-page.tsx), reading/writing
+  // the exact same endpoint, so a choice made either place is honoured by both.
+  const { data: mealEditSettings } = useQuery<{ saveBehavior: "ask" | "overwrite" | "save-as" }>({
+    queryKey: ["/api/user/meal-edit-settings"],
+    queryFn: async () => {
+      const res = await fetch("/api/user/meal-edit-settings", { credentials: "include" });
+      if (!res.ok) return { saveBehavior: "ask" as const };
+      return res.json();
+    },
+  });
+
+  const rememberSaveBehaviorMutation = useMutation({
+    mutationFn: async (saveBehavior: "overwrite" | "save-as") => {
+      await apiRequest('PATCH', "/api/user/meal-edit-settings", { saveBehavior });
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["/api/user/meal-edit-settings"] });
+    },
+  });
+
+  /** Single entry point for both the header and floating Save buttons. */
+  const handleSaveClick = () => {
+    if (mealEditSettings?.saveBehavior === "overwrite") { saveMutation.mutate(); return; }
+    if (mealEditSettings?.saveBehavior === "save-as") { saveAsMutation.mutate(); return; }
+    setRememberSaveChoice(false);
+    setSaveChoiceOpen(true);
+  };
+
+  const confirmSaveChoice = (choice: "overwrite" | "save-as") => {
+    setSaveChoiceOpen(false);
+    // Codex review (2026-12-01) — only remember a choice once the save it
+    // describes actually succeeded. Firing both mutations independently
+    // meant a failed save could still leave "always overwrite" remembered,
+    // skipping the dialog next time for a choice that was never proven to work.
+    const onSuccess = () => { if (rememberSaveChoice) rememberSaveBehaviorMutation.mutate(choice); };
+    if (choice === "overwrite") saveMutation.mutate(undefined, { onSuccess });
+    else saveAsMutation.mutate(undefined, { onSuccess });
+  };
 
   const deleteMutation = useMutation({
     mutationFn: async () => {
@@ -495,42 +661,28 @@ export default function MealDetailPage() {
     <WorkspaceHeader
       realm="cookbook"
       wide
-      title={isEditedCopy && isEditing ? editName : meal.name}
+      title={canEditInPlace && isEditing ? editName : meal.name}
       back={{ href: "/cookbook", label: "Cookbook" }}
       actions={
         <div className="flex items-center gap-2 flex-wrap">
           <div className="flex items-center gap-1 rounded-md border border-[var(--realm-border)] px-1 py-0.5">
-            {/* Save split button: shown only when editing a copy */}
-            {isEditedCopy && isEditing && (
-              <div className="flex items-center">
-                <Button size="sm" variant="outline" className="border-0 pl-2.5 pr-1.5 text-xs realm-banner-btn rounded-r-none border-r border-[var(--realm-border)]" onClick={() => saveMutation.mutate()} disabled={saveMutation.isPending || saveAsMutation.isPending || !hasChanges} data-testid="button-save-recipe">
-                  {saveMutation.isPending ? <Loader2 className="h-3.5 w-3.5 mr-1 animate-spin" /> : <Save className="h-3.5 w-3.5 mr-1" />}
-                  Save
-                </Button>
-                <Popover open={saveMenuOpen} onOpenChange={(open) => { if (open) saveMenuTimeRef.current = Date.now(); setSaveMenuOpen(open); }}>
-                  <PopoverTrigger asChild>
-                    <Button size="sm" variant="outline" className="border-0 px-1.5 text-xs realm-banner-btn rounded-l-none" aria-label="More save options" disabled={saveMutation.isPending || saveAsMutation.isPending} data-testid="button-save-menu-trigger">
-                      <ChevronDown className="h-3 w-3 opacity-60" />
-                    </Button>
-                  </PopoverTrigger>
-                  <PopoverContent className="w-44 p-1" align="end" data-testid="popover-save-menu"
-                    onPointerDownOutside={(e) => { if (Date.now() - saveMenuTimeRef.current < 300) e.preventDefault(); }}
-                    onFocusOutside={(e) => { if (Date.now() - saveMenuTimeRef.current < 300) e.preventDefault(); }}
-                  >
-                    <button className="w-full flex items-center gap-2 px-2 py-1.5 rounded-md text-sm hover:bg-accent transition-colors text-left" onClick={() => { setSaveMenuOpen(false); saveMutation.mutate(); }} data-testid="button-save-overwrite" disabled={!hasChanges}>
-                      <Save className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
-                      Save
-                    </button>
-                    <button className="w-full flex items-center gap-2 px-2 py-1.5 rounded-md text-sm hover:bg-accent transition-colors text-left" onClick={() => { setSaveMenuOpen(false); saveAsMutation.mutate(); }} data-testid="button-save-as" disabled={saveAsMutation.isPending}>
-                      {saveAsMutation.isPending ? <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" /> : <Save className="h-3.5 w-3.5 text-muted-foreground shrink-0" />}
-                      Save as new recipe
-                    </button>
-                  </PopoverContent>
-                </Popover>
-              </div>
+            {/* Save button: shown while editing anything directly editable —
+                an already-forked copy, or an original meal you own outright.
+                Desktop only (sm: breakpoint) — the floating button below is
+                this same action for narrow/mobile screens. Both route
+                through handleSaveClick, which opens the Save-choice dialog
+                unless a "remembered" behaviour is already set, so there is
+                exactly one place the choice/remember logic lives. */}
+            {canEditInPlace && isEditing && (
+              <Button size="sm" variant="outline" className="hidden sm:inline-flex border-0 px-2.5 text-xs realm-banner-btn" onClick={handleSaveClick} disabled={saveMutation.isPending || saveAsMutation.isPending || !hasChanges} data-testid="button-save-recipe">
+                {(saveMutation.isPending || saveAsMutation.isPending) ? <Loader2 className="h-3.5 w-3.5 mr-1 animate-spin" /> : <Save className="h-3.5 w-3.5 mr-1" />}
+                Save
+              </Button>
             )}
-            {/* Edit button: shown on a saved copy in view mode */}
-            {isEditedCopy && !isEditing && (
+            {/* Edit button: shown in view mode for anything directly
+                editable — an already-forked copy, or an original meal you
+                own outright. Edits in place; no fork. */}
+            {canEditInPlace && !isEditing && (
               <Button size="sm" variant="outline" className="border-0 px-2.5 text-xs realm-banner-btn" onClick={() => setIsEditing(true)} data-testid="button-enter-edit">
                 <Pencil className="h-3.5 w-3.5 mr-1" />
                 Edit
@@ -546,7 +698,12 @@ export default function MealDetailPage() {
                 Quick List
               </Button>
             )}
-            {!isEditedCopy && (
+            {/* Edit button: shown only for a meal you don't own (a shared
+                system meal, or defensively anyone else's) — always forks a
+                private copy first, since PUT /api/meals/:id would 404 on a
+                direct save here and other owners' planner entries/sessions
+                must not see your edit. */}
+            {!canEditInPlace && (
               <Button size="sm" variant="outline" className="border-0 px-2.5 text-xs realm-banner-btn" onClick={() => copyMutation.mutate()} disabled={copyMutation.isPending} data-testid="button-edit-copy">
                 {copyMutation.isPending ? <Loader2 className="h-3.5 w-3.5 mr-1 animate-spin" /> : <Pencil className="h-3.5 w-3.5 mr-1" />}
                 Edit
@@ -623,7 +780,7 @@ export default function MealDetailPage() {
       animate={{ opacity: 1, y: 0 }}
       className={pageContainerClass(true)}
     >
-      {isEditedCopy && isEditing && (
+      {canEditInPlace && isEditing && (
         <div className="mb-4 flex items-center gap-2">
           <Input
             value={editName}
@@ -632,10 +789,12 @@ export default function MealDetailPage() {
             aria-label="Recipe name"
             data-testid="input-edit-name"
           />
-          <Badge variant="secondary" className="text-xs shrink-0" data-testid="badge-edited-copy">
-            <Pencil className="h-3 w-3 mr-1" />
-            Edited copy
-          </Badge>
+          {isEditedCopy && (
+            <Badge variant="secondary" className="text-xs shrink-0" data-testid="badge-edited-copy">
+              <Pencil className="h-3 w-3 mr-1" />
+              Edited copy
+            </Badge>
+          )}
         </div>
       )}
 
@@ -713,7 +872,7 @@ export default function MealDetailPage() {
                 {category.name}
               </Badge>
             )}
-            {isEditedCopy && isEditing ? (
+            {canEditInPlace && isEditing ? (
               <div className="flex items-center gap-2">
                 <Badge variant="outline" data-testid="badge-servings-edit" className="gap-1">
                   <Button
@@ -839,7 +998,7 @@ export default function MealDetailPage() {
             <CardContent className="p-5">
               <div className="flex items-center justify-between gap-2 mb-4">
                 <h2 className="text-lg font-semibold" data-testid="text-ingredients-heading">Ingredients</h2>
-                {isEditedCopy && isEditing && (
+                {canEditInPlace && isEditing && (
                   <Button
                     variant="ghost"
                     size="sm"
@@ -852,7 +1011,7 @@ export default function MealDetailPage() {
                 )}
               </div>
               <div className="md:max-h-[380px] md:overflow-y-auto">
-              {isEditedCopy && isEditing ? (
+              {canEditInPlace && isEditing ? (
                 <div className="space-y-2">
                   {editIngredients.map((ing, idx) => (
                     <div key={idx} className="flex items-center gap-2" data-testid={`edit-ingredient-${idx}`}>
@@ -949,10 +1108,30 @@ export default function MealDetailPage() {
 
           <Card className="md:col-span-2">
             <CardContent className="p-5">
-              <div className="flex items-center justify-between gap-2 mb-4">
+              <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
                 <h2 className="text-lg font-semibold" data-testid="text-instructions-heading">Instructions</h2>
-                <div className="flex items-center gap-1">
-                  {isEditedCopy && isEditing && (
+                <div className="flex flex-wrap items-center gap-1">
+                  {canUseGuidedCooking && (
+                    <Button
+                      variant={guidedCooking ? "secondary" : "outline"}
+                      size="sm"
+                      aria-pressed={guidedCooking}
+                      onClick={() => setGuidedCooking((active) => !active)}
+                      data-testid="button-guided-cooking"
+                    >
+                      {guidedCooking ? "Exit step-by-step" : "Cook step by step"}
+                    </Button>
+                  )}
+                  {/* 2026-12-01 (owner-reported) — the "Cook step by step" button
+                      simply didn't render for a meal with no instructions, with
+                      no explanation anywhere. An honest gap, named, instead of a
+                      silently absent feature. */}
+                  {!isGrouped && !isEditing && mealInstructions.length === 0 && (
+                    <span className="text-xs text-muted-foreground" data-testid="text-no-guided-steps">
+                      No steps to guide you through yet
+                    </span>
+                  )}
+                  {canEditInPlace && isEditing && (
                     <Button
                       variant="ghost"
                       size="sm"
@@ -971,13 +1150,68 @@ export default function MealDetailPage() {
                       data-testid="button-reimport-instructions"
                     >
                       <RefreshCw className="h-3.5 w-3.5 mr-1" />
-                      {hasNoInstructions && !(isEditedCopy && isEditing) ? "Import" : "Re-import"}
+                      {hasNoInstructions && !(canEditInPlace && isEditing) ? "Import" : "Re-import"}
                     </Button>
                   )}
                 </div>
               </div>
-              <div className="md:max-h-[380px] md:overflow-y-auto">
-              {isEditedCopy && isEditing ? (
+              <div className={guidedCooking && canUseGuidedCooking ? "max-w-2xl mx-auto w-full" : "md:max-h-[380px] md:overflow-y-auto"}>
+              {guidedCooking && canUseGuidedCooking ? (
+                <section className="space-y-6 py-2" aria-label="Step-by-step cooking">
+                  <div
+                    className="rounded-md px-2 py-4 sm:px-4 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                    ref={guidedStepRef}
+                    role="status"
+                    aria-live="polite"
+                    aria-atomic="true"
+                    tabIndex={-1}
+                    data-testid="guided-cooking-current-step"
+                    // 2026-12-01 (owner-reported) — "cursor"/arrow-key scrolling
+                    // through steps was expected to work and didn't; only the
+                    // on-screen Previous/Next buttons responded. This is the
+                    // element guided cooking actually focuses on entry, so the
+                    // arrow keys land here rather than needing a page-wide
+                    // listener (which would fire while typing in an unrelated
+                    // input elsewhere on the page).
+                    onKeyDown={(e) => {
+                      if (e.key === "ArrowLeft") {
+                        e.preventDefault();
+                        setGuidedStepIndex((index) => Math.max(0, index - 1));
+                      } else if (e.key === "ArrowRight") {
+                        e.preventDefault();
+                        setGuidedStepIndex((index) => Math.min(instructions.length - 1, index + 1));
+                      }
+                    }}
+                  >
+                    <p className="text-sm font-medium text-muted-foreground mb-3">
+                      Step {visibleGuidedStepIndex + 1} of {instructions.length}
+                    </p>
+                    <p className="text-lg leading-relaxed whitespace-pre-wrap">
+                      {instructions[visibleGuidedStepIndex]}
+                    </p>
+                  </div>
+                  <div className="flex items-center justify-between gap-3">
+                    <Button
+                      variant="outline"
+                      onClick={() => setGuidedStepIndex((index) => Math.max(0, index - 1))}
+                      disabled={visibleGuidedStepIndex === 0}
+                      aria-label="Previous cooking step"
+                      data-testid="button-guided-cooking-previous"
+                    >
+                      Previous
+                    </Button>
+                    <Button
+                      variant="outline"
+                      onClick={() => setGuidedStepIndex((index) => Math.min(instructions.length - 1, index + 1))}
+                      disabled={visibleGuidedStepIndex >= instructions.length - 1}
+                      aria-label="Next cooking step"
+                      data-testid="button-guided-cooking-next"
+                    >
+                      Next
+                    </Button>
+                  </div>
+                </section>
+              ) : canEditInPlace && isEditing ? (
                 editInstructions.length > 0 ? (
                   <div className="space-y-3">
                     {editInstructions.map((step, idx) => (
@@ -1229,18 +1463,23 @@ export default function MealDetailPage() {
             This page keeps what the meal itself is. */}
       </div>
 
-      {isEditedCopy && isEditing && hasChanges && (
+      {canEditInPlace && isEditing && hasChanges && (
         // PX1-W1 (fnd-px-fab-covers-nav): this Save sat at the FAB's exact
         // coordinates, occluded while editing, and under the BottomNav's strip.
         // It now clears the nav zone and sits left of the FAB (right-6 + w-12).
-        <div className="fixed right-24 z-40 bottom-[calc(env(safe-area-inset-bottom,0px)+5rem)]">
+        // 2026-12-01 (owner-reported) — this used to show unconditionally
+        // alongside the header's own Save button, so both were visible at
+        // once on every screen width ("2 save changes buttons"). sm:hidden
+        // makes this the mobile-only counterpart to that one, both routing
+        // through the same handleSaveClick.
+        <div className="fixed right-24 z-40 bottom-[calc(env(safe-area-inset-bottom,0px)+5rem)] sm:hidden">
           <Button variant="default"
-            onClick={() => saveMutation.mutate()}
-            disabled={saveMutation.isPending}
+            onClick={handleSaveClick}
+            disabled={saveMutation.isPending || saveAsMutation.isPending}
             className="shadow-lg"
             data-testid="button-save-floating"
           >
-            {saveMutation.isPending ? (
+            {(saveMutation.isPending || saveAsMutation.isPending) ? (
               <Loader2 className="h-4 w-4 mr-1 animate-spin" />
             ) : (
               <Save className="h-4 w-4 mr-1" />
@@ -1249,6 +1488,50 @@ export default function MealDetailPage() {
           </Button>
         </div>
       )}
+
+      <Dialog open={saveChoiceOpen} onOpenChange={setSaveChoiceOpen}>
+        <DialogContent className="sm:max-w-md" data-testid="dialog-save-choice">
+          <DialogHeader>
+            <DialogTitle>Save this recipe</DialogTitle>
+            <DialogDescription>Choose how you'd like to save your changes.</DialogDescription>
+          </DialogHeader>
+          <div className="space-y-2">
+            <button
+              type="button"
+              className="w-full text-left rounded-md border p-3 hover:bg-accent transition-colors"
+              onClick={() => confirmSaveChoice("overwrite")}
+              data-testid="button-save-choice-overwrite"
+            >
+              <div className="font-medium flex items-center gap-2"><Save className="h-4 w-4" /> Save changes to this recipe</div>
+              <div className="text-xs text-muted-foreground mt-0.5">
+                {/* Codex review (2026-12-01) — planner entries reference this
+                    meal by id, not a snapshot, so this is worth saying plainly. */}
+                Updates this recipe everywhere it's used, including any other week you've already planned it.
+              </div>
+            </button>
+            <button
+              type="button"
+              className="w-full text-left rounded-md border p-3 hover:bg-accent transition-colors"
+              onClick={() => confirmSaveChoice("save-as")}
+              data-testid="button-save-choice-save-as"
+            >
+              <div className="font-medium flex items-center gap-2"><Save className="h-4 w-4" /> Save as a new recipe</div>
+              <div className="text-xs text-muted-foreground mt-0.5">Keeps the original untouched and creates a new copy.</div>
+            </button>
+          </div>
+          <div className="flex items-center gap-2 pt-1">
+            <Checkbox
+              id="remember-save-choice"
+              checked={rememberSaveChoice}
+              onCheckedChange={(checked) => setRememberSaveChoice(checked === true)}
+              data-testid="checkbox-remember-save-choice"
+            />
+            <label htmlFor="remember-save-choice" className="text-sm text-muted-foreground cursor-pointer">
+              Remember my choice (change anytime in Profile)
+            </label>
+          </div>
+        </DialogContent>
+      </Dialog>
 
       <Dialog open={reimportOpen} onOpenChange={setReimportOpen}>
         <DialogContent>

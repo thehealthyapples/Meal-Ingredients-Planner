@@ -3966,6 +3966,13 @@ const MIGRATIONS: Migration[] = [
     ],
   },
 
+  {
+    id: "2026-12-01_add_meal_edit_save_behavior",
+    statements: [
+      `ALTER TABLE user_preferences ADD COLUMN IF NOT EXISTS meal_edit_save_behavior TEXT NOT NULL DEFAULT 'ask'`,
+    ],
+  },
+
   // ← Add new migrations here, appended to the end
 ];
 

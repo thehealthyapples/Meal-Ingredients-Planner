@@ -116,6 +116,23 @@ The following domains have been identified by reading all TypeScript files under
 
 ---
 
+### Domain 1b: Live USDA Composition Lookup (citation, not an editorial claim)
+
+> A different question from Domain 1's: not "is this food a notable source of X, and has a human signed off on saying so" (an editorial claim) but "what does USDA FoodData Central's own record say this food contains" (a direct, attributed read of a government database). THA does not validate, adjust, or editorialise this number — it cites where it came from and shows it. Domain 1's `knowledge_food_nutrient_amounts` (KNOW5E) and this domain can legitimately disagree on the same food/nutrient pair: one is a reviewed editorial figure, the other is a live citation, and neither silently stands in for the other.
+>
+> 2026-12-01 — this domain's own existence was the gap a Codex review found: the Comparison Engine (`compare` verb) had used this exact ungated path since COMP1, but it was never declared here, so a later consumer of the same path (the Companion's `read` verb, added 2026-12-01) looked like an undeclared exception to Domain 1's review gate rather than an extension of an already-settled, separately-scoped source. This entry is the fix: the owner's explicit decision (2026-12-01) is that Companion/Comparison/Food Intelligence numeric answers stay on this path — attributed, not reviewed — because the obligation here is accurate sourcing, not editorial validation.
+
+| Attribute | Value |
+|-----------|-------|
+| Authoritative Source | **USDA FoodData Central**, live, via `server/lib/usda-whole-food-service.ts` — a curated slug→`fdcId` allowlist (~80 foods, each hand-verified raw/fresh form, FOODUI12/14/15/16), fetched live (no THA-side storage, no review step, no `reviewedAt` of any kind). |
+| What "authoritative" means here | THA attributes the figure to USDA FoodData Central by name and record (`fdcId`) in every answer — it does not claim to have independently verified it. This is a citation, equivalent to Layer 1 of the KNOW5 evidence model (`shared/knowledge/evidence.ts`'s `isTrustedSourceUrl`/`isSourceAllowedForClaim`, which already pre-approves `usda.gov` for "food composition only"). It deliberately never reaches Layer 2 (human sign-off) — that gate exists for editorial claims about what a food's composition *means* (a notable source of X, worth a benefit chip), not for relaying a number USDA itself publishes. |
+| Consumers | Food Comparison Engine (`compare` verb, COMP1), Food Intelligence page (`getFoodIntelligence`), Companion single-food nutrient questions (`food-intelligence` capability's `read` verb, 2026-12-01 — "how many calories does a peach have?") |
+| Coverage | Only the curated allowlist (`supportedWholeFoodSlugs()`); any other food is an honest gap, never estimated |
+| Operational constraint | USDA's public `DEMO_KEY` is rate-limited (10 req/hour at last check) unless `USDA_API_KEY` is set; under load this degrades to honest gaps, not errors |
+| Status | **Authoritative for this specific, narrow question (what does the USDA record say) — explicitly not a substitute for Domain 1's reviewed editorial claims** |
+
+---
+
 ### Domain 2: Canonical Food Identity
 
 > Defines what a food *is*: its canonical name, category, subcategory, aliases, varieties, and which diversity group it belongs to.

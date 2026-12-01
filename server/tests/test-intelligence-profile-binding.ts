@@ -123,6 +123,7 @@ const PREFS_1: UserPreferences = {
   includeRegulatoryAdditivesInScoring: true,
   mutedOpportunityTypes: [],
   companionPersonality: "companion",
+  mealEditSaveBehavior: "ask",
 };
 
 // CONV1 P4 / OWN-1: a person's diet lives on their eater row, not the user row —

@@ -763,6 +763,11 @@ export const userPreferences = pgTable("user_preferences", {
   // Drizzle omitted it from every SELECT and the value was invisible at
   // runtime — every user silently received the default voice.
   companionPersonality: text("companion_personality").notNull().default("companion"),
+  // 2026-12-01 (owner-reported) — saving an edited recipe used to silently
+  // overwrite it with no choice offered. "ask" (default) prompts every time;
+  // "overwrite" / "save-as" skip the prompt once the household has told it
+  // which they want via the "Remember my choice" option on that prompt.
+  mealEditSaveBehavior: text("meal_edit_save_behavior").notNull().default("ask"),
 });
 
 export const insertUserPreferencesSchema = createInsertSchema(userPreferences).pick({
@@ -799,6 +804,7 @@ export const insertUserPreferencesSchema = createInsertSchema(userPreferences).p
   includeRegulatoryAdditivesInScoring: true,
   mutedOpportunityTypes: true,
   companionPersonality: true,
+  mealEditSaveBehavior: true,
 });
 
 export type UserPreferences = typeof userPreferences.$inferSelect;
