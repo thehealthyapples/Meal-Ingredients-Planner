@@ -2683,7 +2683,17 @@ export async function registerRoutes(
           urlOrQuery: url,
           reason: "source_disabled",
         });
-        return res.status(403).json({ message: "This recipe source is currently disabled by the administrator." });
+        // 2026-12-01 (P2 truthful-copy follow-up, live-caught) — every domain
+        // getSourceKeyForUrl maps is one of the four scraped sources with no
+        // lawful licensing lane yet (recipe-source-gate.ts's ALL_SOURCES,
+        // FS2/FS3), not a preference an admin could just flip on. The old
+        // wording ("disabled by the administrator") implied the opposite —
+        // that this was a settings toggle, not a structural limitation — and
+        // gave no path forward. This names the real fallback instead, which
+        // the paste-text extraction fix (2f0b1dc5) now actually completes.
+        return res.status(403).json({
+          message: "THA can't read this site automatically yet. Paste the recipe text instead and we'll extract it for you.",
+        });
       }
 
       const browserHeaders: Record<string, string> = {
