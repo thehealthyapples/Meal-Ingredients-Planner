@@ -29,6 +29,7 @@ import type {
   FoodComparisonBundle,
   FoodComparisonRequest,
 } from "../food-intelligence/comparison-engine.js";
+import type { NutrientSnapshot } from "../../lib/usda-whole-food-service.js";
 
 /** The read-only owning-surface. Forwards to the Food Intelligence Engine, (FI4) the Food Opportunity Engine and (COMP1) the Food Comparison Engine. */
 export interface FoodIntelligenceReadPort {
@@ -38,6 +39,13 @@ export interface FoodIntelligenceReadPort {
   identifyOpportunities(request: FoodOpportunityRequest): Promise<FoodOpportunityBundle>;
   /** Comparison Engine (COMP1) — deterministic, cited comparison of two or more named foods/products, with honest gaps. */
   assembleFoodComparison(request: FoodComparisonRequest): Promise<FoodComparisonBundle>;
+  /**
+   * 2026-11-30 — the same live USDA source COMP1's Comparison Engine already
+   * reads (server/lib/usda-whole-food-service.ts), for exactly one named food.
+   * Not an editorial claim, no reviewedAt gate — null for any food outside the
+   * curated allowlist is the honest "no USDA mapping", not an error.
+   */
+  getFoodNutrientSnapshot(foodSlug: string): Promise<NutrientSnapshot | null>;
 }
 
 /**
@@ -50,9 +58,11 @@ export async function createEngineFoodIntelligenceReadPort(): Promise<FoodIntell
   const engine = await import("../food-intelligence/engine.js");
   const opportunityEngine = await import("../food-intelligence/opportunity-engine.js");
   const comparisonEngine = await import("../food-intelligence/comparison-engine.js");
+  const usdaService = await import("../../lib/usda-whole-food-service.js");
   return {
     assembleFoodIntelligence: (request) => engine.assembleFoodIntelligence(request),
     identifyOpportunities: (request) => opportunityEngine.identifyOpportunities(request),
     assembleFoodComparison: (request) => comparisonEngine.assembleFoodComparison(request),
+    getFoodNutrientSnapshot: (foodSlug) => usdaService.getWholeFoodSnapshot(foodSlug),
   };
 }

@@ -47,6 +47,7 @@ import type {
   ComparisonSubject,
   FoodComparisonTrust,
 } from "../food-intelligence/comparison-engine.js";
+import type { NutrientSnapshot } from "../../lib/usda-whole-food-service.js";
 import { toInt, gap } from "./_read-kit.js";
 
 // ---------------------------------------------------------------------------
@@ -85,6 +86,23 @@ export interface FoodComparisonResult {
   readonly recommendationGap: string | null;
   readonly trust: FoodComparisonTrust;
   readonly source: "food-comparison-engine";
+}
+
+/**
+ * 2026-11-30 — the `read` verb's result: one named food's live USDA macro/
+ * micronutrient snapshot, with the one nutrient the caller actually asked
+ * about ("how many calories does a peach have?") surfaced as a direct
+ * sentence. Not an editorial claim (no reviewedAt gate) — the same live
+ * usda-fdc source COMP1's Comparison Engine already reads at this same trust
+ * level. `snapshot` is null, never fabricated, for any food outside the
+ * curated USDA allowlist (server/lib/usda-whole-food-service.ts).
+ */
+export interface FoodNutrientSnapshotResult {
+  readonly foodSlug: string;
+  readonly highlightNutrient: string;
+  readonly snapshot: NutrientSnapshot | null;
+  readonly deterministicAnswer: string;
+  readonly source: "usda-fdc" | "food-intelligence-engine";
 }
 
 // ---------------------------------------------------------------------------
@@ -255,6 +273,80 @@ async function handleReport(
   };
 }
 
+// Display label + the value's unit label, keyed to NutrientSnapshot["per100g"].
+// Mirrors server/lib/usda-whole-food-service.ts's own NUTRIENT_UNITS exactly —
+// kept local rather than importing a private const, matching this file's
+// existing discipline of not reaching past its port for engine internals.
+const HIGHLIGHT_NUTRIENT_LABELS: Readonly<Record<string, string>> = {
+  calories: "calories", protein: "protein", carbs: "carbohydrate", fat: "fat",
+  fibre: "fibre", sugar: "sugar", vitaminK: "vitamin K", vitaminC: "vitamin C",
+  vitaminA: "vitamin A", vitaminE: "vitamin E", vitaminB6: "vitamin B6",
+  folate: "folate", calcium: "calcium", potassium: "potassium", iron: "iron",
+  magnesium: "magnesium", zinc: "zinc", sodium: "sodium", phosphorus: "phosphorus",
+  manganese: "manganese", copper: "copper", betaCarotene: "beta-carotene",
+  luteinZeaxanthin: "lutein and zeaxanthin",
+};
+
+function isSnapshotKey(key: string): key is keyof NutrientSnapshot["per100g"] {
+  return key in HIGHLIGHT_NUTRIENT_LABELS;
+}
+
+/**
+ * 2026-11-30 — `read`: one named food's live USDA macro/micronutrient snapshot,
+ * with the one nutrient actually asked about surfaced as a direct sentence.
+ * `getFoodNutrientSnapshot` returns null for any food outside the curated
+ * allowlist — that is reported as an honest gap on the figure specifically,
+ * never as "I don't understand the question" (the question WAS understood;
+ * THA simply has no USDA mapping for this particular food yet).
+ */
+async function handleRead(
+  intent: Intent,
+  _context: IntelligenceContext,
+  port: FoodIntelligenceReadPort,
+): Promise<FoodNutrientSnapshotResult> {
+  const params = intent.parameters ?? {};
+  const foodSlug = toSlug(params.foodSlug);
+  const highlightNutrientRaw = toSlug(params.highlightNutrient);
+
+  if (!foodSlug || !highlightNutrientRaw || !isSnapshotKey(highlightNutrientRaw)) {
+    throw gap(
+      "Reading a food's nutrient amount needs { foodSlug, highlightNutrient } — highlightNutrient " +
+        "must be one of the live USDA snapshot's known fields (e.g. \"calories\", \"protein\", \"vitaminC\").",
+    );
+  }
+  const highlightNutrient = highlightNutrientRaw;
+
+  const snapshot = await port.getFoodNutrientSnapshot(foodSlug);
+  const label = HIGHLIGHT_NUTRIENT_LABELS[highlightNutrient];
+  const value = snapshot?.per100g[highlightNutrient] ?? null;
+
+  if (value == null) {
+    throw gap(
+      `Honest gap: THA has no verified ${label} figure for ${JSON.stringify(foodSlug.replace(/-/g, " "))} yet — ` +
+        "it isn't on the USDA FoodData Central allowlist this feature currently covers. " +
+        "The Food Intelligence Engine will not estimate or fabricate a figure it has not read from a real source.",
+    );
+  }
+
+  const foodName = foodSlug.replace(/-/g, " ");
+  const displayName = foodName.charAt(0).toUpperCase() + foodName.slice(1);
+  const unit = snapshot!.units[highlightNutrient];
+  // "calories" already names itself via the kcal unit — "39kcal of calories" is
+  // a redundant mouthful every other nutrient (e.g. "20g of protein") doesn't have.
+  const deterministicAnswer =
+    highlightNutrient === "calories"
+      ? `${displayName} has about ${value}${unit} per 100g, raw (USDA FoodData Central).`
+      : `${displayName} has about ${value}${unit} of ${label} per 100g, raw (USDA FoodData Central).`;
+
+  return {
+    foodSlug,
+    highlightNutrient,
+    snapshot,
+    deterministicAnswer,
+    source: "usda-fdc",
+  };
+}
+
 /**
  * COMP1 — `compare`: a structured, deterministic comparison of two or more named
  * foods/products, composed entirely from existing owners (canonical seed,
@@ -328,6 +420,8 @@ export function createFoodIntelligenceReadHandler(
         return handleReport(intent, context, await resolvePort());
       case "compare":
         return handleCompare(intent, context, await resolvePort());
+      case "read":
+        return handleRead(intent, context, await resolvePort());
       default:
         throw new CapabilityExecutionError(
           "gap",

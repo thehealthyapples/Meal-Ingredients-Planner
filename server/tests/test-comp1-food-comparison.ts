@@ -513,6 +513,9 @@ async function main(): Promise<void> {
       comparePortCalls.push(request);
       return cannedBundle;
     },
+    getFoodNutrientSnapshot: async () => {
+      throw new Error("not under test");
+    },
   };
   const handler = createFoodIntelligenceReadHandler(async () => inMemoryPort);
   const context: IntelligenceContext = { role: "user", userId: "7", premium: false };

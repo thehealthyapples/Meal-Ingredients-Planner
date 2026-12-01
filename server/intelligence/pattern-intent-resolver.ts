@@ -104,6 +104,13 @@ function isDeicticTerm(raw: string): boolean {
 function toSlug(raw: string): string {
   if (isDeicticTerm(raw)) return "";
   return raw.trim().toLowerCase()
+    // 2026-11-30 (live-caught) — "what nutrients does A PEACH have?" slugified
+    // to "a-peach", which getFoodBySlug (an exact-match lookup, no fuzzy/alias
+    // fallback) never resolves — a leading article silently broke ANY food
+    // question phrased this very ordinary way. cleanComparisonItem() already
+    // stripped the same articles for COMP1's comparison items; this just
+    // applies the same stripping to the slug path everything else goes through.
+    .replace(/^(?:a|an|the)\s+/, "")
     .replace(/\s+/g, "-")
     .replace(/[^a-z0-9-]/g, "")
     .replace(/-{2,}/g, "-")
@@ -219,7 +226,18 @@ type CompoundMatcher = (
 
 // BENCH3: `fat` → `fats?`. "What are healthy fats?" (FK-079) carried a nutrient term the
 // guard could not see, so every nutrient matcher declined it and the utterance no-routed.
-const KNOWN_NUTRIENT_TERMS = /\b(?:vitamin\s+[a-z][0-9]*|vitamins?|minerals?|iron|zinc|calcium|magnesium|potassium|phosphorus|sodium|selenium|iodine|copper|manganese|chromium|molybdenum|omega[-\s]?[369]+|protein|fibre|fiber|carbohydrates?|carbs?|fats?|glucose|fructose|sucrose|folate|folic\s+acid|biotin|riboflavin|niacin|thiamine?|choline|pantothenic\s+acid|cobalamin|retinol|tocopherol|antioxidants?|flavonoids?|polyphenols?|carotenoids?|lycopene|beta[\s-]?carotene|lutein|quercetin|resveratrol|curcumin|amino\s+acids?|tryptophan|leucine|isoleucine|valine|lysine|methionine|phenylalanine|threonine|histidine|electrolytes?|probiotics?|prebiotics?|enzymes?|chlorophyll|sulforaphane)\b/i;
+// 2026-11-30 (live-caught) — "how many calories does a peach have?" named a
+// nutrient this guard could not see either, same bug class as BENCH3's `fat`
+// fix above: `calories`/`kcal` and `sugar` were both missing even though a
+// line further down this file already special-cased them individually
+// (`!KNOWN_NUTRIENT_TERMS.test(u) && !/\b(?:calories?|sugar)\b/i.test(u)`) —
+// the honest fix is adding them here, not another one-off workaround.
+// Deliberately NOT adding "energy": it is already a KNOWN_BENEFIT_TERMS entry
+// ("how do I get more energy?" is a benefit question), and the one place that
+// needs "energy" to mean calories (HIGHLIGHT_NUTRIENT_ALIASES, below) only
+// fires inside its own narrow question frame, so it stays local there instead
+// of creating a nutrient/benefit ambiguity here.
+const KNOWN_NUTRIENT_TERMS = /\b(?:vitamin\s+[a-z][0-9]*|vitamins?|minerals?|iron|zinc|calcium|magnesium|potassium|phosphorus|sodium|selenium|iodine|copper|manganese|chromium|molybdenum|omega[-\s]?[369]+|protein|fibre|fiber|carbohydrates?|carbs?|fats?|calories?|kcal|sugars?|glucose|fructose|sucrose|folate|folic\s+acid|biotin|riboflavin|niacin|thiamine?|choline|pantothenic\s+acid|cobalamin|retinol|tocopherol|antioxidants?|flavonoids?|polyphenols?|carotenoids?|lycopene|beta[\s-]?carotene|lutein|quercetin|resveratrol|curcumin|amino\s+acids?|tryptophan|leucine|isoleucine|valine|lysine|methionine|phenylalanine|threonine|histidine|electrolytes?|probiotics?|prebiotics?|enzymes?|chlorophyll|sulforaphane)\b/i;
 
 const KNOWN_BENEFIT_TERMS = /\b(?:immunity|immune\s+system|bone\s+health|heart\s+health|brain\s+health|eye\s+health|skin\s+health|gut\s+health|digestive\s+health|digestion|sleep|energy|mood|focus|concentration|inflammation|anti[\s-]?inflammatory|weight\s+(?:management|loss)|metabolism|muscle\s+(?:health|recovery|growth)|joint\s+health|liver\s+health|kidney\s+health|blood\s+(?:pressure|sugar)|cholesterol|mental\s+health|stress|anxiety|hormonal\s+balance|fertility|pregnancy|cardiovascular|cognitive|athletic\s+performance|endurance|hydration|circulation|longevity)\b/i;
 
@@ -1881,6 +1899,60 @@ function foodComparison(rawA: string, rawB: string, confidence: number): Resolve
   };
 }
 
+// ---------------------------------------------------------------------------
+// Food Intelligence — verb `read`: one named nutrient's live amount for one
+// named food ("how many calories does a peach have?" / "how much protein is
+// in salmon?"). Routes to food-intelligence/read, NOT nutrition-knowledge/read:
+// the figure comes from server/lib/usda-whole-food-service.ts (USDA FoodData
+// Central, live, a curated slug allowlist — FOODUI12/14/15/16), which is NOT
+// an editorial claim and carries no reviewedAt gate. COMP1's Comparison Engine
+// already reads this same source at this same (ungated) trust level; this is
+// the single-food counterpart to that, not a new trust decision. Nutrition /
+// Knowledge's claim-reviewed registry (KNOW5/Rule KC9) answers a different
+// question — "is this food a notable source of X" — and must not be asked to
+// answer "how much X does this food contain", which it was never built to.
+//
+// 2026-11-30 (live-caught) — "How many calories does a peach have?" fell to
+// the generic fallback: no food-detail matcher named a single nutrient, and
+// "calories" was missing from KNOWN_NUTRIENT_TERMS besides. The screenshot
+// that caught this (39 kcal/100g, raw) was never unavailable to THA — it was
+// unreachable by this exact phrasing, and by the correct source for it.
+// ---------------------------------------------------------------------------
+
+const HIGHLIGHT_NUTRIENT_ALIASES: Readonly<Record<string, string>> = {
+  calorie: "calories", calories: "calories", kcal: "calories", energy: "calories",
+  protein: "protein", proteins: "protein",
+  carb: "carbs", carbs: "carbs", carbohydrate: "carbs", carbohydrates: "carbs",
+  fat: "fat", fats: "fat",
+  fibre: "fibre", fiber: "fibre",
+  sugar: "sugar", sugars: "sugar",
+  "vitamin k": "vitaminK", "vitamin c": "vitaminC", "vitamin a": "vitaminA",
+  "vitamin e": "vitaminE", "vitamin b6": "vitaminB6",
+  folate: "folate", "folic acid": "folate",
+  calcium: "calcium", potassium: "potassium", iron: "iron", magnesium: "magnesium",
+  zinc: "zinc", sodium: "sodium", phosphorus: "phosphorus", manganese: "manganese",
+  copper: "copper",
+  "beta carotene": "betaCarotene", "beta-carotene": "betaCarotene", betacarotene: "betaCarotene",
+  lutein: "luteinZeaxanthin", zeaxanthin: "luteinZeaxanthin",
+};
+
+function normalizeHighlightNutrient(raw: string): string | null {
+  const key = raw.trim().toLowerCase().replace(/\s+/g, " ");
+  return HIGHLIGHT_NUTRIENT_ALIASES[key] ?? null;
+}
+
+function foodNutrientAmountRead(nutrientTerm: string, foodEntity: string, confidence: number): ResolvedIntent | null {
+  const highlightNutrient = normalizeHighlightNutrient(nutrientTerm);
+  const foodSlug = toSlug(foodEntity);
+  if (!highlightNutrient || !foodSlug) return null;
+  return {
+    capability: "food-intelligence",
+    verb: "read",
+    parameters: { foodSlug, highlightNutrient },
+    confidence,
+  };
+}
+
 const FOOD_INTELLIGENCE_MATCHERS: Matcher[] = [
   // 2026-11-21 (owner-reported): "how can I reduce processed food in our diet?" — a
   // real question with no specific food/benefit slug, routed instead to
@@ -2001,6 +2073,19 @@ const FOOD_INTELLIGENCE_MATCHERS: Matcher[] = [
     const m = u.match(/^\s*(.+?)\s+(?:vs\.?|versus)\s+(.+?)[?.!]?\s*$/i);
     if (!m) return null;
     return foodComparison(m[1], m[2], 0.85);
+  },
+
+  // "how many calories does a peach have?" / "how much protein is in salmon?" /
+  // "how many calories are in a banana?" — narrowed to a known nutrient alias
+  // (HIGHLIGHT_NUTRIENT_ALIASES) so this cannot poach an unrelated "how many/much
+  // X does Y have" question (e.g. "how many meals are in my cookbook" — "meals"
+  // is not a nutrient alias, foodNutrientAmountRead returns null, this declines).
+  (u) => {
+    const m = u.match(/\bhow\s+(?:many|much)\s+(.+?)\s+(?:does\s+(.+?)\s+have|(?:are|is)\s+(?:there\s+)?in\s+(.+?))[\?.]?\s*$/i);
+    if (!m) return null;
+    const foodEntity = m[2] ?? m[3];
+    if (!foodEntity) return null;
+    return foodNutrientAmountRead(m[1], foodEntity, 0.85);
   },
 ];
 

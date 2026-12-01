@@ -246,6 +246,14 @@ async function main(): Promise<void> {
       identifyOpportunities: async () => {
         throw new Error("identifyOpportunities is not exercised by this suite");
       },
+      // COMP1 / 2026-11-30 — likewise out of this suite's scope; `compare` has
+      // test-comp1-food-comparison.ts, `read` has its own coverage alongside it.
+      assembleFoodComparison: async () => {
+        throw new Error("assembleFoodComparison is not exercised by this suite");
+      },
+      getFoodNutrientSnapshot: async () => {
+        throw new Error("getFoodNutrientSnapshot is not exercised by this suite");
+      },
     };
   }
 

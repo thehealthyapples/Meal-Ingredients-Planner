@@ -35,13 +35,16 @@ export const FOOD_INTELLIGENCE_CAPABILITY_ID = "food-intelligence";
 /**
  * The verbs this read-only binding actually executes: `recommend` (the primary
  * join+rank+explain output), `explain` (a single-candidate drill-down), (FI4)
- * `report` (the caller's own prioritised Food Opportunities), and (COMP1)
- * `compare` (a structured, cited comparison of two or more named foods/products
- * via the sibling Food Comparison Engine). Declared here so the registry can
- * surface truthful executableIntents and discovery cannot over-advertise (INT6A
- * discipline, applied to FI3's new capability and its FI4/COMP1 extensions).
+ * `report` (the caller's own prioritised Food Opportunities), (COMP1) `compare`
+ * (a structured, cited comparison of two or more named foods/products via the
+ * sibling Food Comparison Engine), and `read` (2026-11-30 — one named food's
+ * live USDA macro/micronutrient snapshot, e.g. "how many calories does a peach
+ * have?"; not an editorial claim, same ungated usda-fdc source `compare`
+ * already reads). Declared here so the registry can surface truthful
+ * executableIntents and discovery cannot over-advertise (INT6A discipline,
+ * applied to FI3's new capability and its FI4/COMP1/2026-11-30 extensions).
  */
-export const FOOD_INTELLIGENCE_EXECUTABLE_INTENTS: readonly IntentVerb[] = ["recommend", "explain", "report", "compare"];
+export const FOOD_INTELLIGENCE_EXECUTABLE_INTENTS: readonly IntentVerb[] = ["recommend", "explain", "report", "compare", "read"];
 
 /**
  * Bind the read-only Food Intelligence handler to a platform.

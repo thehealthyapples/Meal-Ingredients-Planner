@@ -604,6 +604,9 @@ async function main(): Promise<void> {
         }
         return makeOpportunityBundle();
       },
+      getFoodNutrientSnapshot: async () => {
+        throw new Error("report tests must not call getFoodNutrientSnapshot");
+      },
     };
   }
 
