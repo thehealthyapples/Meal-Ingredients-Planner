@@ -138,7 +138,7 @@ async function run() {
 
   await db.insert(schema.knowledgeNutrientBenefits).values(NUTRIENT_BENEFIT_SEED).onConflictDoUpdate({
     target: [schema.knowledgeNutrientBenefits.nutrientSlug, schema.knowledgeNutrientBenefits.benefitSlug],
-    set: { evidenceStrength: sqlExcluded("evidence_strength"), ranking: sqlExcluded("ranking"), source: sqlExcluded("source"), sourceRefs: sqlExcluded("source_refs"), isActive: sqlExcluded("is_active") },
+    set: { evidenceStrength: sqlExcluded("evidence_strength"), ranking: sqlExcluded("ranking"), source: sqlExcluded("source"), sourceRefs: sqlPreserveSourceRefsIfSet("knowledge_nutrient_benefits"), isActive: sqlExcluded("is_active") },
   });
 
   // ── Preparation Knowledge (PHASE5A — WS5A; PKCA §7 Phase 4) ───────────────────
@@ -224,7 +224,7 @@ type Db = typeof db | Parameters<Parameters<typeof db.transaction>[0]>[0];
 export async function upsertFoodNutrients(dbLike: Db): Promise<void> {
   await dbLike.insert(schema.knowledgeFoodNutrients).values(attachCompositionSources(FOOD_NUTRIENT_SEED)).onConflictDoUpdate({
     target: [schema.knowledgeFoodNutrients.foodSlug, schema.knowledgeFoodNutrients.nutrientSlug],
-    set: { amount: sqlExcluded("amount"), confidence: sqlExcluded("confidence"), ranking: sqlExcluded("ranking"), source: sqlExcluded("source"), sourceRefs: sqlExcluded("source_refs"), isActive: sqlExcluded("is_active") },
+    set: { amount: sqlExcluded("amount"), confidence: sqlExcluded("confidence"), ranking: sqlExcluded("ranking"), source: sqlExcluded("source"), sourceRefs: sqlPreserveSourceRefsIfSet("knowledge_food_nutrients"), isActive: sqlExcluded("is_active") },
   });
 }
 
@@ -239,7 +239,10 @@ export async function upsertFoodNutrientAmounts(dbLike: Db): Promise<void> {
   if (FOOD_NUTRIENT_AMOUNT_SEED.length === 0) return;
   await dbLike.insert(schema.knowledgeFoodNutrientAmounts).values([...FOOD_NUTRIENT_AMOUNT_SEED]).onConflictDoUpdate({
     target: [schema.knowledgeFoodNutrientAmounts.foodSlug, schema.knowledgeFoodNutrientAmounts.nutrientSlug],
-    set: { amount: sqlExcluded("amount"), confidence: sqlExcluded("confidence"), source: sqlExcluded("source"), sourceRefs: sqlExcluded("source_refs"), isActive: sqlExcluded("is_active") },
+    // 2026-12-02 — same unconditional-overwrite bug as upsertFoodNutrients above, fixed
+    // the same way pre-emptively: this table had no confirmed citation loss yet, but
+    // carried the identical vulnerable pattern, which the next seed run would have hit.
+    set: { amount: sqlExcluded("amount"), confidence: sqlExcluded("confidence"), source: sqlExcluded("source"), sourceRefs: sqlPreserveSourceRefsIfSet("knowledge_food_nutrient_amounts"), isActive: sqlExcluded("is_active") },
   });
 }
 
@@ -374,6 +377,34 @@ async function activeCount(table: any): Promise<number> {
 // Reference the row being inserted (Postgres EXCLUDED) for the UPDATE SET clause.
 function sqlExcluded(column: string) {
   return sql.raw(`excluded.${column}`);
+}
+
+/**
+ * 2026-12-02 (KNOW3 citation-wipe fix) — the composition and nutrient→benefit
+ * upserts used `sqlExcluded("source_refs")` unconditionally, so every
+ * `npm run seed:knowledge` run overwrote `source_refs` with the static seed's
+ * citations (possibly empty), destroying any citation attached afterwards at
+ * runtime through the separate review workflow (KNOW3's per-claim attach tool).
+ * 1,888 composition rows and 32 nutrient-benefit rows lost their live citation
+ * this way — confirmed recoverable from `knowledge_review_audit`'s append-only
+ * history, but the seed itself must stop doing this going forward.
+ *
+ * This preserves whatever the live row already carries once it is non-empty,
+ * and only ever fills `source_refs` from the static seed while the row is
+ * still at its seed-authored default (an empty array) — mirroring how
+ * `knowledgeFoodBenefits`'s own upsert already omits `source_refs` from its
+ * SET clause entirely (which is why food-benefit citations were never hit by
+ * this bug). A citation attached after this point can be re-seeded over
+ * indefinitely without being overwritten.
+ */
+function sqlPreserveSourceRefsIfSet(table: string) {
+  // The bare column name is ambiguous inside a multi-row ON CONFLICT DO UPDATE
+  // (Postgres cannot tell the target row's `source_refs` from `excluded`'s
+  // without qualification here) — qualify the existing value with the real
+  // table name explicitly.
+  return sql.raw(
+    `CASE WHEN jsonb_array_length(${table}.source_refs) > 0 THEN ${table}.source_refs ELSE excluded.source_refs END`,
+  );
 }
 
 // Only seed when executed directly. The reconciliation helpers above are
