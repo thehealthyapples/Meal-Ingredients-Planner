@@ -1036,6 +1036,18 @@ entries:
     last_verified: 2026-07-11
     version: 1
 
+  - id: adm-activity-monitor
+    name: Activity Monitor
+    section: admin-experiences
+    status: live
+    visibility: admin
+    purpose: The admin-only, read-only view of activity reported by the THA bridge — request, decision, execution and result records, exactly as reported, with no polling, mutation or inferred workflow.
+    owner: Colin Clapson
+    sources: [client/src/pages/admin-activity-monitor-page.tsx, server/routes.ts]
+    related: [adm-home, dom-admin]
+    last_verified: 2026-09-16
+    version: 2
+
   # =========================================================================
   # SECTION 11 — HIDDEN EXPERIENCES
   #   "This section is the reason the registry exists." (PKR §8)
@@ -1773,6 +1785,19 @@ entries:
     last_verified: 2026-07-11
     version: 1
 
+  - id: mkt-one-table
+    name: One table. Everyone considered.
+    section: marketing-messages
+    status: live
+    visibility: public
+    purpose: The headline on the public Features & compare page, presenting THA's household focus without claiming any one recipe is always safe for every eater.
+    owner: Colin Clapson
+    sources: [client/src/pages/features-compare-page.tsx]
+    substantiated_by: [ben-everyone-fed-safely, cap-household, cap-planner]
+    related: [page-features-compare]
+    last_verified: 2026-11-19
+    version: 1
+
   # =========================================================================
   # SECTION 21 — PRODUCT BENEFITS
   # =========================================================================
@@ -2305,3 +2330,14 @@ entries:
     sources: [server/intelligence/capability-registry.ts, server/services/engineering-knowledge-registry.ts, server/intelligence/developer-plane.ts]
     last_verified: 2026-11-10
     version: 1
+
+  - id: cap-discovery-capabilities
+    name: Discovery capabilities
+    section: intelligence-capabilities
+    status: live
+    visibility: household
+    purpose: Seven live search capabilities, one per household surface (meals, nutrition, planner, pantry, diary, shopping, household members), each reachable from ordinary Companion conversation today.
+    owner: Colin Clapson
+    sources: [server/intelligence/capability-registry.ts, server/intelligence/pattern-intent-resolver.ts]
+    last_verified: 2026-11-10
+    version: 2

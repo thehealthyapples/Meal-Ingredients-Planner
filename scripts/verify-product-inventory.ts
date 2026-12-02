@@ -26,7 +26,7 @@
  * Read-only. Exits non-zero if the registry is not true.
  */
 import { readFileSync, existsSync, readdirSync, statSync } from "node:fs";
-import { resolve, join } from "node:path";
+import { resolve, join, basename, relative } from "node:path";
 import { parse } from "yaml";
 
 const ROOT = resolve(import.meta.dirname, "..");
@@ -166,10 +166,17 @@ const INDEX_DOCS = new Set(["README.md", "OWNERS.md", "VISIBILITY.md"]);
 const MULTI_ENTRY_DOCS = new Set(["glossary.md"]);
 
 for (const file of walk(PRODUCT)) {
-  const base = file.split("/").pop()!;
+  // 2026-12-02 (item #6 — stale verifier, not stale product knowledge): both lines
+  // below used POSIX-only string ops ("/".pop(), ROOT + "/") that silently never
+  // match on Windows, where join()/resolve() emit backslash-separated paths. That
+  // made INDEX_DOCS/MULTI_ENTRY_DOCS exclusions unreachable on this platform — every
+  // index doc and the glossary's own allowlist entry wrongly failed PKR11/§10.1, and
+  // every failure message printed the full absolute path instead of a clean relative
+  // one. basename()/relative() are platform-correct on both POSIX and Windows.
+  const base = basename(file);
   if (INDEX_DOCS.has(base)) continue;
   const text = readFileSync(file, "utf8");
-  const rel = file.replace(ROOT + "/", "");
+  const rel = relative(ROOT, file);
   const ids = [...text.matchAll(/^entry:\s*([a-z][a-z0-9-]*)\s*$/gm)].map((m) => m[1]);
 
   if (ids.length === 0) {
