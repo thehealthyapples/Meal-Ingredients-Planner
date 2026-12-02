@@ -3390,6 +3390,26 @@ const MEAL_GOAL_FIT_COMPOUND: CompoundMatcher = (u, _lower, _hints) => {
 };
 
 /**
+ * 2026-12-02 (owner-approved — "may have strayed" audit, item #3, extended to every
+ * sibling of the same shape): COMP-DET5 (comment below) threaded `activePlannerWeekId`
+ * through so a planner secondary reads the REAL active week when one exists — but
+ * every site still fell back to a bare `{ scope: "week" }` with no weekId when there
+ * is NO active week, which planner-read-handler.ts always honestly gaps on ("needs an
+ * identifier"). That gap is harmless to the end user (caught cleanly by intent-engine.ts,
+ * contributes nothing to context, never surfaces in the reply) — but it is a DB round-
+ * trip and a "routed" telemetry entry spent on a query known in advance to fail. This
+ * omits the planner secondary entirely when there is no active week, instead of firing
+ * one that cannot do anything but gap.
+ */
+function plannerWeekSecondaryOrNone(
+  hints: IntentResolutionHints,
+  confidence: number,
+): ResolvedIntent[] {
+  if (hints.activePlannerWeekId == null) return [];
+  return [{ capability: "planner", verb: "read", parameters: { scope: "week", weekId: hints.activePlannerWeekId }, confidence }];
+}
+
+/**
  * Priority 7 (CG-085, 2026-11-09) — Nutrition Knowledge + Profile + Planner: a compound health goal
  * closed with a planning question. "I want to build muscle but also lower cholesterol. How
  * should I plan?"
@@ -3421,7 +3441,8 @@ const COMPOUND_HEALTH_GOAL_PLANNING_COMPOUND: CompoundMatcher = (u, _lower, hint
     // style) thread hints.activePlannerWeekId through for exactly this reason; none of
     // these newer compounds ever did, so every one of them has gapped unconditionally
     // since the day it was added, regardless of whether a real active week exists.
-    { capability: "planner", verb: "read", parameters: hints.activePlannerWeekId != null ? { scope: "week", weekId: hints.activePlannerWeekId } : { scope: "week" }, confidence: 0.84 },
+    // 2026-12-02 (item #3) — omitted entirely, not fired-to-gap, when there is none.
+    ...plannerWeekSecondaryOrNone(hints, 0.84),
   ];
 };
 
@@ -3432,7 +3453,8 @@ const PLANNER_SHOPPING_COMPOUND: CompoundMatcher = (_u, lower, hints) => {
   if (!hasPlannerSignal || !hasBuySignal) return null;
   return [
     // COMP-DET5 — see COMPOUND_HEALTH_GOAL_PLANNING_COMPOUND above.
-    { capability: "planner",   verb: "read",   parameters: hints.activePlannerWeekId != null ? { scope: "week", weekId: hints.activePlannerWeekId } : { scope: "week" }, confidence: 0.86 },
+    // 2026-12-02 (item #3) — omitted entirely, not fired-to-gap, when there is none.
+    ...plannerWeekSecondaryOrNone(hints, 0.86),
     // COMP-DET5 — plain "shopping" has no "search" verb at all (that's shopping-
     // discovery's); this always hit unsupported_intent. "read scope:list" is real.
     { capability: "shopping",  verb: "read",   parameters: { scope: "list" },   confidence: 0.84 },
@@ -3461,7 +3483,8 @@ const PLANNER_NUTRITION_BALANCE_COMPOUND: CompoundMatcher = (_u, lower, hints) =
   if (/\b(?:conflict|suitable|allerg(?:y|ies)|restrictions?|requirements?)\b/.test(lower)) return null;
   return [
     // COMP-DET5 — weekId threaded (see COMPOUND_HEALTH_GOAL_PLANNING_COMPOUND above).
-    { capability: "planner",             verb: "read", parameters: hints.activePlannerWeekId != null ? { scope: "week", weekId: hints.activePlannerWeekId } : { scope: "week" }, confidence: 0.86 },
+    // 2026-12-02 (item #3) — omitted entirely, not fired-to-gap, when there is none.
+    ...plannerWeekSecondaryOrNone(hints, 0.86),
     // COMP-DET8 (2026-11-21) — "summary" then "categories" were both stand-ins for data
     // that genuinely didn't exist as a reachable capability yet. It now does:
     // nutrition-report (wired tonight) computes the household's REAL category/nutrient/
@@ -3482,7 +3505,8 @@ const PLANNER_FOOD_INTELLIGENCE_COMPOUND: CompoundMatcher = (_u, lower, hints) =
   if (!hasPlannerSignal || !hasImprovementSignal) return null;
   return [
     // COMP-DET5 — weekId threaded.
-    { capability: "planner", verb: "read", parameters: hints.activePlannerWeekId != null ? { scope: "week", weekId: hints.activePlannerWeekId } : { scope: "week" }, confidence: 0.86 },
+    // 2026-12-02 (item #3) — omitted entirely, not fired-to-gap, when there is none.
+    ...plannerWeekSecondaryOrNone(hints, 0.86),
     // COMP-DET8 — "where can I add more X" is asking exactly what nutrition-report's
     // `categories` array answers (enjoyed < total = real room to grow), computed from
     // the household's own history — not food-intelligence's single-entity `recommend`
@@ -3504,7 +3528,8 @@ const HOUSEHOLD_PLANNER_ADAPTATIONS_COMPOUND: CompoundMatcher = (_u, lower, hint
   return [
     { capability: "household", verb: "read", parameters: { scope: "household" }, confidence: 0.86 },
     // COMP-DET5 — weekId threaded.
-    { capability: "planner",   verb: "read", parameters: hints.activePlannerWeekId != null ? { scope: "week", weekId: hints.activePlannerWeekId } : { scope: "week" }, confidence: 0.84 },
+    // 2026-12-02 (item #3) — omitted entirely, not fired-to-gap, when there is none.
+    ...plannerWeekSecondaryOrNone(hints, 0.84),
   ];
 };
 
@@ -3535,7 +3560,8 @@ const HOUSEHOLD_MEMBERS_EATING_WEEK_COMPOUND: CompoundMatcher = (u, lower, hints
   if (extractPersonName(u)) return null;
   return [
     { capability: "household-discovery", verb: "search", parameters: { query: "" }, confidence: 0.86 },
-    { capability: "planner", verb: "read", parameters: hints.activePlannerWeekId != null ? { scope: "week", weekId: hints.activePlannerWeekId } : { scope: "week" }, confidence: 0.84 },
+    // 2026-12-02 (item #3) — omitted entirely, not fired-to-gap, when there is none.
+    ...plannerWeekSecondaryOrNone(hints, 0.84),
   ];
 };
 
@@ -3546,7 +3572,8 @@ const PLANNER_NUTRITION_SHOPPING_OPPORTUNITIES_COMPOUND: CompoundMatcher = (_u, 
   if (!hasPlannerSignal || !hasOpportunitiesSignal) return null;
   return [
     // COMP-DET5 — weekId threaded.
-    { capability: "planner",             verb: "read",    parameters: hints.activePlannerWeekId != null ? { scope: "week", weekId: hints.activePlannerWeekId } : { scope: "week" }, confidence: 0.86 },
+    // 2026-12-02 (item #3) — omitted entirely, not fired-to-gap, when there is none.
+    ...plannerWeekSecondaryOrNone(hints, 0.86),
     // COMP-DET8 — "top three opportunities" is nutrition-report's `categories` (room to
     // grow) and `benefits` (coverage gaps) arrays, computed from real household history —
     // see PLANNER_NUTRITION_BALANCE_COMPOUND above for why this replaced nutrition-knowledge.
