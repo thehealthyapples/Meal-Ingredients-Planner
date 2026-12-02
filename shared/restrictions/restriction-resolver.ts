@@ -16,8 +16,9 @@
  *   begin at a word boundary and end at a boundary or a regular plural, so "sardine"
  *   still matches "sardines" and "yoghurt" still matches "natural yoghurt", but the
  *   meat term "ragu" no longer matches inside "asparagus". Was raw forward substring.
- * - excludedCompounds matching: raw substring (the plant-substitute early exit, where
- *   a broad match is the safe direction) — unchanged.
+ * - excludedCompounds matching: ALSO boundary-aware (2026-12-02, same rule as above —
+ *   "goat milk" was being excluded by dairy's "oat milk" exclusion matching mid-word).
+ *   Was raw forward substring.
  * - First match per restriction definition wins; results are deduped by id.
  *
  * Backward compatibility:
@@ -143,23 +144,6 @@ function wordBoundaryIncludes(haystack: string, needle: string): boolean {
 }
 
 /**
- * Forward substring check. The haystack must contain the needle anywhere.
- *
- * Retained ONLY for excludedCompounds — the plant-substitute early exit, where a
- * broad match is the safe direction (it protects "vegan sausage roll" from the meat
- * gate). Derived and hidden ingredients no longer use this; see below for why.
- *
- * Example:
- *   substringIncludes("tahini dressing", "tahini")  → true
- *   substringIncludes("natural yoghurt", "yoghurt") → true
- *   substringIncludes("tahini", "tahini dressing")  → false
- */
-function substringIncludes(haystack: string, needle: string): boolean {
-  if (!needle) return false;
-  return haystack.includes(needle);
-}
-
-/**
  * Remove only the library's named substitute PHRASES before testing a restriction.
  * A substitute in one ingredient line never clears another conflicting word in
  * that line: "rice noodles with soy sauce" must still match gluten via soy sauce.
@@ -231,6 +215,13 @@ export function maskRestrictionSubstitutions(value: string, definition: Restrict
  *
  * Diacritics and typographic punctuation are folded by `norm` before this runs, so
  * "ragù" and "pâté" arrive as "ragu" and "pate".
+ *
+ * 2026-12-02 — also used for excludedCompounds (was raw substring, retired):
+ * "goat milk" contains dairy's own "oat milk" exclusion mid-word, so real goat
+ * milk was being excluded as if it were the plant substitute it happens to
+ * share five letters with. The same word-start rule that keeps "cheesecake"
+ * and kills "asparagus" fixes this too — "oat milk" still excludes wherever
+ * it genuinely starts a word.
  */
 function boundaryAwareIncludes(haystack: string, needle: string): boolean {
   if (!needle) return false;
@@ -278,10 +269,22 @@ function matchIngredientAgainstDefinition(
   // 0. Check excludedCompounds — plant-based alternatives that share a keyword
   //    with a genuine restricted ingredient must never match this definition.
   //    This is an unconditional early exit: if any excluded compound is found
-  //    as a substring of the normalised ingredient, return null immediately.
+  //    at a word boundary in the normalised ingredient, return null immediately.
+  //
+  //    2026-12-02 (live-caught, State of the App audit) — this was raw
+  //    substringIncludes, unlike every other field here. "goat milk" literally
+  //    contains "oat milk" (dairy's own plant-milk exclusion) as a substring
+  //    starting mid-word, so real goat milk was being excluded as if it were
+  //    the oat-milk substitute it happens to share five letters with — the
+  //    exact fail-OPEN risk this file's own header warns excludedCompounds
+  //    entries carry. boundaryAwareIncludes requires the term to START at a
+  //    word boundary (same rule SURF1C2 already gave derivedIngredients/
+  //    hiddenIngredients); "oat milk" standing alone, or leading a phrase
+  //    ("unsweetened oat milk"), still excludes correctly — only the
+  //    mid-word collision inside "goat milk" no longer does.
   if (definition.excludedCompounds && definition.excludedCompounds.length > 0) {
     for (const compound of definition.excludedCompounds) {
-      if (substringIncludes(checkedIngredient, norm(compound))) {
+      if (boundaryAwareIncludes(checkedIngredient, norm(compound))) {
         return null;
       }
     }

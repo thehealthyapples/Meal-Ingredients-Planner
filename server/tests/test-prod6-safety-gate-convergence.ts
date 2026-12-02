@@ -231,6 +231,11 @@ const EXEMPT_ROUTES: ExemptRoute[] = [
   { path: '/api/meals/:mealId/uplift-applications', why: "uplift suggestions the household already applied to their own meal" },
   { path: '/api/household/dietary-context', why: 'returns the dietary context itself — it IS the safety data, not food' },
   { path: '/api/nutrition-centre', why: "analysis of the household's own planner history — no meal is proposed" },
+  // 2026-12-01 — the "Remember my choice" preference behind the recipe-edit
+  // Save dialog (overwrite vs. save-as-new). Reads/writes one enum string;
+  // no food/meal content, recommendation, or safety decision is involved.
+  // Matches FOOD_SURFACE_VOCABULARY only because "meal" appears in the path.
+  { path: /^\/api\/user\/meal-edit-settings$/, why: "a save-behaviour UI preference (ask/overwrite/save-as) — no food is proposed or read" },
 
   // REFERENCE knowledge about food, not food put in front of a household to eat.
   // These describe ingredients; they do not recommend a meal.

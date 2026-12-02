@@ -40,20 +40,31 @@
  *                        this definition (`findRestrictionByAlias`), so every
  *                        term here is a name a household could reasonably declare.
  *
- *   derivedIngredients → FORWARD SUBSTRING match.
- *   hiddenIngredients    Handles plurals and compounds for free ("sausage"
- *                        catches "sausages"), but a short entry is dangerous:
- *                        "ham" here WOULD match "chamomile". Use for distinctive
- *                        words (≥5–6 chars) and multi-word phrases only.
+ *   derivedIngredients → BOUNDARY-AWARE match (SURF1C2 — the term must begin at a
+ *   hiddenIngredients    word boundary; what follows is unconstrained). Handles
+ *                        plurals and compounds for free ("sausage" catches
+ *                        "sausages"), but a short entry is still dangerous:
+ *                        "ham" here WOULD match "chamomile" if it were allowed to
+ *                        start mid-word — it can't, but keep entries ≥5–6 chars
+ *                        and multi-word phrases anyway for readability. Was raw
+ *                        forward substring before SURF1C2.
  *
- *   excludedCompounds  → SUBSTRING, and an UNCONDITIONAL EARLY EXIT for the whole
- *                        definition. Add a compound here ONLY when a match would
- *                        otherwise wrongly occur ("kidney beans" would match the
- *                        `meat` alias "kidney"; "honeydew" would not match "honey"
- *                        at all, so it does not belong here). Every unnecessary
+ *   excludedCompounds  → BOUNDARY-AWARE match (2026-12-02, same rule as above),
+ *                        and an UNCONDITIONAL EARLY EXIT for the whole definition.
+ *                        Add a compound here ONLY when a match would otherwise
+ *                        wrongly occur ("kidney beans" would match the `meat`
+ *                        alias "kidney"; "honeydew" would not match "honey" at
+ *                        all, so it does not belong here). Every unnecessary
  *                        entry is a fail-OPEN path: an ingredient string containing
  *                        both an excluded compound and a genuine allergen exits
- *                        before the allergen is seen.
+ *                        before the allergen is seen — word-boundary matching
+ *                        narrows that risk but does not remove the need for care
+ *                        (e.g. "600ml semi-skimmed milk or oat milk" still needs
+ *                        maskRestrictionSubstitutions to mask the declared "oat
+ *                        milk" substitute before this check runs, or the whole
+ *                        line would exit before "semi-skimmed milk" is seen).
+ *                        Was raw substring before 2026-12-02 ("goat milk" matched
+ *                        dairy's own "oat milk" exclusion mid-word).
  *
  * Phase 5 candidates: celery, lupin, sulphites, alcohol, pork-only (Halal/Kosher).
  */
