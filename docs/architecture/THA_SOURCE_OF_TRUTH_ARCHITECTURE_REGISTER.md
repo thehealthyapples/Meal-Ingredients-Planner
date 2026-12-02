@@ -197,21 +197,21 @@ The following domains have been identified by reading all TypeScript files under
 | Attribute | Value |
 |-----------|-------|
 | Authoritative Source | **`shared/dietRules.ts`** |
-| Status | **Contested — see Phase 3** |
-| Corrected | **2026-07-16 (`DOC-5`)** — this row previously read **`server/lib/dietRules.ts`**, a path that has not existed for some time. **The owner is unchanged** — the same module, owning the same fact, at the location Rule 4 and [`ARCHITECTURE_PRINCIPLES.md`](./ARCHITECTURE_PRINCIPLES.md) § M3 both prescribed for it. Only the path was wrong. Found by **`COH-1`** (`npm run verify:coherence`), not by a reader |
+| Status | **✅ CONVERGED** — the Phase 3 contest (`server/lib/dietRules.ts` vs `client/src/lib/dietRules.ts`) ended in `shared/dietRules.ts`'s favour; see note below |
+| Corrected | **2026-12-02 (State of the App audit)** — the Status row said "Contested" for over four months after `DOC-5` (2026-07-16) had already documented, in the note immediately below, that the contest was over. `DOC-5` deliberately left the Status row stale as a recommended next `DOC`-class item; nobody picked it up. This entry closes it: confirmed live, both `client/src/pages/meals-page.tsx` and `server/routes.ts` still import the single `@shared/dietRules` module, and neither rival file exists |
 
-> **⚠️ The Status row above is stale, and `DOC-5` deliberately did not change it.** Phase 3's contest
-> for this domain was `server/lib/dietRules.ts` **vs an identical `client/src/lib/dietRules.ts`** — the
-> copy Rule 4 names explicitly, and the only rival this domain ever had. **Neither file exists today.**
-> Both were replaced by the single `shared/dietRules.ts` that Rule 4 (*"it must be moved to `shared/`
-> and imported from there"*) and `ARCHITECTURE_PRINCIPLES.md` § M3 (*"Move to `shared/dietRules.ts`;
-> delete both existing files; update all imports"*) prescribe, and both planes now import it: the
-> client at `client/src/pages/meals-page.tsx`, the server at `server/routes.ts`,
-> `server/lib/smart-suggest-service.ts`, `server/lib/planner-compliance.ts` and others. **M3 was done
-> and nobody came back to say so** — which is why the row still describes a contest that ended in the
-> architecture's favour. **Recording that verdict is an ownership act, and `DOC-5` is a path
-> correction**; it is reported here rather than taken quietly, and recommended as the next `DOC`-class
-> item.
+> Phase 3's contest for this domain was `server/lib/dietRules.ts` **vs an identical
+> `client/src/lib/dietRules.ts`** — the copy Rule 4 names explicitly, and the only rival this domain
+> ever had. **Neither file exists today.** Both were replaced by the single `shared/dietRules.ts` that
+> Rule 4 (*"it must be moved to `shared/` and imported from there"*) and
+> [`ARCHITECTURE_PRINCIPLES.md`](./ARCHITECTURE_PRINCIPLES.md) § M3 (*"Move to `shared/dietRules.ts`;
+> delete both existing files; update all imports"*) prescribe, and both planes import it: the client at
+> `client/src/pages/meals-page.tsx`, the server at `server/routes.ts`,
+> `server/lib/smart-suggest-service.ts`, `server/lib/planner-compliance.ts` and others.
+>
+> Restriction *matching* (word-boundary-aware string matching on ingredient lines) is a separate
+> concern, owned by `shared/restrictions/restriction-resolver.ts` — see that file's own fix history
+> (SURF1C1/SURF1C2, and the `excludedCompounds` boundary-aware fix of 2026-12-02) for its current state.
 
 ---
 
@@ -366,24 +366,20 @@ The following domains have been identified by reading all TypeScript files under
 
 | Attribute | Value |
 |-----------|-------|
-| Authoritative Source | **Contested** — **WS0 Knowledge Registry** (`shared/knowledge/` → DB `knowledge_*` tables, read via `server/services/nutrition-knowledge-registry.ts`) **vs a client-side benefit library that no longer exists in the tree** (see the note below) |
-| Status | **Contested — see Phase 3** |
-| Corrected | **2026-07-16 (`DOC-5`)** — this row previously read *"Contested (`nutrition-benefit-library.ts` vs WS0 Knowledge Registry)"*, naming as a live party to a contest a file that is **absent from the tree**. The surviving party is now named as **Rule 1 requires** — *"a file path or DB table name, never a vague description"* — in the exact form Rule 1 gives as its own example of an acceptable declaration. **No ownership was decided here** |
+| Authoritative Source | **WS0 Knowledge Registry** (`shared/knowledge/` → DB `knowledge_*` tables, read via `server/services/nutrition-knowledge-registry.ts`'s `resolveIngredientsToKnowledgeSummary` / `getNutrientsForFood`) |
+| Status | **✅ CONVERGED** — the ownership act `DOC-5` deliberately left undone (confirming live consumers) is done; see note below |
+| Corrected | **2026-12-02 (State of the App audit)** — `DOC-5` (2026-07-16) removed the non-existent rival from this row but explicitly declined to declare WS0 the owner, pending confirmation of live consumers. Confirmed: `MealUpliftPanel` and `PlantDiversityReport` call `POST /api/knowledge/ingredient-lookup`, which `server/routes.ts` delegates to WS0's `resolveIngredientsToKnowledgeSummary`. No other source serves this display fact |
 
-> **⚠️ The rival named in this row does not exist, and `DOC-5` did not resolve the contest.**
-> Verified 2026-07-16: `nutrition-benefit-library.ts` is **absent from the working tree and from
-> `HEAD`**, and **nothing imports it** — `getNutritionBenefit` and `BENEFIT_MAP` have **zero consumers**
-> across `client/`, `server/` and `shared/`. **This document already recorded the verdict**: Phase 4's
-> Retirement Register lists that library as **Retire** — *"Superseded by WS0 Knowledge Registry. Covers
-> only 25 foods vs 188"* — and Rule 6 (*"static client files are not knowledge stores"*) is the rule it
-> was retired under. **So the Register has been recording a live contest against a file its own
-> retirement register had already condemned and the tree had already removed.**
+> `nutrition-benefit-library.ts` (the old rival `DOC-5` found absent) remains absent from the tree;
+> `getNutritionBenefit` and `BENEFIT_MAP` have zero consumers anywhere in `client/`, `server/` or
+> `shared/`. WS0 is the sole, live-verified source for this display fact.
 >
-> **What `DOC-5` did not do:** declare WS0 the authoritative owner and mark this domain converged.
-> That is an ownership act — it requires confirming that WS0 actually serves this display fact today,
-> which is a question about **live consumers**, not about a missing file, and Phase 3 owns it. The
-> Status row is therefore **left exactly as it was**. **Recommended as the next `DOC`-class item**,
-> alongside Domain 6's identical shape.
+> **Boundary worth stating explicitly, since it's easy to blur with the above:** the *uplift
+> suggestion content itself* (which boost to propose, and its wording) remains owned by the uplift
+> rules (`server/lib/uplift-persistence.ts` and the rule definitions), not by WS0 — WS0 owns the
+> ingredient *context* text shown alongside a suggestion, not the suggestion. `FoodReport`'s DB-free
+> adapter (`shared/canonical/food-report-adapter.ts`) is a third, separate thing again: it emits no
+> ungated health-benefit claims at all, by design (KNOW5), and is not a consumer of this domain.
 
 ---
 
