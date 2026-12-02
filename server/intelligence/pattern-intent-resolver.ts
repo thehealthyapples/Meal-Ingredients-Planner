@@ -3508,6 +3508,37 @@ const HOUSEHOLD_PLANNER_ADAPTATIONS_COMPOUND: CompoundMatcher = (_u, lower, hint
   ];
 };
 
+// 2026-12-02 (owner-reported — "may have strayed" audit, item #2): "which household
+// members are eating this week?" / "who's eating what this week?" never routed to
+// household-discovery at all. HOUSEHOLD_MEMBER_PLANNER_COMPOUND above only fires for a
+// SPECIFIC NAMED individual ("can Lilly eat dinner tonight?") — extractPersonName()
+// returns null for a group-level question with no proper name, so that compound
+// declines, and nothing else in this file connects "who's in my household" to "what's
+// planned this week." The turn fell through to the generic always-on planner/profile
+// baselines, neither of which answers the question asked.
+//
+// THA does not store which individual household member is assigned to which planner
+// entry (no per-person meal-assignment data exists) — so this cannot honestly answer
+// "which members are eating THIS specific meal." What it CAN honestly do is surface
+// both real facts side by side: who is in the household, and what is planned this
+// week — the same "list two real things, let the Companion compose from both" pattern
+// HOUSEHOLD_PLANNER_ADAPTATIONS_COMPOUND already uses above.
+const HOUSEHOLD_MEMBERS_EATING_WEEK_COMPOUND: CompoundMatcher = (u, lower, hints) => {
+  const hasGroupWord = /\b(?:household|family|everyone|everybody)\b/i.test(lower);
+  const hasEatingWord = /\beat(?:ing|s)?\b/i.test(lower);
+  const hasWhosEatingPhrase = /\bwho'?s\s+eating\b|\bwho\s+is\s+eating\b/i.test(lower);
+  const hasWeekSignal = /\b(?:this\s+week|next\s+week|planned|planner|meal\s+plan)\b/i.test(lower);
+  if (!hasWeekSignal) return null;
+  if (!hasWhosEatingPhrase && !(hasGroupWord && hasEatingWord)) return null;
+  // A specific named individual ("Lilly") is the more specific question and already
+  // has its own compound above — decline here so that one owns it cleanly.
+  if (extractPersonName(u)) return null;
+  return [
+    { capability: "household-discovery", verb: "search", parameters: { query: "" }, confidence: 0.86 },
+    { capability: "planner", verb: "read", parameters: hints.activePlannerWeekId != null ? { scope: "week", weekId: hints.activePlannerWeekId } : { scope: "week" }, confidence: 0.84 },
+  ];
+};
+
 /** PL-034: Planner + Nutrition Knowledge + Shopping: "What are the top three opportunities in my planner?" */
 const PLANNER_NUTRITION_SHOPPING_OPPORTUNITIES_COMPOUND: CompoundMatcher = (_u, lower, hints) => {
   const hasPlannerSignal     = /\b(?:plan(?:ned|ner)?|my\s+(?:meal\s+)?plan)\b/.test(lower);
@@ -3744,6 +3775,7 @@ const ALL_COMPOUND_MATCHERS: CompoundMatcher[] = [
   PLANNER_NUTRITION_BALANCE_COMPOUND,
   PLANNER_FOOD_INTELLIGENCE_COMPOUND,
   HOUSEHOLD_PLANNER_ADAPTATIONS_COMPOUND,
+  HOUSEHOLD_MEMBERS_EATING_WEEK_COMPOUND,
   PLANNER_NUTRITION_SHOPPING_OPPORTUNITIES_COMPOUND,
   MEAL_DISCOVERY_PLANNER_TONIGHT_COMPOUND,
   SHOPPING_ANALYSER_PROCESSING_COMPOUND,
