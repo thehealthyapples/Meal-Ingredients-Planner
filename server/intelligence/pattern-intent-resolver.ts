@@ -1023,17 +1023,38 @@ const PANTRY_DISCOVERY_MATCHERS: Matcher[] = [
 // Diary Discovery (INT32) — search the user's food diary
 // ---------------------------------------------------------------------------
 
+// 2026-12-02 (owner-reported — "may have strayed" audit, item #1): every matcher below
+// used to pass the WHOLE utterance (including "did I eat", "yesterday", "?", etc.) as
+// a literal substring search against diary food names — which can essentially never
+// match a real entry name, so these questions dead-ended into "couldn't find matches"
+// regardless of what food was actually named. This strips the question scaffolding and
+// any trailing relative-date words, keeping only the real search term; when nothing
+// real remains (e.g. "have I eaten today?" has no food named at all), it falls back to
+// an empty query, which diary-discovery already treats as "browse everything."
+const DIARY_DISCOVERY_TRAILING_TEMPORAL_RE =
+  /(?:^|\s+)(?:today|yesterday|this\s+week|last\s+week|this\s+month|last\s+month)\s*[?.!]*$/i;
+
+function cleanDiaryDiscoveryQuery(rawTail: string): string {
+  return rawTail
+    .replace(DIARY_DISCOVERY_TRAILING_TEMPORAL_RE, "")
+    .trim()
+    .replace(/[?.!]+$/, "")
+    .trim();
+}
+
 const DIARY_DISCOVERY_MATCHERS: Matcher[] = [
   // "search my diary for chicken" / "find chicken in my diary"
   (u) => {
-    if (!/\b(?:search|find)\s+(?:my\s+)?(?:food\s+)?diary\s+for\s+\S/i.test(u)) return null;
-    return { capability: "diary-discovery", verb: "search", parameters: { query: u.trim() }, confidence: 0.91 };
+    const m = u.match(/\b(?:search|find)\s+(?:my\s+)?(?:food\s+)?diary\s+for\s+(\S.*)/i);
+    if (!m?.[1]) return null;
+    return { capability: "diary-discovery", verb: "search", parameters: { query: cleanDiaryDiscoveryQuery(m[1]) }, confidence: 0.91 };
   },
 
   // "find chicken in my food diary"
   (u) => {
-    if (!/\bfind\s+.+\s+in\s+(?:my\s+)?(?:food\s+)?diary\b/i.test(u)) return null;
-    return { capability: "diary-discovery", verb: "search", parameters: { query: u.trim() }, confidence: 0.89 };
+    const m = u.match(/\bfind\s+(.+?)\s+in\s+(?:my\s+)?(?:food\s+)?diary\b/i);
+    if (!m?.[1]) return null;
+    return { capability: "diary-discovery", verb: "search", parameters: { query: cleanDiaryDiscoveryQuery(m[1]) }, confidence: 0.89 };
   },
 
   // "what have I eaten?" / "what have I logged?"
@@ -1050,14 +1071,16 @@ const DIARY_DISCOVERY_MATCHERS: Matcher[] = [
 
   // "have I eaten chicken?" / "have I logged pasta?"
   (u) => {
-    if (!/\bhave\s+I\s+(?:eaten|logged|had|eaten\s+any)\s+\S/i.test(u)) return null;
-    return { capability: "diary-discovery", verb: "search", parameters: { query: u.trim() }, confidence: 0.86 };
+    const m = u.match(/\bhave\s+I\s+(?:eaten|logged|had|eaten\s+any)\s+(\S.*)/i);
+    if (!m?.[1]) return null;
+    return { capability: "diary-discovery", verb: "search", parameters: { query: cleanDiaryDiscoveryQuery(m[1]) }, confidence: 0.86 };
   },
 
   // "did I eat chicken yesterday?" / "did I have pasta last week?"
   (u) => {
-    if (!/\bdid\s+I\s+(?:eat|have|log)\s+\S/i.test(u)) return null;
-    return { capability: "diary-discovery", verb: "search", parameters: { query: u.trim() }, confidence: 0.85 };
+    const m = u.match(/\bdid\s+I\s+(?:eat|have|log)\s+(\S.*)/i);
+    if (!m?.[1]) return null;
+    return { capability: "diary-discovery", verb: "search", parameters: { query: cleanDiaryDiscoveryQuery(m[1]) }, confidence: 0.85 };
   },
 ];
 
@@ -1563,8 +1586,17 @@ const NUTRITION_REPORT_MATCHERS: Matcher[] = [
  * of which day the utterance actually named, so "what did I eat yesterday?" quietly
  * answered for today instead. This computes the real calendar date one day back from
  * the anchor, in the same YYYY-MM-DD shape `temporalAnchor` already carries.
+ *
+ * 2026-12-02 (owner-reported — "may have strayed" audit, item #1): "this week" / "last
+ * week" were ALSO matched by the regexes below, but (like "yesterday" before the fix
+ * above) there is no week-range diary scope at all — `diary`'s `read` verb only
+ * supports `scope: "day"`. Silently answering for a single day while labelling it as
+ * the week the user actually asked about would be a worse failure than declining, so
+ * this returns `null` for week-phrased utterances to signal "cannot resolve to one
+ * day" — callers must treat `null` as "decline this match", not "default to today".
  */
-function diaryDateFor(utterance: string, temporalAnchor: string): string {
+function diaryDateFor(utterance: string, temporalAnchor: string): string | null {
+  if (/\b(?:this|last)\s+week\b/i.test(utterance)) return null;
   if (!/\byesterday\b/i.test(utterance)) return temporalAnchor;
   const anchor = new Date(`${temporalAnchor}T00:00:00Z`);
   if (Number.isNaN(anchor.getTime())) return temporalAnchor;
@@ -1576,11 +1608,17 @@ const DIARY_MATCHERS: Matcher[] = [
   // "what did I eat today?" / "what have I had today?" / "what did I eat yesterday?"
   (u, _l, hints) => {
     if (!/\bwhat\s+(?:did\s+I\s+(?:eat|have|log|track)|have\s+I\s+(?:eaten|had))\s*(?:today|yesterday|this\s+week)?\b/i.test(u)) return null;
+    const date = diaryDateFor(u, hints.temporalAnchor);
+    if (date == null) return null; // "this/last week" named — no day-scope answer exists; let diary-discovery handle it
     return {
       capability: "diary",
       verb: "read",
-      parameters: { scope: "day", date: diaryDateFor(u, hints.temporalAnchor) },
-      confidence: 0.85,
+      parameters: { scope: "day", date },
+      // 2026-12-02: bumped from 0.85 — this now only ever resolves to a real, correctly
+      // dated single-day answer (week-phrased utterances decline above instead of
+      // mislabeling today as the answer), so it should beat diary-discovery's literal
+      // whole-utterance search (also ~0.85) for the same reason the matcher below does.
+      confidence: 0.86,
     };
   },
 
@@ -1593,10 +1631,12 @@ const DIARY_MATCHERS: Matcher[] = [
     const statementOrder = /\b(?:what\s+)?I(?:'ve|\s+have)\s+(?:eaten|had|consumed|logged|tracked)\b.*?\b(?:today|yesterday)?\b/i.test(u);
     const howMuchOrder = /\bhow\s+(?:much|many)\s+.+?\s+(?:did\s+I\s+(?:eat|have|consume)|have\s+I\s+(?:eaten|had|consumed))\b/i.test(u);
     if (!statementOrder && !howMuchOrder) return null;
+    const date = diaryDateFor(u, hints.temporalAnchor);
+    if (date == null) return null; // "this/last week" named — decline, same reasoning as above
     return {
       capability: "diary",
       verb: "read",
-      parameters: { scope: "day", date: diaryDateFor(u, hints.temporalAnchor) },
+      parameters: { scope: "day", date },
       // 2026-11-21 (live-caught): deliberately ABOVE diary-discovery's whole-utterance
       // literal-text search (~0.85) for this exact phrasing — a dated diary read (even
       // an honest "nothing logged that day") is strictly more informative than
@@ -1609,10 +1649,12 @@ const DIARY_MATCHERS: Matcher[] = [
   // "my food diary" / "show my diary"
   (u, _l, hints) => {
     if (!/\b(?:my\s+(?:food\s+)?diary|show\s+(?:my\s+)?diary)\b/i.test(u)) return null;
+    const date = diaryDateFor(u, hints.temporalAnchor);
+    if (date == null) return null; // "this/last week" named — decline, same reasoning as above
     return {
       capability: "diary",
       verb: "read",
-      parameters: { scope: "day", date: diaryDateFor(u, hints.temporalAnchor) },
+      parameters: { scope: "day", date },
       confidence: 0.78,
     };
   },
