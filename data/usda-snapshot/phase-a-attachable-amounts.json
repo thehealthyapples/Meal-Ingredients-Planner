@@ -1,0 +1,184 @@
+[
+  {
+    "foodSlug": "carrots",
+    "nutrientSlug": "fibre",
+    "amount": 2.8,
+    "fdcId": 170393,
+    "description": "Carrots, raw"
+  },
+  {
+    "foodSlug": "onion",
+    "nutrientSlug": "fibre",
+    "amount": 1.7,
+    "fdcId": 170000,
+    "description": "Onions, raw"
+  },
+  {
+    "foodSlug": "nectarine",
+    "nutrientSlug": "fibre",
+    "amount": 1.5,
+    "fdcId": 327357,
+    "description": "Nectarines, raw"
+  },
+  {
+    "foodSlug": "cassava",
+    "nutrientSlug": "fibre",
+    "amount": 1.8,
+    "fdcId": 169985,
+    "description": "Cassava, raw"
+  },
+  {
+    "foodSlug": "elderberries",
+    "nutrientSlug": "fibre",
+    "amount": 7,
+    "fdcId": 171727,
+    "description": "Elderberries, raw"
+  },
+  {
+    "foodSlug": "loganberries",
+    "nutrientSlug": "fibre",
+    "amount": 5.3,
+    "fdcId": 169088,
+    "description": "Loganberries, frozen"
+  },
+  {
+    "foodSlug": "miso",
+    "nutrientSlug": "protein",
+    "amount": 12.8,
+    "fdcId": 172442,
+    "description": "Miso"
+  },
+  {
+    "foodSlug": "flaxseed",
+    "nutrientSlug": "fibre",
+    "amount": 23.1,
+    "fdcId": 2262075,
+    "description": "Flaxseed, ground"
+  },
+  {
+    "foodSlug": "flaxseed",
+    "nutrientSlug": "protein",
+    "amount": 18,
+    "fdcId": 2262075,
+    "description": "Flaxseed, ground"
+  },
+  {
+    "foodSlug": "farro",
+    "nutrientSlug": "fibre",
+    "amount": 7.31,
+    "fdcId": 2710828,
+    "description": "Farro, pearled, dry, raw"
+  },
+  {
+    "foodSlug": "chia-seeds",
+    "nutrientSlug": "protein",
+    "amount": 17,
+    "fdcId": 2710819,
+    "description": "Chia seeds, dry, raw"
+  },
+  {
+    "foodSlug": "almond-butter",
+    "nutrientSlug": "protein",
+    "amount": 20.8,
+    "fdcId": 2262074,
+    "description": "Almond butter, creamy"
+  },
+  {
+    "foodSlug": "tahini",
+    "nutrientSlug": "protein",
+    "amount": 19.7,
+    "fdcId": 2262073,
+    "description": "Sesame butter, creamy"
+  },
+  {
+    "foodSlug": "natto",
+    "nutrientSlug": "protein",
+    "amount": 19.4,
+    "fdcId": 172443,
+    "description": "Natto"
+  },
+  {
+    "foodSlug": "natto",
+    "nutrientSlug": "fibre",
+    "amount": 5.4,
+    "fdcId": 172443,
+    "description": "Natto"
+  },
+  {
+    "foodSlug": "parsnip",
+    "nutrientSlug": "fibre",
+    "amount": 4.9,
+    "fdcId": 170417,
+    "description": "Parsnips, raw"
+  },
+  {
+    "foodSlug": "celeriac",
+    "nutrientSlug": "fibre",
+    "amount": 1.8,
+    "fdcId": 170400,
+    "description": "Celeriac, raw"
+  },
+  {
+    "foodSlug": "kohlrabi",
+    "nutrientSlug": "fibre",
+    "amount": 3.6,
+    "fdcId": 168424,
+    "description": "Kohlrabi, raw"
+  },
+  {
+    "foodSlug": "fig",
+    "nutrientSlug": "fibre",
+    "amount": 2.9,
+    "fdcId": 173021,
+    "description": "Figs, raw"
+  },
+  {
+    "foodSlug": "cranberry",
+    "nutrientSlug": "fibre",
+    "amount": 3.6,
+    "fdcId": 171722,
+    "description": "Cranberries, raw"
+  },
+  {
+    "foodSlug": "gooseberry",
+    "nutrientSlug": "fibre",
+    "amount": 4.3,
+    "fdcId": 173030,
+    "description": "Gooseberries, raw"
+  },
+  {
+    "foodSlug": "bulgur-wheat",
+    "nutrientSlug": "fibre",
+    "amount": 11.7,
+    "fdcId": 2710820,
+    "description": "Bulgur, dry, raw"
+  },
+  {
+    "foodSlug": "okra",
+    "nutrientSlug": "fibre",
+    "amount": 3.2,
+    "fdcId": 169260,
+    "description": "Okra, raw"
+  },
+  {
+    "foodSlug": "bamboo-shoots",
+    "nutrientSlug": "fibre",
+    "amount": 2.2,
+    "fdcId": 169210,
+    "description": "Bamboo shoots, raw"
+  },
+  {
+    "foodSlug": "jackfruit",
+    "nutrientSlug": "fibre",
+    "amount": 1.5,
+    "fdcId": 174687,
+    "description": "Jackfruit, raw"
+  },
+  {
+    "foodSlug": "buckwheat",
+    "nutrientSlug": "fibre",
+    "amount": 10,
+    "fdcId": 170286,
+    "description": "Buckwheat"
+  }
+]

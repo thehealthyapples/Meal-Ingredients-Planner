@@ -118,15 +118,24 @@ function trackedPaths(): Set<string> {
   return new Set(git(["ls-files"]).split("\n").filter(Boolean));
 }
 
-/** Walk a directory, returning repo-relative paths of every file beneath it. */
+// 2026-12-02 — path.relative()/path.join() emit backslash-separated paths on
+// Windows, but `git ls-files` (trackedPaths() below) always emits forward
+// slashes. Every downstream comparison here (the NON_RUNTIME_SERVER prefix
+// filter, and check #3's `tracked.has(resolved)`) assumed POSIX separators and
+// silently never matched on Windows — wrongly flagging server/scripts/ files
+// as runtime source, and wrongly flagging real, already-committed data files
+// as "absent from the repository." Normalising once here fixes every caller.
+const toPosix = (p: string) => p.split("\\").join("/");
+
+/** Walk a directory, returning repo-relative POSIX paths of every file beneath it. */
 function walk(dir: string): string[] {
   const abs = resolve(REPO_ROOT, dir);
   if (!existsSync(abs)) return [];
   const out: string[] = [];
   for (const entry of readdirSync(abs)) {
     const full = join(abs, entry);
-    if (statSync(full).isDirectory()) out.push(...walk(relative(REPO_ROOT, full)));
-    else out.push(relative(REPO_ROOT, full));
+    if (statSync(full).isDirectory()) out.push(...walk(toPosix(relative(REPO_ROOT, full))));
+    else out.push(toPosix(relative(REPO_ROOT, full)));
   }
   return out;
 }
@@ -188,7 +197,7 @@ const tracked = trackedPaths();
     const src = readFileSync(resolve(REPO_ROOT, file), "utf8");
     for (const m of src.matchAll(LITERAL)) {
       refCount++;
-      const resolved = relative(REPO_ROOT, resolve(dirname(resolve(REPO_ROOT, file)), m[1]));
+      const resolved = toPosix(relative(REPO_ROOT, resolve(dirname(resolve(REPO_ROOT, file)), m[1])));
       // A directory reference passes if anything beneath it is tracked.
       const isTracked = tracked.has(resolved) || [...tracked].some((t) => t.startsWith(resolved + "/"));
       if (!isTracked) broken.push(`${file} → ${m[1]} (resolves to ${resolved})`);
