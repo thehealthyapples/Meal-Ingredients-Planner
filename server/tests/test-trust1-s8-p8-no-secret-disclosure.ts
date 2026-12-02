@@ -51,7 +51,12 @@ import {
 } from "../lib/sanitizeUser.js";
 
 const REPO_ROOT = fileURLToPath(new URL("../..", import.meta.url));
-const SELF = "server/tests/test-trust1-s8-p8-no-secret-disclosure.ts";
+// 2026-12-02 (item #7 — stale/false test, not a real disclosure defect): this used to be a
+// hardcoded POSIX-separated literal compared against `relative(REPO_ROOT, file)` below, which
+// emits backslash-separated paths on Windows — `rel === SELF` never matched there, so this file's
+// OWN pattern-naming line (`/capturedJsonResponse/` as a regex literal) tripped its own scan.
+// Deriving SELF the same way `rel` is computed keeps the comparison platform-correct everywhere.
+const SELF = relative(REPO_ROOT, fileURLToPath(import.meta.url));
 
 /** Personal-data and credential field names that must never appear in a log line. */
 const MUST_NEVER_BE_LOGGED = [

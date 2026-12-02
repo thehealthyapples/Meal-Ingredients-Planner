@@ -1270,14 +1270,26 @@ export async function documentGraph(idOrPath: string): Promise<DocumentGraphAnsw
  * state BEFORE the work — recorded as `preceded-by`, never as delivery, because
  * calling it delivery would credit a workstream to the commit that predates it.
  */
-export async function commitsForDocId(docId: string, limit = 200): Promise<CommitLink[]> {
+export async function commitsForDocId(docId: string, limit?: number): Promise<CommitLink[]> {
   const target = normaliseId(docId);
   try {
-    const { stdout } = await execFileAsync(
-      "git",
-      ["log", `-${Math.max(1, Math.min(limit, 500))}`, "--date=short", `--pretty=format:%h${SEP}%ad${SEP}%s`],
-      { cwd: repoRoot(), timeout: 10_000, maxBuffer: 4 * 1024 * 1024 },
-    );
+    // 2026-12-02 (item #7 — real, growing staleness, not a one-off test artifact): this
+    // defaulted to the most recent 200 commits, capped at 500. The repo has grown past
+    // 1,200 commits and keeps growing every session, so an increasing share of real,
+    // already-delivered implementation reports fall outside that window and get
+    // misclassified as "never shipped" (shippingStatus()'s proxy) or "no commit found"
+    // (explain/relationships) — a defect that gets WORSE over time, not better, as long
+    // as a fixed window is used. "Was this ever delivered?" has no natural recency bound,
+    // and a full `git log` here costs ~0.1s even at 1,200+ commits, so this now searches
+    // the whole history by default; `limit` remains for a caller that explicitly wants a
+    // bounded recent window (e.g. UI pagination), not as a correctness mechanism.
+    const args = ["log", "--date=short", `--pretty=format:%h${SEP}%ad${SEP}%s`];
+    if (limit != null) args.splice(1, 0, `-${Math.max(1, limit)}`);
+    const { stdout } = await execFileAsync("git", args, {
+      cwd: repoRoot(),
+      timeout: 10_000,
+      maxBuffer: 16 * 1024 * 1024,
+    });
 
     const links: CommitLink[] = [];
     for (const line of stdout.split("\n")) {

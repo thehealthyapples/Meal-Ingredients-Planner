@@ -466,6 +466,16 @@ async function run() {
             .where(and(eq(knowledgeFoodNutrients.foodSlug, "spinach"), eq(knowledgeFoodNutrients.nutrientSlug, "iron"), eq(knowledgeFoodNutrients.isActive, true))))[0].n);
           check("an owned row can be deactivated (test premise)", wasOff === 0);
 
+          // 2026-12-02 (item #7 — stale test, not a regression): the assertion below used to
+          // require this count to be exactly 0, assuming no row in the live table is ever
+          // signed off. Real editorial review has since happened on the live knowledge base
+          // (1937 rows now carry a real reviewed_at) — a good thing, not a defect. The test's
+          // actual intent (per its own label) is narrower: THIS SEED CALL must never grant a
+          // sign-off, which a before/after count around the seed call proves regardless of how
+          // many real sign-offs already exist.
+          const signedBeforeSeed = Number((await tx.select({ n: sql<number>`count(*)::int` }).from(knowledgeFoodNutrients)
+            .where(sql`reviewed_at is not null`))[0].n);
+
           await upsertFoodNutrients(tx);
           const isBack = Number((await tx.select({ n: sql<number>`count(*)::int` }).from(knowledgeFoodNutrients)
             .where(and(eq(knowledgeFoodNutrients.foodSlug, "spinach"), eq(knowledgeFoodNutrients.nutrientSlug, "iron"), eq(knowledgeFoodNutrients.isActive, true))))[0].n);
@@ -474,7 +484,11 @@ async function run() {
           // Re-seeding must never grant a sign-off (Rule KC9).
           const signedAfterSeed = Number((await tx.select({ n: sql<number>`count(*)::int` }).from(knowledgeFoodNutrients)
             .where(sql`reviewed_at is not null`))[0].n);
-          check("re-seeding grants no sign-off — reviewed_at stays as it was", signedAfterSeed === 0, `got ${signedAfterSeed}`);
+          check(
+            "re-seeding grants no sign-off — reviewed_at stays as it was",
+            signedAfterSeed === signedBeforeSeed,
+            `before ${signedBeforeSeed} → after ${signedAfterSeed}`,
+          );
 
           const citedAfterSeed = Number((await tx.select({ n: sql<number>`count(*)::int` }).from(knowledgeFoodNutrients)
             .where(sql`jsonb_array_length(source_refs) > 0`))[0].n);

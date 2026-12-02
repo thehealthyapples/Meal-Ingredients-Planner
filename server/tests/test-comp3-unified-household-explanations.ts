@@ -49,7 +49,13 @@ function productSources(): string[] {
       if (skip.has(name)) continue;
       const full = join(dir, name);
       if (statSync(full).isDirectory()) walk(full);
-      else if (/\.tsx?$/.test(name)) out.push(full.slice(ROOT.length + 1));
+      // 2026-12-02 (item #7 — stale/false test, not a real duplication): join() emits
+      // backslash-separated paths on Windows, so the bare slice below never equalled the
+      // forward-slash OWNER/SHAPE_OWNER literals there — every file, including the real
+      // owner itself, was wrongly treated as "outside the owner" and flagged. Normalising
+      // to forward slashes here keeps every downstream `===`/`!==` comparison correct on
+      // both platforms.
+      else if (/\.tsx?$/.test(name)) out.push(full.slice(ROOT.length + 1).replace(/\\/g, "/"));
     }
   };
   for (const plane of ["server", "shared", "client/src"]) walk(join(ROOT, plane));

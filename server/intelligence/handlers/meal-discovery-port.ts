@@ -106,9 +106,11 @@ export interface MealDiscoverySearchResult {
   /**
    * COMP-DET4 (2026-11-21) — the engine (meal-discovery-engine.ts's `discover()`)
    * already computes this via `getSafetyExclusion()`, but it was never read by this
-   * handler before — surfaced now so a caller can be told "N results, M left out
-   * because they don't suit your household's dietary needs" instead of just seeing
-   * a possibly-shorter-than-expected list with no explanation (PROD6).
+   * handler before — surfaced now so a caller can tell the household how many
+   * results were withheld on dietary-safety grounds, worded via
+   * `household-withholding.ts`'s canonical sentence (the sole author — COMP3),
+   * instead of just seeing a possibly-shorter-than-expected list with no
+   * explanation (PROD6).
    */
   readonly excludedForSafety: number;
   /** "unavailable" means the gate fired closed (couldn't check, so nothing was risked) —
