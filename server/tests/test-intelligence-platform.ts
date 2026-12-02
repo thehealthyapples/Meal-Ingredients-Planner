@@ -48,7 +48,11 @@ async function main(): Promise<void> {
 
   section("Capability discovery (one canonical registry)");
   const caps = platform.listCapabilities();
-  assert(caps.length === 25, "all 25 canonical capabilities registered (COMM1 adds community)", `got ${caps.length}`);
+  // 2026-12-02 (item #4 — stale count): was 25 as of COMM1 (which added "community").
+  // ENGINT1 later declared the isolated "developer" capability (registered here as
+  // metadata for Architecture Compliance, never reachable from the user-facing
+  // registry — see capability-registry.ts's own comment on it) for 26.
+  assert(caps.length === 26, "all 26 canonical capabilities registered (ENGINT1 adds developer)", `got ${caps.length}`);
   assert(platform.getCapability("planner") !== undefined, "planner capability discoverable");
   assert(platform.getCapability("nutrition-knowledge") !== undefined, "nutrition-knowledge capability discoverable");
   assert(platform.getCapability("does-not-exist") === undefined, "unknown capability is absent");

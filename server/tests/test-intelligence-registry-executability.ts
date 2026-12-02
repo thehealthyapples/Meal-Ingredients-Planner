@@ -339,9 +339,13 @@ for (const verb of PROFILE_EXECUTABLE_INTENTS) {
     `singleton profile executableIntents includes '${verb}'`,
   );
 }
+// 2026-12-02 (item #4 — stale exclusion): "add" was in this exclusion list before
+// profile gained a real, consent-gated add handler (see bindings/profile.ts's own
+// doc comment) — it is now a legitimate executable verb, so only "explain" remains
+// excluded.
 assert(
-  !singletonProfile.executableIntents.includes("explain") && !singletonProfile.executableIntents.includes("add"),
-  "singleton profile executableIntents does NOT include 'explain' or 'add' (no live code path)",
+  !singletonProfile.executableIntents.includes("explain"),
+  "singleton profile executableIntents does NOT include 'explain' (no live code path)",
 );
 
 const singletonHousehold = intelligencePlatform.getCapability(HOUSEHOLD_CAPABILITY_ID)!;
@@ -360,11 +364,15 @@ for (const verb of HOUSEHOLD_EXECUTABLE_INTENTS) {
     `singleton household executableIntents includes '${verb}'`,
   );
 }
+// 2026-12-02 (item #4 — stale exclusion): "add" was in this exclusion list before
+// household gained a real, consent-gated add handler (see bindings/household.ts's
+// own doc comment: confirmed, consent-gated reported health context and voluntary
+// nutrition focuses for dependents) — "explain" and "delete" are still genuinely
+// absent.
 assert(
   !singletonHousehold.executableIntents.includes("explain") &&
-    !singletonHousehold.executableIntents.includes("add") &&
     !singletonHousehold.executableIntents.includes("delete"),
-  "singleton household executableIntents does NOT include 'explain', 'add' or 'delete' (no live code path)",
+  "singleton household executableIntents does NOT include 'explain' or 'delete' (no live code path)",
 );
 
 const singletonPartners = intelligencePlatform.getCapability(PARTNERS_CAPABILITY_ID)!;
@@ -523,9 +531,14 @@ assert(
     execCapIds.includes(EVIDENCE_LEARNING_CAPABILITY_ID),
   "listExecutableCapabilities() includes pantry, diary, profile, household, partners, meals, templates, analyser, meal-discovery, nutrition-discovery, planner-discovery, household-discovery, shopping-discovery, pantry-discovery, diary-discovery, food-intelligence, opportunity-delivery and evidence-learning",
 );
+// 2026-12-02 (item #4 — stale count): was 23 as of COMM1; the message even named
+// "community" as the 23rd, but community has never been bound (executableIntents: []
+// in capability-registry.ts — it is registered/read-only, not executable). The real
+// 24th executable capability is nutrition-report, bound after this assertion was
+// written and never reconciled against it.
 assert(
-  execCapabilities.length === 23,
-  "listExecutableCapabilities() returns exactly 23 (planner + shopping + nutrition-knowledge + pantry + diary + profile + household + partners + meals + templates + analyser + meal-discovery + nutrition-discovery + planner-discovery + household-discovery + shopping-discovery + pantry-discovery + diary-discovery + food-intelligence + opportunity-delivery + evidence-learning + product-knowledge + community) — scope lock (updated by COMM1)",
+  execCapabilities.length === 24,
+  "listExecutableCapabilities() returns exactly 24 (planner + shopping + nutrition-knowledge + pantry + diary + profile + household + partners + meals + templates + analyser + meal-discovery + nutrition-discovery + planner-discovery + household-discovery + shopping-discovery + pantry-discovery + diary-discovery + food-intelligence + opportunity-delivery + evidence-learning + product-knowledge + nutrition-report) — scope lock (updated by COMP-DET8)",
   String(execCapabilities.length),
 );
 assert(
