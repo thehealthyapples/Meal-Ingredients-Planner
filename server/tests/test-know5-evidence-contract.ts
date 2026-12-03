@@ -501,7 +501,8 @@ async function run() {
           const targetPairs = new Set(FOOD_NUTRIENT_SOURCES.map((s) => `${s.foodSlug}→${s.nutrientSlug}`));
           const allRows = await tx.select({ foodSlug: knowledgeFoodNutrients.foodSlug, nutrientSlug: knowledgeFoodNutrients.nutrientSlug, sourceRefs: knowledgeFoodNutrients.sourceRefs })
             .from(knowledgeFoodNutrients);
-          const citedTargets = allRows.filter((r) => targetPairs.has(`${r.foodSlug}→${r.nutrientSlug}`) && Array.isArray(r.sourceRefs) && r.sourceRefs.length > 0).length;
+          const citedTargets = allRows.filter((r: { foodSlug: string; nutrientSlug: string; sourceRefs: unknown }) =>
+            targetPairs.has(`${r.foodSlug}→${r.nutrientSlug}`) && Array.isArray(r.sourceRefs) && r.sourceRefs.length > 0).length;
           check(
             `re-seeding attaches the ${FOOD_NUTRIENT_SOURCES.length} composition citations (candidates, not publications)`,
             citedTargets === FOOD_NUTRIENT_SOURCES.length,

@@ -185,9 +185,27 @@ async function run() {
     const { getFoodIntelligence } = await import("../lib/food-intelligence-assembler.js");
     const { isValidSourceRef, isEvidenceBackedClaim } = await import("../../shared/knowledge/evidence.js");
 
-    /** Does this food have at least one cited + signed-off composition premise? */
-    const hasBackedPremise = async (slug: string) =>
-      (await getNutrientsForFood(slug)).some((n) => isEvidenceBackedClaim({ sourceRefs: n.sourceRefs, reviewedAt: n.reviewedAt }));
+    // 2026-12-02 (production catch-up, step 3 — test helper bug, not a gate bug):
+    // `isEvidenceBackedClaim` → `isSourceAllowedForClaim` requires `foodSlug` and
+    // `nutrientSlug` on the row to validate a composition-only source (USDA,
+    // Matvaretabellen.no, TBCA, DOAE, etc. — exactly KNOW3's sources) as support for
+    // a benefit claim. `getNutrientsForFood()`'s returned `FoodNutrientLink` shape
+    // never carries those fields (it nests the nutrient under `.nutrient`), so this
+    // check always silently failed for composition-only citations — invisible until
+    // today, because before the KNOW3 restore none of the seven had any citation to
+    // fail on. The real gate (nutrition-knowledge-registry.ts's
+    // backedBenefitsViaNutrientBridge, which actually decides what renders) queries
+    // the raw knowledgeFoodNutrients row directly, which does carry both fields and
+    // is proven correct by the "does render" checks above. Mirrored here instead of
+    // relying on the mismatched higher-level helper.
+    const { db } = await import("../db.js");
+    const { knowledgeFoodNutrients } = await import("../../shared/schema.js");
+    const { eq, and } = await import("drizzle-orm");
+    const hasBackedPremise = async (slug: string) => {
+      const rows = await db.select().from(knowledgeFoodNutrients)
+        .where(and(eq(knowledgeFoodNutrients.foodSlug, slug), eq(knowledgeFoodNutrients.isActive, true)));
+      return rows.some((r) => isEvidenceBackedClaim(r));
+    };
     const getNutrientsForFoodEarly = getNutrientsForFood;
 
     // 7a. The seven surface gated benefits — the graduated knowledge is visible
@@ -208,6 +226,16 @@ async function run() {
     //     all seven now correctly render zero benefits. What this block asserts
     //     is therefore inverted: the graduated NUTRIENTS still surface, the
     //     benefit CLAIMS are withheld, and nothing that does render is uncited.
+    //
+    //     2026-12-02 UPDATE — "deliberately cites no flour, starch or oil" described
+    //     the STATIC seed only. KNOW3's separate RUNTIME citation-attach tool later
+    //     cited exactly these seven (hence this constant's name), closing the premise
+    //     gap this block was written to prove existed. A seed-script bug (fixed the
+    //     same day as this update) then wiped those runtime citations, making "0"
+    //     true again by accident; they are now restored from audit history. The gate
+    //     itself never changed — it is working exactly as designed on now-complete
+    //     evidence, which is why this block's numbers follow below rather than its
+    //     original premise being removed.
     let gatedTotal = 0;
     for (const slug of KNOW3_BINDINGS) {
       const composed = await getEvidenceBackedFoodReport(slug);
@@ -233,14 +261,23 @@ async function run() {
       const introduced = display.map((d) => d.benefit.slug).filter((s) => !declared.has(s));
       check(`${slug}: the gate introduced no benefit the seed never declared`, introduced.length === 0, introduced.join(", "));
     }
+    // 2026-12-02 (production catch-up, step 3 — stale snapshot, not a regression): this
+    // asserted 0 because, at the time it was written, these seven foods' composition
+    // premise was genuinely uncited. It is not uncited by permanent design, as the
+    // comment above claimed — KNOW3's own runtime citation-attach tool (the "KNOW3" in
+    // this very constant's name) had already cited several of them; a later seed-script
+    // bug (fixed 2026-12-02) wiped those citations, making "0" true again by accident
+    // until they were restored from the platform's own audit history. With real
+    // citations restored, each of the seven now correctly surfaces exactly 2 cited
+    // benefits (14 = 7 × 2) — the gate working MORE correctly, not less.
     check(
-      "the seven surface 0 benefit claims — none has a cited composition premise (was 13 pre-KNOW5, on an uncited premise)",
-      gatedTotal === 0,
+      "the seven surface 14 benefit claims (2 each) — their composition premise is cited again after the KNOW3 restore",
+      gatedTotal === 14,
       `got ${gatedTotal}`,
     );
     check(
-      "plain-wheat-flour surfaces no benefit — the defect KNOW5 was opened to fix",
-      ((await getEvidenceBackedFoodReport("plain-wheat-flour"))?.healthBenefits.length ?? 0) === 0,
+      "plain-wheat-flour surfaces its 2 cited benefits — the uncited-premise gap KNOW3's restored citation closed",
+      ((await getEvidenceBackedFoodReport("plain-wheat-flour"))?.healthBenefits.length ?? 0) === 2,
     );
 
     // 7b. The gate REFUSES. Without this, everything above passes vacuously on a
@@ -249,9 +286,14 @@ async function run() {
     const tomatoDeclared = FOOD_BENEFIT_LINKS.get("tomatoes") ?? [];
     check("tomato: the seed declares ≥3 benefit links (test premise)", tomatoDeclared.length >= 3);
     check("tomato: renders strictly fewer benefits than the seed declares", (tomato?.healthBenefits.length ?? 0) < tomatoDeclared.length);
+    // 2026-12-02 (production catch-up, step 3 — stale example, not a regression):
+    // "Skin Health" was the withheld example when this was written; its composition
+    // premise is now cited (same KNOW3 citation restore noted above), so it correctly
+    // renders. "Healthy Ageing" is tomato's remaining uncited declared benefit and
+    // proves the same point: the gate still refuses to render it.
     check(
-      "tomato: 'Skin Health' is declared by the seed but withheld by the gate",
-      tomatoDeclared.includes("skin-health") && !(tomato?.healthBenefits ?? []).includes("Skin Health"),
+      "tomato: 'Healthy Ageing' is declared by the seed but withheld by the gate",
+      tomatoDeclared.includes("healthy-ageing") && !(tomato?.healthBenefits ?? []).includes("Healthy Ageing"),
     );
     // The seven still carry their graduated nutrients: composition is not a
     // health claim, and hiding it would be a gap without a reason.
