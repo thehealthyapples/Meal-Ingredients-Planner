@@ -270,9 +270,14 @@ async function run() {
       "no new audit table was created for claims",
       !/pgTable\("knowledge_claim_review_events"|pgTable\("claim_review_audit"/.test(schema),
     );
+    // 2026-12-02 (production catch-up, step 3 — stale count, not a regression): two more
+    // claim edges (composition-amount/KNOW5E, food-caution) were added after this was
+    // written; all six legitimate claim tables (composition, food-benefit,
+    // nutrient-benefit, composition-amount, food-caution, preparation-effect) carry the
+    // column, confirmed by checking each occurrence's owning pgTable() declaration.
     check(
-      "all four claim tables carry the rejection columns",
-      (schema.match(/rejectionReason: text\("rejection_reason"\)/g) ?? []).length === 4,
+      "all six claim tables carry the rejection columns",
+      (schema.match(/rejectionReason: text\("rejection_reason"\)/g) ?? []).length === 6,
     );
   }
 
