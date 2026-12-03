@@ -502,9 +502,15 @@ async function main(): Promise<void> {
       !/dietPatterns\.some|dietPatterns\.flatMap|union.*dietPattern/i.test(householdSource),
     'the safety resolver still gates on the REQUESTER\'s pattern — patterns are not unioned',
   );
+  // 2026-12-02 (production catch-up, step 3 — stale shape, not a regression): a
+  // household member can now hold several simultaneous diet patterns (e.g. Keto AND
+  // Vegetarian — confirmed live), so this builds from each member's own
+  // `dietPatterns` array via `.flatMap`, not a single `.dietPattern` via `.map`. The
+  // invariant this protects — every member's pattern(s) are carried, not dropped —
+  // is unchanged.
   assert(
-    /dietPatterns:\s*dedupe\(members\.map\(\(m\) => m\.dietPattern\)\)/.test(householdSource),
-    '…while every member\'s pattern is still CARRIED for the Companion to reason about',
+    /dietPatterns:\s*dedupe\(members\.flatMap\(\(m\) => m\.dietPatterns\)\)/.test(householdSource),
+    '…while every member\'s pattern(s) are still CARRIED for the Companion to reason about',
   );
   assert(
     householdSource.includes('hardRestrictions: dedupe(members.flatMap') ||
