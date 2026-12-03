@@ -73,8 +73,16 @@ jobs:
       CI: "true"
 
     steps:
+      # fetch-depth: 0 — ENGINT2's engineering-knowledge-registry.ts shells out to real
+      # `git log` / `git tag --contains` over the checked-out repository (server/services/
+      # engineering-knowledge-registry.ts). The default shallow checkout (depth 1, no tags)
+      # left it almost no history to query, failing 3 assertions that depend on the real
+      # commit/tag corpus — confirmed by comparing against a full local clone (1,320 commits,
+      # 250 tags) where the same suite passes.
       - name: Check out the commit under test
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       # Node is pinned by `engines.node` in package.json — the single source of truth, read
       # directly by setup-node. A .nvmrc was the obvious alternative and is NOT used: it is a
