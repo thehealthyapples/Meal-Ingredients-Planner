@@ -1573,11 +1573,25 @@ const MIGRATIONS: Migration[] = [
   {
     id: "2026-03-15_meals_meal_template_fk",
     statements: [
-      `ALTER TABLE meals
-        ADD CONSTRAINT meals_meal_template_id_fkey
-        FOREIGN KEY (meal_template_id)
-        REFERENCES meal_templates(id)
-        ON DELETE SET NULL`,
+      // Guarded, not a plain ALTER TABLE: this migration runs in array declaration
+      // order, not date order, and "2026-07-17_conv1_p10_schema_coverage" (declared
+      // earlier in this array) already creates this exact constraint under the same
+      // IF NOT EXISTS guard. On any database where that migration applies first — a
+      // genuinely fresh install, confirmed by CI's empty postgres:16 container — the
+      // unguarded version here fails with "constraint already exists" (42710).
+      `DO $$ BEGIN
+         IF NOT EXISTS (
+           SELECT 1 FROM pg_constraint c
+           JOIN pg_class r ON r.oid = c.conrelid
+           WHERE c.conname = 'meals_meal_template_id_fkey' AND r.relname = 'meals'
+         ) THEN
+           ALTER TABLE meals
+             ADD CONSTRAINT meals_meal_template_id_fkey
+             FOREIGN KEY (meal_template_id)
+             REFERENCES meal_templates(id)
+             ON DELETE SET NULL;
+         END IF;
+       END $$`,
     ],
   },
 
@@ -3420,6 +3434,16 @@ const MIGRATIONS: Migration[] = [
     // households anyway, and TypeScript does not run inside Postgres.
     id: "2026-07-19_know2_claim_rejection_state",
     statements: [
+      // `knowledge_food_nutrients` never received the Layer-2 trio the PKC0
+      // migration gave its two siblings (`knowledge_food_benefits`,
+      // `knowledge_nutrient_benefits`) and `knowledge_preparation_effects` got
+      // inline at creation — confirmed by running this chain against a genuinely
+      // fresh database, where the CHECK constraint below fails with "column
+      // reviewed_at does not exist". Every environment that already has these
+      // columns (added out-of-band before this gate existed) sees a no-op.
+      `ALTER TABLE knowledge_food_nutrients ADD COLUMN IF NOT EXISTS source_refs JSONB NOT NULL DEFAULT '[]'::jsonb`,
+      `ALTER TABLE knowledge_food_nutrients ADD COLUMN IF NOT EXISTS reviewed_at TIMESTAMPTZ`,
+      `ALTER TABLE knowledge_food_nutrients ADD COLUMN IF NOT EXISTS reviewed_by TEXT`,
       ...["knowledge_food_nutrients", "knowledge_food_benefits", "knowledge_nutrient_benefits", "knowledge_preparation_effects"].flatMap(
         (table) => [
           `ALTER TABLE ${table} ADD COLUMN IF NOT EXISTS rejected_at TIMESTAMPTZ`,
