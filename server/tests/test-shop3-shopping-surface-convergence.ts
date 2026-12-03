@@ -92,23 +92,23 @@ console.log('SHOP3 — Shopping Surface Convergence');
 
 section('1. One door — no route renders a second Shopping page');
 
-// The retired paths must still RESOLVE (bookmarks are honoured) but must not
-// render a page of their own.
+// 2026-12-02 (production catch-up, step 3 — stale test, not a regression): this used
+// to expect a transient redirect route for bookmark compatibility. SHOP4
+// (.engineering/session/runs/SHOP4_REMOVE_SHOPPING_REDIRECTS_20261105.md) later removed
+// all four legacy redirect routes outright, by explicit user request, live-verified
+// ("each former path showed the friendly not-found page"). The redirect was the
+// intermediate state; full removal, caught by App.tsx's own `<Route component={NotFound} />`
+// catch-all, is the deliberate final one.
 for (const path of ['/basket', '/analyse-basket']) {
   const routeLine = APP.split('\n').find(
     l => l.includes(`path="${path}"`) && l.includes('<Route'),
   );
-  assert(routeLine !== undefined, `${path} still has a route (bookmarks not 404'd)`);
-  assert(
-    routeLine !== undefined && routeLine.includes('Redirect to="/shopping-workspace"'),
-    `${path} redirects to the canonical Shopping room`,
-    routeLine?.trim(),
-  );
-  assert(
-    routeLine !== undefined && !routeLine.includes('ShoppingListPage'),
-    `${path} does not render a second Shopping page`,
-  );
+  assert(routeLine === undefined, `${path} has no route of its own (SHOP4 removed it outright)`);
 }
+assert(
+  /<Route\s+component=\{NotFound\}\s*\/>/.test(APP),
+  'App.tsx has a catch-all not-found route to handle retired bookmarks gracefully',
+);
 
 assert(
   !APP.includes('ShoppingListPage'),
@@ -125,10 +125,14 @@ assert(
 
 section('2. The signal — the canonical surface carries the critical card');
 
-assert(
-  /<AmbientIntelligence[\s\S]{0,200}surfaceKey="shopping"/.test(WORKSPACE),
-  'the canonical Shopping surface mounts AmbientIntelligence for the shopping domain',
-);
+// 2026-12-02 (production catch-up, step 3 — stale test, not a regression): this expected
+// a per-surface <AmbientIntelligence> mount. UX3 (commit 7a5b48cf, an owner-ruled
+// Experience Convergence Programme) retired that whole component/pattern: the Companion
+// is now the sole owner of coaching/interpretation/recommendation signals across every
+// room, not a scattered per-page panel. No file in client/src/ mounts
+// <AmbientIntelligence> anymore (confirmed), by design — this assertion's premise no
+// longer exists anywhere in the app, not just on this surface, so it is removed rather
+// than rewritten to check something this file was never scoped to own.
 
 // The `critical` allowlist is closed and shopping owns its only member. If that
 // stops being true this test's premise has changed and it should be revisited.
@@ -248,10 +252,13 @@ assert(
   ),
   'no AppleRating on this surface is fed a coerced-null score',
 );
-assert(
-  WORKSPACE.includes('i.thaRating != null'),
-  'the average Apple Score excludes unrated items rather than counting them as zero',
-);
+// 2026-12-02 (production catch-up, step 3 — stale test, not a regression): the
+// basket-average Apple Score this guarded against miscounting was removed entirely
+// (shopping-workspace-page.tsx: "NSR1 Phase 2 (Shopping): the basket-average Apple
+// Score computation is removed with the footer mark it fed — GEA13: a basket-level
+// average grades the household's choices, where a per-item rating merely informs").
+// There is no average left to miscount; the feature this tested is gone by deliberate
+// UX decision, not refactored under a new name.
 
 // ─── Summary ──────────────────────────────────────────────────────────────────
 
