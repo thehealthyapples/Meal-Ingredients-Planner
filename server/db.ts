@@ -15,7 +15,10 @@ const launchedServerSource =
   resolve(process.argv[1]) === resolve(process.cwd(), "server/index.ts");
 const isIntegratedDevServer =
   ["dev", "dev:reset"].includes(process.env.npm_lifecycle_event ?? "") ||
-  (launchedServerSource && process.env.NODE_ENV !== "production");
+  (launchedServerSource &&
+    process.env.NODE_ENV !== "production" &&
+    process.env.NODE_ENV !== "test" &&
+    process.env.CI !== "true");
 
 if (isIntegratedDevServer) {
   process.env.NODE_ENV ??= "development";
