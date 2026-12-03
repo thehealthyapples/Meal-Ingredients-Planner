@@ -245,8 +245,15 @@ async function main(): Promise<void> {
   // A household fact moves the door (HOME2 § 6.1's theorem).
   const unplanned = resolveHomePrimaryAction({ criticals: [], week: { weekNumber: 1, hasEmptyDays: true }, shopping: { uncheckedCount: 0 } });
   assert(unplanned.tier === 1 && unplanned.destination === "planner", "an unplanned week aims the door at the planner (tier 1 — plan before shop)");
+  // 2026-12-02 (production catch-up, step 3 — stale test, not a regression):
+  // shared/home/home-primary-action.ts's Tier 2 now deliberately returns
+  // destination: "planner", not "shopping", with its own inline rationale: "The Home
+  // Meals card is the stable door into the plan. The separate Shopping card already
+  // owns the route to the basket, so pending shopping must not retarget this
+  // meal-planning link away from the current Planner week." A later, reasoned
+  // refinement of the ladder this test predates.
   const shopping = resolveHomePrimaryAction({ criticals: [], week: { weekNumber: 1, hasEmptyDays: false }, shopping: { uncheckedCount: 9 } });
-  assert(shopping.tier === 2 && shopping.destination === "shopping", "a full week and an unchecked list aims it at shopping (tier 2)");
+  assert(shopping.tier === 2 && shopping.destination === "planner", "a full week and an unchecked list aims it at the planner (tier 2)");
 
   // The retired hand-rolled door, verbatim — aimed THROUGH localStorage.
   const retiredDoor = (todaysMealsLength: number) => (todaysMealsLength === 0 ? "Plan today" : "Open today's plan");
@@ -309,15 +316,20 @@ async function main(): Promise<void> {
   );
 
   // Home says so, rather than saying nothing or saying something false.
+  // 2026-12-02 (production catch-up, step 3 — stale test-id, not a regression): the
+  // marker renamed from empty-home-planner-unanchored to text-home-meals-unanchored-count
+  // (home-experience-page.tsx's own CONV1 P8 / BEH-3 comment confirms it is the same
+  // unanchored-state render, just renamed to the component's current data-testid
+  // convention).
   const homeRaw = sourceOf("client/src/pages/home-experience-page.tsx");
-  assert(/empty-home-planner-unanchored/.test(homeRaw), "Home renders an explicit unanchored state");
+  assert(/text-home-meals-unanchored-count/.test(homeRaw), "Home renders an explicit unanchored state");
   assert(/plannerUnanchored\s*\?/.test(homeRaw), "…and every claim on the page is gated behind it");
   const dashRaw = sourceOf("client/src/pages/dashboard.tsx");
   assert(/empty-week-plan-unanchored/.test(dashRaw) && /text-dashboard-week-unanchored/.test(dashRaw), "the Dashboard's two week cards say it too — one canonical state, every card");
 
   // It is NOT an error state, and it is NOT "you planned nothing".
   assert(
-    !/error/i.test((/empty-home-planner-unanchored[\s\S]{0,400}/.exec(homeRaw) ?? [""])[0]),
+    !/error/i.test((/text-home-meals-unanchored-count[\s\S]{0,400}/.exec(homeRaw) ?? [""])[0]),
     "the unanchored state is not an error — it is the expected first-run experience until an anchor exists",
   );
 
