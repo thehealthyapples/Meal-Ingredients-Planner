@@ -2,7 +2,11 @@
  * test-intelligence-native-discovery.ts — INT36
  * ==============================================
  * Tests for Native THA Discovery Responses.
- * No database, no OpenAI API required (in-memory store + stubs).
+ * No OpenAI API required (in-memory store + stubs). Mostly no database either, with one
+ * exception: §4's "unrestricted household" gateway case routes through the real
+ * household-safety gate, which fails closed for a userId it cannot resolve -- see
+ * test-intelligence-fallback.ts's header for the full explanation (same gate, same fix:
+ * one real, self-cleaning fixture user rather than an arbitrary fake id).
  *
  * Coverage:
  *   §1  buildNativeDiscoveryResponse — meal cards link to canonical THA meal pages
@@ -37,6 +41,11 @@ import type {
 } from "../intelligence/intent-resolver.js";
 import type { ILlmProvider, LlmRequest, LlmResponse } from "../intelligence/conversation/llm-provider.js";
 import type { IntelligenceContext, IntentOutcome, Intent } from "../intelligence/types.js";
+import { db } from "../db.js";
+import { storage } from "../storage.js";
+import { getHouseholdForUser } from "../lib/household.js";
+import { users, households, householdMembers, householdEaters } from "../../shared/schema.js";
+import { inArray } from "drizzle-orm";
 
 // ---------------------------------------------------------------------------
 // Minimal test harness
@@ -115,6 +124,36 @@ const MEAL_DISCOVERY_RESULT = {
 // ---------------------------------------------------------------------------
 // §1  Meal cards link to canonical THA meal pages
 // ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// §4's one real-database fixture (see the file header)
+// ---------------------------------------------------------------------------
+
+const stamp = `int36-${process.pid}-${Math.floor(Math.random() * 1e6)}`;
+const createdUserIds: number[] = [];
+const createdHouseholdIds: number[] = [];
+
+async function makeFixtureUser(): Promise<number> {
+  const user = await storage.createUser({
+    username: `${stamp}`,
+    password: "x",
+    displayName: "INT36 fixture",
+  } as never);
+  createdUserIds.push(user.id);
+  createdHouseholdIds.push(await getHouseholdForUser(user.id));
+  return user.id;
+}
+
+async function cleanupFixtures() {
+  if (createdHouseholdIds.length) {
+    await db.delete(householdEaters).where(inArray(householdEaters.householdId, createdHouseholdIds));
+    await db.delete(householdMembers).where(inArray(householdMembers.householdId, createdHouseholdIds));
+    await db.delete(households).where(inArray(households.id, createdHouseholdIds));
+  }
+  if (createdUserIds.length) {
+    await db.delete(users).where(inArray(users.id, createdUserIds));
+  }
+}
 
 async function main(): Promise<void> {
 
@@ -250,6 +289,9 @@ const ctx = (id: number): IntelligenceContext => ({ role: "user", userId: String
 const MEAL_INTENT: ResolvedIntent = { capability: "meal-discovery", verb: "search", parameters: { query: "pasta" }, confidence: 0.9 };
 const MEAL_OUTCOME: IntentOutcome = { status: "ok", capabilityId: "meal-discovery", verb: "search", message: "ok", result: MEAL_DISCOVERY_RESULT };
 
+// Shared by both blocks below (and only these two) — one real, unrestricted fixture user.
+const unrestrictedUserId = await makeFixtureUser();
+
 {
   // PROD3 — this block used user 1 and asserted that meal 42 arrives on the turn.
   //
@@ -264,14 +306,17 @@ const MEAL_OUTCOME: IntentOutcome = { status: "ok", capabilityId: "meal-discover
   // is for, and it simply had no idea the household it borrowed had allergens.
   //
   // The merge behaviour is still right and is still tested — on an UNRESTRICTED
-  // household (user 2, `hardRestrictions: []`, no diet pattern), where the safety
-  // gate is inactive and the merge is therefore the only thing under test. The
-  // withholding behaviour for a restricted household is owned by
+  // household (hardRestrictions: [], no diet pattern), where the safety gate is
+  // inactive and the merge is therefore the only thing under test. Originally a
+  // hardcoded user 2, which was unrestricted on the long-lived dev database by
+  // coincidence and nonexistent (so the gate fails CLOSED, not "unrestricted") on a
+  // genuinely fresh one — same fixture-user fix as test-intelligence-fallback.ts.
+  // The withholding behaviour for a restricted household is owned by
   // `test-prod3-companion-restriction-safety.ts`, which asserts this exact
-  // fixture against user 1 and requires meal 42 to be absent.
+  // fixture against its own restricted fixture user.
   const llm = new StubLlm();
   const gw = makeGateway(new StubResolver([MEAL_INTENT]), llm, stubHandle({ "meal-discovery": MEAL_OUTCOME }));
-  const r = await gw.processUserTurn(2, "pasta meals", "floating", {}, ctx(2));
+  const r = await gw.processUserTurn(unrestrictedUserId, "pasta meals", "floating", {}, ctx(unrestrictedUserId));
   assert(llm.calls === 1, "LLM still writes the natural-language summary (existing behaviour preserved)");
   assert(r.text === "I found some pasta meals for you.", "turn text is the LLM summary");
   assert(r.discoveries.length === 1, "one native discovery response attached");
@@ -288,7 +333,7 @@ const MEAL_OUTCOME: IntentOutcome = { status: "ok", capabilityId: "meal-discover
   const PROFILE_INTENT: ResolvedIntent = { capability: "profile", verb: "read", parameters: {}, confidence: 0.8 };
   const PROFILE_OUTCOME: IntentOutcome = { status: "ok", capabilityId: "profile", verb: "read", message: "ok", result: { name: "Colin", diet: "balanced" } };
   const gw = makeGateway(new StubResolver([PROFILE_INTENT]), llm, stubHandle({ profile: PROFILE_OUTCOME }));
-  const r = await gw.processUserTurn(2, "what's my diet", "floating", {}, ctx(2));
+  const r = await gw.processUserTurn(unrestrictedUserId, "what's my diet", "floating", {}, ctx(unrestrictedUserId));
   assert(r.discoveries.length === 0, "non-discovery turn attaches no discoveries");
   assert(r.text === "Your profile looks good.", "non-discovery turn text unchanged");
 }
@@ -369,6 +414,8 @@ assert(isDiscoveryResult(MEAL_DISCOVERY_RESULT), "isDiscoveryResult recognises a
 assert(!isDiscoveryResult({ scope: "detail", meal: {}, source: "meals" }), "isDiscoveryResult rejects a non-discovery (meals-read) payload");
 assert(!isDiscoveryResult(null) && !isDiscoveryResult("x"), "isDiscoveryResult rejects null / non-object");
 
+await cleanupFixtures();
+
 // ---------------------------------------------------------------------------
 // Summary
 // ---------------------------------------------------------------------------
@@ -383,7 +430,8 @@ console.log(`  ✅ All native discovery tests passed.`);
 
 }
 
-main().catch((err) => {
+main().catch(async (err) => {
   console.error(err);
+  await cleanupFixtures().catch(() => {});
   process.exit(1);
 });

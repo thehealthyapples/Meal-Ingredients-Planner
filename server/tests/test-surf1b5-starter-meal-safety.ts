@@ -506,6 +506,15 @@ async function sec10_liveData(): Promise<void> {
 
   note(`${allUsers.length} live users, ${systemMeals.length} system starter meals`);
 
+  if (allUsers.length === 0) {
+    // A genuinely empty database (CI's, or the production catch-up this session is doing,
+    // which carries no household data until the first real user registers) has no live
+    // households to sweep — not a defect in the gate, only an absence of data to exercise
+    // it against. Same spirit as SURF1B's own "LIVE section skipped" carve-out.
+    note('no live users on this database — LIVE DATA section skipped');
+    return;
+  }
+
   const vegHouseholds = allUsers.filter((u) =>
     ['vegan', 'vegetarian'].includes((u.dietPattern ?? '').toLowerCase()),
   );

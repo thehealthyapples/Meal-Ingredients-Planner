@@ -51,6 +51,11 @@ import type {
 } from "../intelligence/intent-resolver.js";
 import type { ILlmProvider, LlmRequest, LlmResponse } from "../intelligence/conversation/llm-provider.js";
 import type { IntelligenceContext } from "../intelligence/types.js";
+import { db } from "../db.js";
+import { storage } from "../storage.js";
+import { getHouseholdForUser } from "../lib/household.js";
+import { users, households, householdMembers, householdEaters } from "../../shared/schema.js";
+import { inArray } from "drizzle-orm";
 
 // ---------------------------------------------------------------------------
 // Harness
@@ -126,8 +131,39 @@ const stubHandle: HandleIntentFn = async (intent) => ({
 /** The assistant reply carries an entityRef, so entityRef leakage is observable. */
 const REPLY = JSON.stringify({ text: "You have Spaghetti Bolognese.", entityRefs: [{ type: "meal", id: 77 }] });
 
-const CTX: IntelligenceContext = { role: "user", userId: "1", premium: false };
-const USER_ID = 1;
+// Real fixture user, not a hardcoded id: sections 1/2 route through the real
+// ConversationGateway, which routes every turn through the real household-safety gate --
+// that gate fails closed for a userId it cannot resolve to a real household, which would
+// silently strip the "meal" entityRef sections 1/2 assert on. Was hardcoded to 1, real on
+// the long-lived dev database (where user 1 is a real account) and nonexistent on a
+// genuinely fresh one. Same fix as test-intelligence-fallback.ts; assigned inside the IIFE
+// below before either test function runs.
+let CTX: IntelligenceContext;
+let USER_ID: number;
+const createdUserIds: number[] = [];
+const createdHouseholdIds: number[] = [];
+
+async function makeFixtureUser(): Promise<number> {
+  const user = await storage.createUser({
+    username: `benchint2-${process.pid}-${Math.floor(Math.random() * 1e6)}`,
+    password: "x",
+    displayName: "BENCHINT2 fixture",
+  } as never);
+  createdUserIds.push(user.id);
+  createdHouseholdIds.push(await getHouseholdForUser(user.id));
+  return user.id;
+}
+
+async function cleanupFixtures(): Promise<void> {
+  if (createdHouseholdIds.length) {
+    await db.delete(householdEaters).where(inArray(householdEaters.householdId, createdHouseholdIds));
+    await db.delete(householdMembers).where(inArray(householdMembers.householdId, createdHouseholdIds));
+    await db.delete(households).where(inArray(households.id, createdHouseholdIds));
+  }
+  if (createdUserIds.length) {
+    await db.delete(users).where(inArray(users.id, createdUserIds));
+  }
+}
 
 function makeHarness() {
   resetInMemoryIds();
@@ -270,13 +306,19 @@ function adapterStillIsolates(): void {
 console.log("\nBENCHINT2 — benchmark conversation isolation (BENCHINT1 D1 + D8)");
 
 (async () => {
+  USER_ID = await makeFixtureUser();
+  CTX = { role: "user", userId: String(USER_ID), premium: false };
+
   await contaminationWithoutClose();
   await isolationWithClose();
   adapterStillIsolates();
 
+  await cleanupFixtures();
+
   console.log(`\n${passed} passed, ${failed} failed\n`);
   process.exit(failed === 0 ? 0 : 1);
-})().catch((err) => {
+})().catch(async (err) => {
   console.error("conversation-isolation test crashed:", err);
+  await cleanupFixtures().catch(() => {});
   process.exit(1);
 });

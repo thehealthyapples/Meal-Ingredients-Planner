@@ -67,6 +67,10 @@ import {
 } from '../lib/household-dietary-safety.js';
 import { MealDiscoveryEngine, getSafetyExclusion } from '../intelligence/services/meal-discovery-engine.js';
 import type { Meal, MealTemplate } from '../../shared/schema.js';
+import { db } from '../db.js';
+import { getHouseholdForUser } from '../lib/household.js';
+import { users, households, householdMembers, householdEaters } from '../../shared/schema.js';
+import { inArray } from 'drizzle-orm';
 
 // ─── Harness ──────────────────────────────────────────────────────────────────
 
@@ -167,12 +171,39 @@ function fakeSafety(ctx: HouseholdSafetyContext) {
   };
 }
 
+// ─── §1/§5's one real-database fixture ─────────────────────────────────────────
+// §1 and §5 both call resolveHouseholdSafetyContext for "a real household" against a
+// hardcoded userId 1 -- real on the long-lived dev database (where user 1 is a real
+// account with real restrictions), nonexistent on a genuinely fresh one (CI's, or the
+// production catch-up this session is doing). A real, self-cleaning fixture user with a
+// real hard restriction keeps both sections testing what they say they test, on any
+// database, instead of relying on account-1 coincidentally existing.
+
+const prod3FixtureUser = await storage.createUser({
+  username: `prod3-${process.pid}-${Math.floor(Math.random() * 1e6)}`,
+  password: 'x',
+  displayName: 'PROD3 fixture',
+} as never);
+const prod3FixtureHouseholdId = await getHouseholdForUser(prod3FixtureUser.id);
+await storage.updatePersonDiet(prod3FixtureUser.id, {
+  dietPattern: null,
+  hardRestrictions: ['Gluten'],
+});
+const liveUserId = prod3FixtureUser.id;
+
+async function cleanupProd3Fixture() {
+  await db.delete(householdEaters).where(inArray(householdEaters.householdId, [prod3FixtureHouseholdId]));
+  await db.delete(householdMembers).where(inArray(householdMembers.householdId, [prod3FixtureHouseholdId]));
+  await db.delete(households).where(inArray(households.id, [prod3FixtureHouseholdId]));
+  await db.delete(users).where(inArray(users.id, [prod3FixtureUser.id]));
+}
+
 // ─── §1  The gate is reachable from the Companion's own layer ─────────────────
 
 section('§1  The canonical gate answers for a real household');
 
 {
-  const ctx = await resolveHouseholdSafetyContext(1);
+  const ctx = await resolveHouseholdSafetyContext(liveUserId);
   assert(ctx.status === 'resolved', 'the canonical resolver resolves for a live user', ctx.status);
   assert(
     isSafetyGateActive(ctx) === (ctx.hardRestrictions.length > 0 || !!ctx.requesterDietPattern),
@@ -242,32 +273,32 @@ section('§4  An unresolved safety context yields nothing, not everything');
 section('§5  The end-to-end fixture that was green while being wrong');
 
 {
-  const ctx = await resolveHouseholdSafetyContext(1);
-  const meal42 = await storage.getMeal(42);
-
-  if (!meal42) {
-    console.log('  ⚠ meal 42 absent from this database — skipping the live regression pin');
-  } else {
-    const verdict = isMealSafeForHousehold(
-      { name: meal42.name, ingredients: meal42.ingredients ?? [] },
-      ctx,
-    );
-    assert(
-      ctx.hardRestrictions.length > 0 || !!ctx.requesterDietPattern,
-      'user 1 genuinely holds a hard constraint (the premise of the old test)',
-      { hard: ctx.hardRestrictions, pattern: ctx.requesterDietPattern },
-    );
-    assert(
-      verdict.safe === false,
-      'meal 42 IS refused for user 1 — the meal the old assertion required to be delivered',
-      verdict,
-    );
-    assert(
-      typeof verdict.reason === 'string' && verdict.reason.length > 0,
-      'the refusal carries a machine-readable reason',
-      verdict.reason,
-    );
-  }
+  // The original incident pinned a specific DB row (meal id 42, "Pasta Bake") for user 1 —
+  // both coincidental to one long-lived database's accumulated insert history, neither
+  // guaranteed on a freshly-seeded one (the id lands on an unrelated, safe meal there; see
+  // GLUTEN_MEAL above, which already carries the real incident's ingredients and was
+  // defined but unused). Using the real ingredients directly, against the fixture user's
+  // own Gluten restriction, pins the same regression without depending on row order.
+  const ctx = await resolveHouseholdSafetyContext(liveUserId);
+  const verdict = isMealSafeForHousehold(
+    { name: GLUTEN_MEAL.name, ingredients: GLUTEN_MEAL.ingredients ?? [] },
+    ctx,
+  );
+  assert(
+    ctx.hardRestrictions.length > 0 || !!ctx.requesterDietPattern,
+    'the fixture user genuinely holds a hard constraint (the premise of the old test)',
+    { hard: ctx.hardRestrictions, pattern: ctx.requesterDietPattern },
+  );
+  assert(
+    verdict.safe === false,
+    'the Pasta Bake meal IS refused for the fixture user — the meal the old assertion required to be delivered',
+    verdict,
+  );
+  assert(
+    typeof verdict.reason === 'string' && verdict.reason.length > 0,
+    'the refusal carries a machine-readable reason',
+    verdict.reason,
+  );
 }
 
 // ─── §6  Response validation ──────────────────────────────────────────────────
@@ -421,6 +452,8 @@ section('§10  PROD3 defines no second restriction list');
     );
   }
 }
+
+await cleanupProd3Fixture();
 
 // ─── Summary ──────────────────────────────────────────────────────────────────
 
