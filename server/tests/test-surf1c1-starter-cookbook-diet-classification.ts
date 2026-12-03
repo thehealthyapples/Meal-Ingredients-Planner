@@ -87,11 +87,20 @@ function note(line: string): void {
 const WANTED = 21;
 
 function ctxFor(dietPattern: string | null): HouseholdSafetyContext {
+  // 2026-12-02 (production catch-up, step 3 — stale fixture, not a safety-code bug):
+  // this only ever set the legacy singular `requesterDietPattern` and never the real
+  // `requesterDietPatterns` array `shouldExcludeRecipeForAnyPattern` actually reads —
+  // crashing on `.length` of undefined. Both real constructors in
+  // household-dietary-safety.ts always provide the array (`requester?.dietPatterns ?? []`),
+  // so this was never reachable via any production code path; the bypassed `as unknown as`
+  // cast hid the missing field from the type checker. Setting both keeps them in the same
+  // derived relationship the real type documents.
   return {
     status: 'resolved',
     householdId: 1,
     requesterUserId: 1,
     requesterDietPattern: dietPattern,
+    requesterDietPatterns: dietPattern ? [dietPattern] : [],
     members: [],
     hardRestrictions: [],
   } as unknown as HouseholdSafetyContext;
