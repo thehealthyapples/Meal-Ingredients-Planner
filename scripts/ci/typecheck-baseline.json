@@ -1,6 +1,6 @@
 {
   "note": "TRUST1-S10. Pre-existing tsc errors, frozen so CI fails on NEW ones. Keyed on (file :: TS code) with an occurrence count — NOT on line or message, both of which vary between checkouts. `examples` is for humans and is never compared. This list must only ever shrink: re-record with `npm run typecheck:baseline`.",
-  "total": 21,
+  "total": 20,
   "errors": {
     "client/src/components/household-unified-table.tsx :: TS2741": 3,
     "client/src/pages/admin-knowledge-claims-page.tsx :: TS2741": 1,
@@ -13,7 +13,6 @@
     "server/tests/test-intelligence-diary-discovery-binding.ts :: TS2345": 1,
     "server/tests/test-intelligence-household-binding.ts :: TS2322": 1,
     "server/tests/test-intelligence-household-discovery-binding.ts :: TS2345": 1,
-    "server/tests/test-intelligence-llm-provider.ts :: TS2367": 1,
     "server/tests/test-intelligence-meals-binding.ts :: TS2322": 1,
     "server/tests/test-intelligence-native-discovery.ts :: TS2739": 1,
     "server/tests/test-intelligence-pantry-discovery-binding.ts :: TS2345": 1,
@@ -34,7 +33,6 @@
     "server/tests/test-intelligence-diary-discovery-binding.ts :: TS2345": "Argument of type 'boolean | undefined' is not assignable to parameter of type 'boolean'.",
     "server/tests/test-intelligence-household-binding.ts :: TS2322": "Type '(householdId: number) => Promise<{ household: { id: number; name: string; createdAt: Date; updatedAt: Date; inviteCode: string; createdByUserId: number | ",
     "server/tests/test-intelligence-household-discovery-binding.ts :: TS2345": "Argument of type 'boolean | undefined' is not assignable to parameter of type 'boolean'.",
-    "server/tests/test-intelligence-llm-provider.ts :: TS2367": "This comparison appears to be unintentional because the types '\"gpt-6-luna\"' and '\"gpt-4o-mini\"' have no overlap.",
     "server/tests/test-intelligence-meals-binding.ts :: TS2322": "Type '{ id: number; userId: number; name: string; ingredients: string[]; instructions: string[] | null; brand: string | null; imageUrl: string | null; servings:",
     "server/tests/test-intelligence-native-discovery.ts :: TS2739": "Type '{ getMeals: () => Promise<never[]>; getSystemMeals: () => Promise<never[]>; getMealsSummary: () => Promise<never[]>; getSystemMealsSummary: () => Promise<",
     "server/tests/test-intelligence-pantry-discovery-binding.ts :: TS2345": "Argument of type 'boolean | undefined' is not assignable to parameter of type 'boolean'.",
