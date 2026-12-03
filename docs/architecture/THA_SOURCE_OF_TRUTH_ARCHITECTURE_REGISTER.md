@@ -663,6 +663,7 @@ The following domains have been identified by reading all TypeScript files under
 
 | Attribute | Value |
 |-----------|-------|
+| Authoritative Source | **`shared/legal/`** (documents) + **`user_consents`** (decisions) — the rows below name each owner individually, because a domain whose answer is assembled from several owners still has exactly one place each distinct fact comes from. |
 | Authoritative Source (documents) | **`shared/legal/`** — `LEGAL_DOCUMENTS` in `index.ts` is the single owner of which documents exist, their `version`, their `effectiveDate`, and every word they say. Pure, zero-I/O, no table (Principle 5) |
 | Authoritative Source (decisions) | **`user_consents`** — the append-only ledger. One row per DECISION, never per state; a withdrawal is a NEW row with `granted = false` |
 | Placeholder company facts | **`shared/legal/company-profile.ts`** — the only file holding an invented company value, with `PLACEHOLDER_FIELDS` naming each. `placeholder` is DERIVED from that list, never set by hand |
