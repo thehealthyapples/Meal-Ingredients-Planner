@@ -2,7 +2,14 @@
  * test-intelligence-fallback.ts — INT35
  * ======================================
  * Tests for Intelligent Fallback & Natural Language Coverage.
- * No database, no OpenAI API required (in-memory store + stubs).
+ * No OpenAI API required (in-memory store + stubs). Mostly no database either, with one
+ * exception: the §6 "successful turn" case calls the real gateway end to end, which routes
+ * through the real household-safety gate -- that gate fails closed for a user it cannot
+ * resolve, so the case needs one real, self-cleaning fixture user+household (same pattern as
+ * test-sec1-departed-member-eater-exposure.ts) rather than an arbitrary fake id. Confirmed by
+ * running this suite against a genuinely fresh database for the first time: every other
+ * fake id in this file (3, 4, 5) touches the same gate and is fine, because nothing before §6
+ * asserts on entityRefs -- the gate silently stripping an unverifiable meal ref never showed.
  *
  * Coverage:
  *   §1  classifyTurn — the four canonical unsuccessful states are distinct
@@ -42,6 +49,11 @@ import type {
 } from "../intelligence/intent-resolver.js";
 import type { ILlmProvider, LlmRequest, LlmResponse } from "../intelligence/conversation/llm-provider.js";
 import type { IntelligenceContext, IntentOutcome, IntentVerb } from "../intelligence/types.js";
+import { db } from "../db.js";
+import { storage } from "../storage.js";
+import { getHouseholdForUser } from "../lib/household.js";
+import { users, households, householdMembers, householdEaters } from "../../shared/schema.js";
+import { inArray } from "drizzle-orm";
 
 // ---------------------------------------------------------------------------
 // Minimal test harness
@@ -200,6 +212,36 @@ const PROFILE_OK: IntentOutcome = {
   message: "ok",
   result: { profile: { firstName: "Colin" }, preferences: null },
 };
+
+// ---------------------------------------------------------------------------
+// §6's one real-database fixture (see the file header)
+// ---------------------------------------------------------------------------
+
+const stamp = `int35-${process.pid}-${Math.floor(Math.random() * 1e6)}`;
+const createdUserIds: number[] = [];
+const createdHouseholdIds: number[] = [];
+
+async function makeFixtureUser(): Promise<number> {
+  const user = await storage.createUser({
+    username: `${stamp}`,
+    password: "x",
+    displayName: "INT35 fixture",
+  } as never);
+  createdUserIds.push(user.id);
+  createdHouseholdIds.push(await getHouseholdForUser(user.id));
+  return user.id;
+}
+
+async function cleanupFixtures() {
+  if (createdHouseholdIds.length) {
+    await db.delete(householdEaters).where(inArray(householdEaters.householdId, createdHouseholdIds));
+    await db.delete(householdMembers).where(inArray(householdMembers.householdId, createdHouseholdIds));
+    await db.delete(households).where(inArray(households.id, createdHouseholdIds));
+  }
+  if (createdUserIds.length) {
+    await db.delete(users).where(inArray(users.id, createdUserIds));
+  }
+}
 
 // ---------------------------------------------------------------------------
 // Main
@@ -462,14 +504,19 @@ async function main(): Promise<void> {
   }
 
   // success: routed intent produced data → the LLM answers as before.
+  //
+  // Real fixture user, not a fake id: the gateway's household-safety gate fails closed
+  // for a userId it cannot resolve to a real household, which would silently strip the
+  // "meal" entity ref below and defeat this exact assertion -- see the file header.
   {
+    const fixtureUserId = await makeFixtureUser();
     const llm = new StubLlm('{"text": "You have 1 pasta meal: Pasta bake.", "entityRefs": [{"type": "meal", "id": 7}]}');
     const gw = makeGateway(
       new StubResolver([ROUTED_SEARCH, BASELINE_PROFILE]),
       llm,
       stubHandle({ meals: OK_DATA_SEARCH, profile: PROFILE_OK }),
     );
-    const r = await gw.processUserTurn(6, "what pasta meals have I got", "floating", {}, makeCtx(6));
+    const r = await gw.processUserTurn(fixtureUserId, "what pasta meals have I got", "floating", {}, makeCtx(fixtureUserId));
     assert(llm.calls === 1, "successful turn: the LLM IS called");
     assert(r.text.includes("Pasta bake"), "successful turn: grounded LLM answer returned");
     assert(r.entityRefs.length === 1 && r.entityRefs[0].id === 7, "successful turn: entity refs preserved");
@@ -562,6 +609,8 @@ async function main(): Promise<void> {
     assert(firstWith(r, "planner") !== undefined, '"what meals do I have this week" still routes to planner');
   }
 
+  await cleanupFixtures();
+
   // ── Summary ───────────────────────────────────────────────────────────────
   console.log(`\n════════════════════════════════════════════════════`);
   console.log(`  INT35 fallback tests: ${passed} passed, ${failed} failed`);
@@ -573,7 +622,8 @@ async function main(): Promise<void> {
   console.log(`════════════════════════════════════════════════════\n`);
 }
 
-main().catch((err) => {
+main().catch(async (err) => {
   console.error("Test run crashed:", err);
+  await cleanupFixtures().catch(() => {});
   process.exit(1);
 });
