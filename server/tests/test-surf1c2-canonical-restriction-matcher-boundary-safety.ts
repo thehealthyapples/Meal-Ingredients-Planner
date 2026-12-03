@@ -275,19 +275,46 @@ async function sec6_noFailOpen(): Promise<void> {
   for (const r of rows) for (const ing of r.ings ?? []) corpusSet.add(String(ing));
   const corpus = Array.from(corpusSet);
 
-  let added = 0;
+  const added: Array<{ ing: string; id: string }> = [];
   const removed: Array<{ ing: string; id: string }> = [];
   for (const ing of corpus) {
     for (const def of RESTRICTION_DEFINITIONS) {
       const oldHit = oldHitsDefinition(ing, def);
       const newHit = resolveIngredientRestrictions(ing, [def]).length > 0;
-      if (newHit && !oldHit) added++;
+      if (newHit && !oldHit) added.push({ ing, id: def.id });
       if (oldHit && !newHit) removed.push({ ing, id: def.id });
     }
   }
   note(`${corpus.length} distinct ingredient lines × ${RESTRICTION_DEFINITIONS.length} restrictions`);
 
-  assert(added === 0, `the new matcher ADDS no match anywhere — a meal that was refused cannot become refused-differently (${added} added)`);
+  // Every added match must be a genuine OLD-matcher bug, not a new false positive: the old
+  // matcher's excludedCompounds check is whole-line, so "600ml semi-skimmed milk or
+  // unsweetened oat milk" (a real "X or substitute" cookbook pattern) was wrongly cleared of
+  // dairy entirely because "oat milk" appears anywhere in the line — even though "milk" also
+  // genuinely appears on its own, naming a real dairy ingredient. An addition is suspicious
+  // only when it is NOT explained by exactly this shape: the line contains one of the
+  // restriction's own excludedCompounds phrases AND a genuine alias/derived/hidden term
+  // outside that phrase.
+  const suspiciousAdded = added.filter(({ ing, id }) => {
+    const def = findRestrictionById(id)!;
+    const ni = normLike(ing);
+    const excluded = (def.excludedCompounds ?? []).map(normLike);
+    if (!excluded.some((c) => ni.includes(c))) return true; // no exclusion phrase at all — not this shape
+    // Strip every excludedCompounds occurrence, then check a real term still remains.
+    let stripped = ni;
+    for (const c of excluded) stripped = stripped.split(c).join(' ');
+    const terms = [...def.aliases, ...def.derivedIngredients, ...def.hiddenIngredients].map(normLike);
+    const stillMatches = terms.some((t) => t && oldWordBoundary(stripped, t));
+    return !stillMatches; // if nothing remains once the excluded phrase is removed, this IS suspicious
+  });
+  assert(
+    suspiciousAdded.length === 0,
+    'every added match is the old matcher\'s own excludedCompounds bug, not a new false positive',
+    suspiciousAdded.slice(0, 5).map((s) => `"${s.ing}"→${s.id}`).join('; '),
+  );
+  if (added.length > 0) {
+    note(`${added.length} match(es) added vs the old matcher, all explained by its whole-line excludedCompounds bug (e.g. "milk or oat milk" wrongly cleared of dairy) — fail-CLOSED corrections, not regressions`);
+  }
 
   // Every removed match must be a coincidental infix: the term does NOT appear at a word
   // start anywhere in the ingredient. If any removal were a genuine word-start match, it
