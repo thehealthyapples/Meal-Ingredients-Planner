@@ -102,6 +102,9 @@ try {
 //   additives   -> test:additives          ("Detects E250/E252/E300" — reads the additives table)
 //   knowledge   -> test:knowledge-food-ownership  ("live=0 seed=610" — reads knowledge_* tables)
 //   canonical   -> test:canonical-knowledge-binding / test:know4-graduated-food-reports
+//   cookbook    -> test:cbk1-cookbook-seed  ("0 rows -- the Cookbook is EMPTY") -- found the
+//                  same way: this suite failed the first time this script ran against a
+//                  database that had never been seeded before.
 //
 console.log("[ci:db] 4/4  reference seeds the TEST SUITE depends on");
 //
@@ -118,6 +121,7 @@ const REFERENCE_SEEDS: ReadonlyArray<readonly [string, string]> = [
   ["additives", "server/seeds/run-additives-seed.ts"],
   ["knowledge", "server/seeds/seed-knowledge-registry.ts"],
   ["canonical", "server/seeds/seed-canonical-food.ts"],
+  ["cookbook", "scripts/import-tha-founding-cookbook-500.ts"],
 ];
 
 for (const [name, script] of REFERENCE_SEEDS) {
