@@ -94,14 +94,6 @@ jobs:
       - name: Generate an ephemeral SESSION_SECRET
         run: echo "SESSION_SECRET=$(openssl rand -hex 32)" >> "$GITHUB_ENV"
 
-      # The npm 10.8.2 bundled with Node 20.20.2 carries a long-standing exit-handler bug
-      # (npm/cli#7639 and related): npm ci occasionally dies mid-install with "npm error Exit
-      # handler never called!" while the step still exits 0, leaving node_modules partially
-      # populated (e.g. node_modules/.bin/tsx missing). Reproduced on 3 consecutive runs on this
-      # runner. Pinning a newer npm with more exit-handler hardening avoids it.
-      - name: Pin a newer npm (works around npm/cli#7639 exit-handler bug in 10.8.2)
-        run: npm install -g npm@11.21.3
-
       - name: Install dependencies from the lockfile
         run: npm ci --include=dev
 
