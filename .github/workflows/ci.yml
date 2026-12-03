@@ -94,7 +94,14 @@ jobs:
       - name: Generate an ephemeral SESSION_SECRET
         run: echo "SESSION_SECRET=$(openssl rand -hex 32)" >> "$GITHUB_ENV"
 
+      # npm 10.8.x + Node's "happy eyeballs" dual-stack connection racing (autoSelectFamily)
+      # intermittently kills npm ci mid-install on GitHub's runners with "npm error Exit
+      # handler never called!" (npm/cli#7639 and related) — node_modules ends up partially
+      # populated (e.g. node_modules/.bin/tsx missing) while the step still exits 0. Disabling
+      # autoselection makes npm use a single address with the normal TCP timeout instead.
       - name: Install dependencies from the lockfile
+        env:
+          NODE_OPTIONS: --no-network-family-autoselection
         run: npm ci --include=dev
 
       # COH-4 — the cheapest gate in this job: pure filesystem reads. No database, no secret, no
