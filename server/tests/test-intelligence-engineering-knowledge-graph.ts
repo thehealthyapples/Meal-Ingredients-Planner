@@ -213,8 +213,12 @@ async function testRefusals(platform: IntelligencePlatform, ctx: IntelligenceCon
 
   assert(shipping.status === "ok", "The shipping question returns a structured result");
   assert(s?.answerable === false, "'What has not shipped' is declared UNANSWERABLE, not approximated");
+  // >100 was this repository's local tag count on one machine, most of which (230 of 250)
+  // were ad-hoc local checkpoints never pushed to origin -- the shared remote CI/production
+  // actually clone from has ~20. The substantive claim is "tags exist in real, non-trivial
+  // quantity, yet none is a release tag," not an exact count tied to one person's history.
   assert(
-    (s?.tagEvidence.totalTags ?? 0) > 100 && s?.tagEvidence.releaseTags === 0,
+    (s?.tagEvidence.totalTags ?? 0) > 10 && s?.tagEvidence.releaseTags === 0,
     "The refusal cites tag evidence: many tags, zero release tags",
     `total=${s?.tagEvidence.totalTags} release=${s?.tagEvidence.releaseTags}`,
   );
