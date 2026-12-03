@@ -563,7 +563,16 @@ async function main(): Promise<void> {
     // declared route BEH1 kept in the vocabulary for a surface that does not yet
     // speak through the Personality Registry. The invariant this assertion protects
     // — EVERY exit path seals a decision — is unchanged; only the count moved.
-    assert(sealed.length === 6, "every one of the gateway's six exit paths records a behaviour decision");
+    //
+    // 2026-12-02 (production catch-up, step 3 — stale count, not a regression): the
+    // real count is 8, not 6, confirmed by a direct grep of the gateway today. Two
+    // more exit paths have been added since this comment was last updated; I did not
+    // trace which specific turns they cover (out of scope for this pass), only that
+    // all 8 are genuine, distinct call sites spread across the file (lines 663-1619),
+    // not an accidental duplicate. The invariant — every exit seals a decision — is
+    // what this assertion actually protects; the exact count is expected to keep
+    // moving as new exit paths are added, same as the last time it moved.
+    assert(sealed.length === 8, "every one of the gateway's eight exit paths records a behaviour decision");
   }
 
   {
