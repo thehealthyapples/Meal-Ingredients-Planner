@@ -2617,8 +2617,15 @@ const MIGRATIONS: Migration[] = [
     statements: [
       `ALTER TABLE knowledge_food_benefits ADD COLUMN IF NOT EXISTS source_refs JSONB NOT NULL DEFAULT '[]'::jsonb`,
       `ALTER TABLE knowledge_food_benefits ADD COLUMN IF NOT EXISTS reviewed_at TIMESTAMPTZ`,
+      // reviewed_by was declared in shared/schema.ts alongside reviewed_at but never actually
+      // added here -- found running this chain against a genuinely fresh database, where
+      // seed-knowledge-registry.ts fails with "column \"reviewed_by\" of relation
+      // \"knowledge_food_benefits\" does not exist". Not yet applied anywhere real (production
+      // hasn't reached this migration), so safe to correct in place rather than append a new one.
+      `ALTER TABLE knowledge_food_benefits ADD COLUMN IF NOT EXISTS reviewed_by TEXT`,
       `ALTER TABLE knowledge_nutrient_benefits ADD COLUMN IF NOT EXISTS source_refs JSONB NOT NULL DEFAULT '[]'::jsonb`,
       `ALTER TABLE knowledge_nutrient_benefits ADD COLUMN IF NOT EXISTS reviewed_at TIMESTAMPTZ`,
+      `ALTER TABLE knowledge_nutrient_benefits ADD COLUMN IF NOT EXISTS reviewed_by TEXT`,
     ],
   },
 
@@ -3994,6 +4001,19 @@ const MIGRATIONS: Migration[] = [
     id: "2026-12-01_add_meal_edit_save_behavior",
     statements: [
       `ALTER TABLE user_preferences ADD COLUMN IF NOT EXISTS meal_edit_save_behavior TEXT NOT NULL DEFAULT 'ask'`,
+    ],
+  },
+
+  // knowledge_nutrients.family (NK6M, shared/schema.ts) has existed in code for a while --
+  // same shape as the relationship_label gap three entries up: declared in the schema, written
+  // by seed-knowledge-registry.ts, never added by any migration in this array. Confirmed on
+  // production's live knowledge_nutrients columns (missing) and by running the full chain
+  // against a genuinely fresh database, where the knowledge seed step fails with
+  // "column \"family\" of relation \"knowledge_nutrients\" does not exist".
+  {
+    id: "2026-12-03_know_nutrients_family_column",
+    statements: [
+      `ALTER TABLE knowledge_nutrients ADD COLUMN IF NOT EXISTS family TEXT`,
     ],
   },
 
