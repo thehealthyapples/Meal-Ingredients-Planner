@@ -490,9 +490,23 @@ async function run() {
             `before ${signedBeforeSeed} → after ${signedAfterSeed}`,
           );
 
-          const citedAfterSeed = Number((await tx.select({ n: sql<number>`count(*)::int` }).from(knowledgeFoodNutrients)
-            .where(sql`jsonb_array_length(source_refs) > 0`))[0].n);
-          check("re-seeding attaches the 49 composition citations (candidates, not publications)", citedAfterSeed === 49, `got ${citedAfterSeed}`);
+          // 2026-12-02 (production catch-up, step 3) — this used to count the table's
+          // GLOBAL non-empty-citation total, assuming a fresh/empty table where only the
+          // seed's own 49 static candidates could ever be non-empty. That assumption broke
+          // once the KNOW3 seed-wipe citations were restored from audit history (the live
+          // table now carries far more than 49 cited rows regardless of this seed call). The
+          // real, row-scoped claim — every pair FOOD_NUTRIENT_SOURCES names ends up cited,
+          // whether freshly from the static seed or correctly preserved from a richer live
+          // value — is unaffected by how many OTHER rows are already cited.
+          const targetPairs = new Set(FOOD_NUTRIENT_SOURCES.map((s) => `${s.foodSlug}→${s.nutrientSlug}`));
+          const allRows = await tx.select({ foodSlug: knowledgeFoodNutrients.foodSlug, nutrientSlug: knowledgeFoodNutrients.nutrientSlug, sourceRefs: knowledgeFoodNutrients.sourceRefs })
+            .from(knowledgeFoodNutrients);
+          const citedTargets = allRows.filter((r) => targetPairs.has(`${r.foodSlug}→${r.nutrientSlug}`) && Array.isArray(r.sourceRefs) && r.sourceRefs.length > 0).length;
+          check(
+            `re-seeding attaches the ${FOOD_NUTRIENT_SOURCES.length} composition citations (candidates, not publications)`,
+            citedTargets === FOOD_NUTRIENT_SOURCES.length,
+            `got ${citedTargets} of ${FOOD_NUTRIENT_SOURCES.length} target pairs cited`,
+          );
 
           throw ROLLBACK;
         });
