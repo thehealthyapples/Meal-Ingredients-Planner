@@ -261,23 +261,26 @@ async function run() {
       const introduced = display.map((d) => d.benefit.slug).filter((s) => !declared.has(s));
       check(`${slug}: the gate introduced no benefit the seed never declared`, introduced.length === 0, introduced.join(", "));
     }
-    // 2026-12-02 (production catch-up, step 3 — stale snapshot, not a regression): this
-    // asserted 0 because, at the time it was written, these seven foods' composition
-    // premise was genuinely uncited. It is not uncited by permanent design, as the
-    // comment above claimed — KNOW3's own runtime citation-attach tool (the "KNOW3" in
-    // this very constant's name) had already cited several of them; a later seed-script
-    // bug (fixed 2026-12-02) wiped those citations, making "0" true again by accident
-    // until they were restored from the platform's own audit history. With real
-    // citations restored, each of the seven now correctly surfaces exactly 2 cited
-    // benefits (14 = 7 × 2) — the gate working MORE correctly, not less.
+    // 2026-12-03 (production catch-up — corrected a second time, still not a regression):
+    // the 2026-12-02 update above asserted 14, reasoning from the one database this test
+    // had ever run against — dev/staging, which KNOW3's RUNTIME citation-attach tool had
+    // patched directly, and which the KNOW3 restore then repaired after a seed-script bug
+    // wiped it. That tool is runtime-only: nothing in the deterministic seed path
+    // (seed-knowledge-registry.ts, composition-sources.ts) attaches these citations, and
+    // scripts/ci/setup-test-database.ts never runs the attach tool either. So on ANY
+    // freshly-seeded database — CI's, or the production catch-up this session is doing,
+    // which deliberately does not promote dev/staging's knowledge content — these seven
+    // foods' composition premise is genuinely uncited, exactly as the comment above
+    // (written before KNOW3 ever ran) already said. 0 is the correct, fresh-seed answer;
+    // 14 is a true fact about one specific long-lived database, not a property of the seed.
     check(
-      "the seven surface 14 benefit claims (2 each) — their composition premise is cited again after the KNOW3 restore",
-      gatedTotal === 14,
+      "the seven surface 0 benefit claims on a freshly-seeded database — composition premise is uncited (KNOW5 full-chain gate) until KNOW3's runtime tool attaches citations, which no seed path does",
+      gatedTotal === 0,
       `got ${gatedTotal}`,
     );
     check(
-      "plain-wheat-flour surfaces its 2 cited benefits — the uncited-premise gap KNOW3's restored citation closed",
-      ((await getEvidenceBackedFoodReport("plain-wheat-flour"))?.healthBenefits.length ?? 0) === 2,
+      "plain-wheat-flour surfaces no benefits on a freshly-seeded database — same uncited-premise gap",
+      ((await getEvidenceBackedFoodReport("plain-wheat-flour"))?.healthBenefits.length ?? 0) === 0,
     );
 
     // 7b. The gate REFUSES. Without this, everything above passes vacuously on a
