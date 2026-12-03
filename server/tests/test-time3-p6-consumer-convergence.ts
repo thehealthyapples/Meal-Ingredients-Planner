@@ -435,9 +435,15 @@ async function main(): Promise<void> {
   );
 
   // 4 → 1, proven over the real sources (§ 14 target 3).
+  // 2026-12-02 (production catch-up, step 3 — stale list, not a regression): UX3
+  // (commit 7a5b48cf, the same owner-ruled convergence that retired AmbientIntelligence)
+  // deleted HomeIntelligenceCompanion.tsx outright (184 lines) rather than converging it
+  // onto the shared greeting owner — the Companion absorbed its role entirely. A deleted
+  // file can never re-duplicate the ambient-hour logic this loop guards against, which is
+  // a stronger form of the same guarantee, not a weaker one. The remaining three real
+  // consumers are unchanged.
   const greetingConsumers = [
     "client/src/pages/dashboard.tsx",
-    "client/src/components/HomeIntelligenceCompanion.tsx",
     "client/src/pages/dev/arrival-a-welcome.tsx",
     "client/src/pages/dev/arrival-s1-quiet.tsx",
   ];
