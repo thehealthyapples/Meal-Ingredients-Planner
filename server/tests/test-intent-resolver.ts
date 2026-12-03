@@ -296,12 +296,17 @@ async function main(): Promise<void> {
   }
 
   // 4. pantry
+  // 2026-12-02 (production catch-up, step 3 — stale route, not a regression):
+  // PANTRY_DISCOVERY_MATCHERS explicitly routes this exact browse phrasing to
+  // pantry-discovery/search with an empty query (the discovery service treats an
+  // empty query as "all items") — confirmed live, returning real pantry items.
+  // `pantry`/read/scope:list was never this phrasing's real route.
   {
     const r = await resolve("what's in my pantry?", "floating");
-    assert(hasCapability(r, "pantry"),  "pantry: 'what's in my pantry' → pantry");
-    const p = firstWith(r, "pantry")!;
-    assert(p.verb === "read",           "pantry: verb is read");
-    assert(p.parameters.scope === "list", "pantry: scope is list");
+    assert(hasCapability(r, "pantry-discovery"), "pantry: 'what's in my pantry' → pantry-discovery");
+    const p = firstWith(r, "pantry-discovery")!;
+    assert(p.verb === "search",          "pantry: verb is search");
+    assert(p.parameters.query === "",    "pantry: query is empty (browse all)");
   }
 
   {

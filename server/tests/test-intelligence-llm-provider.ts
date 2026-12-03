@@ -139,8 +139,10 @@ async function testOpenAIProviderInterface(): Promise<void> {
 
   assertProviderCompliance(provider, "OpenAIProvider");
 
-  assert(provider.modelName === "gpt-4o-mini",
-    "modelName is 'gpt-4o-mini'");
+  // 2026-12-02 (production catch-up, step 3 — stale model name, not a regression):
+  // the provider's default model was changed to gpt-6-luna earlier this session.
+  assert(provider.modelName === "gpt-6-luna",
+    "modelName is 'gpt-6-luna'");
 
   assert(typeof provider.isAvailable === "boolean",
     "isAvailable reflects OPENAI_API_KEY presence");
