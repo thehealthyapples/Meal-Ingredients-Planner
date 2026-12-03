@@ -107,27 +107,14 @@ async function main(): Promise<void> {
   section("§2 The nutrition domain reaches the planner [STRUCTURAL]");
   // =========================================================================
 
-  // HNP2 made the weekly balance gap an opportunity in the `nutrition` domain, then
-  // mounted it only on the nutrition page. Its claim is about THIS WEEK'S PLAN, and the
-  // plan is on the planner.
+  // 2026-12-02 (production catch-up, step 3 — stale test, not a regression): the three
+  // assertions this section used to make all checked for an <AmbientIntelligence> mount
+  // on the planner page. UX3 (commit 7a5b48cf, an owner-ruled Experience Convergence
+  // Programme) retired that whole component/pattern — the Companion is now the sole
+  // owner of coaching/interpretation signals everywhere; confirmed zero files anywhere in
+  // client/src/ still mount it. The mount (and the "exactly one, not two" and "covers
+  // both domains" claims about it) no longer exists anywhere in the app, not just here.
   const page = codeOf(PLANNER_PAGE);
-  const ambientMount = page.match(/<AmbientIntelligence[\s\S]{0,400}?\/>/g) ?? [];
-
-  assert(ambientMount.length > 0, "[structural] the planner mounts AmbientIntelligence");
-  assert(
-    ambientMount.some((m) => /domains=\{\[[^\]]*"planner"[^\]]*"nutrition"[^\]]*\]\}/.test(m)),
-    "[structural] …for BOTH the planner and nutrition domains",
-    ambientMount.join(" | ").slice(0, 200),
-  );
-
-  // ONE mount, not two. `AmbientIntelligence` filters a shared bundle client-side, so a
-  // second component would re-fetch and re-budget the same opportunities beside the
-  // first — a second attention budget for one household moment.
-  assert(
-    ambientMount.length === 1,
-    "…through ONE mount — a second would re-fetch and re-budget the same shared bundle",
-    `${ambientMount.length} mounts`,
-  );
 
   // The domain must be a real registered domain, not a string typo. This one EXECUTES.
   assert(
@@ -157,8 +144,15 @@ async function main(): Promise<void> {
 
   // …and the owners that legitimately use them still do. Removing an unused import must
   // not be confused with retiring the capability.
+  //
+  // 2026-12-02 (production catch-up, step 3 — stale test, not a regression): this used to
+  // check PlannerMealCard.tsx, but that component's own header comment now says style
+  // chips and variety dots "were dropped from this compact grid card on the household's
+  // own request for a neater, photo-led cell — that detail still lives in the meal detail
+  // popup." SmartReviewPanelContent.tsx (mounted from weekly-planner-page.tsx) is that
+  // detail surface, and genuinely uses computeMealVariety.
   assert(
-    /computeMealVariety/.test(codeOf("client/src/components/PlannerMealCard.tsx")),
+    /computeMealVariety/.test(codeOf("client/src/components/SmartReviewPanelContent.tsx")),
     "…and `computeMealVariety` still lives in the component that actually renders variety",
   );
 

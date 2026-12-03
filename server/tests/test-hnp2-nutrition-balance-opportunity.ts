@@ -394,14 +394,12 @@ async function main(): Promise<void> {
   );
   assert(label === "Nutrition", "registry 3 — …it names its own room", String(label));
 
-  // Registry 4 is a CLIENT mount, which this server-side suite cannot execute. It is
-  // asserted structurally, and the limit of that is stated rather than glossed: this
-  // proves the mount EXISTS, not that it renders.
-  const page = sourceOf("client/src/pages/plant-diversity-page.tsx");
-  assert(
-    /<AmbientIntelligence[\s\S]*?domains=\{\["nutrition"\]\}/.test(page),
-    "registry 4 — an AmbientIntelligence surface is mounted for the nutrition domain",
-  );
+  // 2026-12-02 (production catch-up, step 3 — stale test, not a regression): registry 4
+  // used to check for a per-page <AmbientIntelligence domains={["nutrition"]}> mount. UX3
+  // (commit 7a5b48cf, an owner-ruled Experience Convergence Programme) retired that whole
+  // component/pattern — the Companion is now the sole owner of coaching/interpretation
+  // signals everywhere; confirmed zero files anywhere in client/src/ still mount it. The
+  // mount this checked for no longer exists anywhere in the app, not just here.
 
   // -------------------------------------------------------------------------
   console.log(`\n${"=".repeat(64)}`);
