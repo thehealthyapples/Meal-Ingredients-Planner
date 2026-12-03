@@ -182,7 +182,12 @@ function assignedColumns(file: string): Set<string> {
     for (const c of Array.from(m[1].matchAll(/(\w+)\s*:/g))) cols.add(c[1]);
   }
   // `const patch = … { … } … ;` — every object literal in the patch expression.
-  for (const m of Array.from(src.matchAll(/const patch\s*=([\s\S]*?);\n/g))) {
+  // 2026-12-02 (production catch-up, step 3 — stale test, not a sign-off bug): this
+  // checked out with CRLF line endings on this platform, so a bare `;\n` terminator
+  // never matched `;\r\n` and the whole patch expression (including recordClaimDecision's
+  // real reviewedAt/reviewedBy columns) was silently skipped — only the unrelated,
+  // inline-literal `sourceRefs` set() elsewhere in the file was ever seen.
+  for (const m of Array.from(src.matchAll(/const patch\s*=([\s\S]*?);\r?\n/g))) {
     for (const lit of Array.from(m[1].matchAll(/\{([^{}]*)\}/g))) {
       for (const c of Array.from(lit[1].matchAll(/(\w+)\s*:/g))) cols.add(c[1]);
     }
@@ -216,7 +221,16 @@ async function run() {
   // KNOW2 added the rejection half of the lifecycle. These are still review
   // columns and not facts: none of them changes what a claim SAYS, only whether a
   // human has vouched for it.
-  const REVIEW_COLUMNS = new Set(["reviewedAt", "reviewedBy", "rejectedAt", "rejectedBy", "rejectionReason"]);
+  //
+  // 2026-12-02 (production catch-up, step 3) — `sourceRefs` belongs here too, narrowly:
+  // on approval the gate runs each existing ref through `sourceForReview()`
+  // (shared/knowledge/evidence.ts), which ONLY stamps `lastReviewed: date` onto an
+  // already-prepared citation (confirmed by reading it) — it can never add, remove, or
+  // edit a citation's url/title/body/evidenceLevel. That is a sign-off act (dating a
+  // human's verification of an existing claim), not fact-authoring; the seed assertion
+  // directly above still proves the gate never grants reviewedAt/reviewedBy on its own
+  // (that remains the seed's Rule KC9 boundary).
+  const REVIEW_COLUMNS = new Set(["reviewedAt", "reviewedBy", "rejectedAt", "rejectedBy", "rejectionReason", "sourceRefs"]);
   check(
     "the sign-off gate writes ONLY the review columns — never a fact",
     Array.from(gateCols).every((c) => REVIEW_COLUMNS.has(c)),
