@@ -75,6 +75,16 @@ const ALLOWED_TOKENS: readonly string[] = [
   '"Benchmark run"',
   "summarizeBenchmarks",
   "benchmarkRows",
+  // 2026-12-02 (production catch-up, step 3) — server/intelligence/observation/
+  // benchmark-progress.ts: a real-time progress tracker (completed/total/elapsedMs)
+  // for the admin dashboard to watch a RUNNING benchmark. Both read sites
+  // (server/routes.ts: /api/admin/benchmark-progress, /api/intelligence/benchmark/progress)
+  // are assertAdmin-gated and never reachable from processUserTurn — the same "stored
+  // observation read back by the admin dashboard" category already allowed above, added
+  // after this test was written and never added here.
+  "BenchmarkProgressState",
+  "BenchmarkProgressTracker",
+  "benchmarkProgress",
 ];
 
 // ---------------------------------------------------------------------------
