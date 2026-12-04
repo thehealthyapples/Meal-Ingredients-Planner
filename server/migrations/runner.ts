@@ -1038,6 +1038,20 @@ const MIGRATIONS: Migration[] = [
       `CREATE INDEX IF NOT EXISTS idx_knowledge_review_decision_term ON knowledge_review_decisions USING btree (term_id)`,
       `CREATE UNIQUE INDEX IF NOT EXISTS uq_knowledge_vocab_alias_active ON knowledge_vocabulary_aliases USING btree (kind, alias_normalised) WHERE is_active`,
       `CREATE INDEX IF NOT EXISTS meals_household_safe_variant_idx ON meals USING btree (user_id, is_household_safe_variant) WHERE (is_household_safe_variant = true)`,
+      // acquisition_lane/acquisition_type/acquisition_source_key/licence_ref/attribution_text
+      // were added to the CREATE TABLE "meals" text above (this same migration) but never
+      // given a matching ALTER TABLE -- a no-op on any database where "meals" already
+      // existed, which is every real database this migration ever runs against (CONV1 P10's
+      // own stated premise: this entry is the baseline for tables that PREDATE the migration
+      // list). Confirmed missing on production directly, and confirmed as the exact cause of
+      // a production boot crash on 2026-12-04 ("column \"acquisition_source_key\" does not
+      // exist") when the very next statement below tried to index it. Guarded, so a no-op
+      // anywhere these already exist (e.g. via a prior drizzle-kit push).
+      `ALTER TABLE meals ADD COLUMN IF NOT EXISTS acquisition_lane TEXT`,
+      `ALTER TABLE meals ADD COLUMN IF NOT EXISTS acquisition_type TEXT`,
+      `ALTER TABLE meals ADD COLUMN IF NOT EXISTS acquisition_source_key TEXT`,
+      `ALTER TABLE meals ADD COLUMN IF NOT EXISTS licence_ref TEXT`,
+      `ALTER TABLE meals ADD COLUMN IF NOT EXISTS attribution_text TEXT`,
       `CREATE UNIQUE INDEX IF NOT EXISTS meals_tha_original_source_key_uniq ON meals USING btree (acquisition_source_key) WHERE ((is_system_meal = true) AND (acquisition_source_key ~~ 'tha_original:%'::text))`,
       `CREATE INDEX IF NOT EXISTS meals_variant_kind_idx ON meals USING btree (user_id, variant_kind) WHERE (variant_kind IS NOT NULL)`,
     ],
