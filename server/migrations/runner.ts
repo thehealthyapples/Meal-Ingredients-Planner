@@ -817,12 +817,12 @@ const MIGRATIONS: Migration[] = [
   CONSTRAINT "user_preferences_pkey" PRIMARY KEY (id),
   CONSTRAINT "user_preferences_user_id_unique" UNIQUE (user_id)
 )`,
-      // companion_personality was added to the CREATE TABLE text above (this same migration)
-      // but never given a matching ALTER TABLE -- same class as meals.acquisition_* just below
-      // and a no-op on any database where user_preferences already existed. Confirmed live:
-      // production's GET /api/profile crashed with "column \"companion_personality\" does not
-      // exist" immediately after today's hotfix deploy, reproduced directly against
-      // production's database before this fix.
+      // companion_personality was added to this migration's table-creation SQL above (this
+      // same migration) but never given a matching ALTER TABLE -- same class as
+      // meals.acquisition_* just below and a no-op on any database where user_preferences
+      // already existed. Confirmed live: production's GET /api/profile crashed with "column
+      // \"companion_personality\" does not exist" immediately after today's hotfix deploy,
+      // reproduced directly against production's database before this fix.
       `ALTER TABLE user_preferences ADD COLUMN IF NOT EXISTS companion_personality TEXT NOT NULL DEFAULT 'companion'`,
       `CREATE TABLE IF NOT EXISTS "user_streaks" (
   "id" serial NOT NULL,
