@@ -290,6 +290,23 @@ function ProfilePageContent() {
       success: "Profile saved",
       failure: "Couldn't save your changes",
       failureDescription: "Your edits are still on screen — nothing has been lost. Please try again.",
+      // The nutrition-focus write 403s when the health-data consent isn't granted yet
+      // (PUT /api/profile, server/routes.ts) — a real, named prerequisite, not an
+      // unexplained failure. The server's own message already says exactly what to do;
+      // showing the generic "Couldn't save" here would send the household looking for a
+      // bug that isn't one. Not a `satisfied` outcome (the write genuinely didn't
+      // happen) — reusing the hook's one override path to show the real, actionable
+      // reason instead of discarding it, same spirit as PX1-W0's "one way forward".
+      satisfied: (error) => {
+        const match = /^403: (.*)$/s.exec(error.message);
+        if (!match) return null;
+        let message: string | undefined;
+        try {
+          message = JSON.parse(match[1])?.message;
+        } catch { /* not JSON — fall through to generic failure */ }
+        if (!message) return null;
+        return { title: "Before you can save that", description: message };
+      },
     },
   });
 
