@@ -4053,6 +4053,19 @@ const MIGRATIONS: Migration[] = [
     ],
   },
 
+  // The inline ALTER for user_preferences.companion_personality added earlier in this same
+  // file, inside "2026-07-17_conv1_p10_schema_coverage", is inert on production: that baseline
+  // migration got recorded as applied the moment the sibling meals.acquisition_* fix let it
+  // finish (`runMigrations()` tracks applied state solely by ID -- see the header note -- so an
+  // edit to an already-recorded migration's statements never re-runs). This repeats the fix as
+  // its own trailing migration so it actually executes against production.
+  {
+    id: "2026-12-04_user_preferences_companion_personality_column",
+    statements: [
+      `ALTER TABLE user_preferences ADD COLUMN IF NOT EXISTS companion_personality TEXT NOT NULL DEFAULT 'companion'`,
+    ],
+  },
+
   // ← Add new migrations here, appended to the end
 ];
 
