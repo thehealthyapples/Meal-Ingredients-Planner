@@ -1,0 +1,142 @@
+# TRUST1-S10 — CI Pipeline Foundation
+# =====================================
+# The Healthy Apples had no CI. No Actions, no test gate, nothing on any path to production ran
+# any check at all — `deploy.sh` built the bundle and pushed to main, from which Render
+# auto-deploys, without ever running the tests. Every test this programme has written (the
+# fail-closed test, the reset-token allowlist, the log-redaction test, the route-guard audit,
+# the rate-limit suite) was advisory until something refused to proceed when it failed.
+#
+# This workflow is that something.
+#
+# SCOPE — deliberately narrow. This BUILDS and RUNS the gate. It does not ENFORCE it and it
+# does not deploy:
+#   - Branch protection / required status checks  -> TRUST1-V3  (NOT done here)
+#   - deploy.sh hardening                         -> TRUST1-O7  (NOT done here)
+#   - Deployment, release automation, CD          -> explicitly out of scope
+# Nothing below pushes, publishes, releases, or deploys anything.
+#
+# NO PRODUCTION SECRETS. This workflow requires none and reads none. The only two variables
+# the server treats as REQUIRED (server/lib/platform-status.ts) are supplied by the job itself:
+#   DATABASE_URL   -> the ephemeral Postgres service container below
+#   SESSION_SECRET -> generated per-run with `openssl rand`; never reused, never a real secret
+# OPENAI_API_KEY and the integration keys are FEATURE/INTEGRATION vars: absent, they degrade
+# features but are not fatal, and no suite in `npm test` makes a live call to a paid API.
+
+name: CI
+
+on:
+  push:
+  pull_request:
+    branches: [main]
+
+# A newer push to the same branch makes an in-flight run obsolete. Cancel it rather than pay
+# for it — but never cancel a run on main, where the result is the record of what landed.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
+
+jobs:
+  # TRUST1-V3 — this job's `name` IS the required status check on main. GitHub matches a required
+  # check by the job name, so "typecheck · test · build" is an API identifier, not a label:
+  # rename it and the required context never reports again, and every pull request waits forever
+  # on a check that no longer exists. It is recorded in scripts/ci/branch-protection.json and
+  # `npm run verify:branch-protection` fails if the two ever drift apart.
+  # The gate is documented in .engineering/protocols/PRE_DEPLOYMENT_VERIFICATION_GATE.md.
+  verify:
+    name: typecheck · test · build
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: tha_ci
+        ports:
+          - 5432:5432
+        # Without a healthcheck the job races the container and fails on a cold connection.
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+
+    env:
+      # The Postgres service container above. Ephemeral, empty, destroyed with the runner.
+      DATABASE_URL: postgres://postgres:postgres@localhost:5432/tha_ci
+      NODE_ENV: test
+      CI: "true"
+
+    steps:
+      # fetch-depth: 0 — ENGINT2's engineering-knowledge-registry.ts shells out to real
+      # `git log` / `git tag --contains` over the checked-out repository (server/services/
+      # engineering-knowledge-registry.ts). The default shallow checkout (depth 1, no tags)
+      # left it almost no history to query, failing 3 assertions that depend on the real
+      # commit/tag corpus — confirmed by comparing against a full local clone (1,320 commits,
+      # 250 tags) where the same suite passes.
+      - name: Check out the commit under test
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # Node is pinned by `engines.node` in package.json — the single source of truth, read
+      # directly by setup-node. A .nvmrc was the obvious alternative and is NOT used: it is a
+      # new file at the repository root, which REPOSITORY_CONVENTIONS.md §2's root allowlist
+      # forbids (and .engineering/scripts/repo-structure-verify.sh mechanically rejects). One
+      # version, one owner, no stray root file.
+      - name: Use the pinned Node version (engines.node)
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: package.json
+          cache: npm
+
+      # TRUST1-S1 made a missing SESSION_SECRET fatal: the server now refuses to boot without
+      # it, in every environment. That is correct, and it means CI must supply one. It is
+      # generated fresh per run and exists only for the life of the job — it is not a
+      # production secret, is not stored anywhere, and grants access to nothing.
+      - name: Generate an ephemeral SESSION_SECRET
+        run: echo "SESSION_SECRET=$(openssl rand -hex 32)" >> "$GITHUB_ENV"
+
+      - name: Install dependencies from the lockfile
+        run: npm ci --include=dev
+
+      # COH-4 — the cheapest gate in this job: pure filesystem reads. No database, no secret, no
+      # build. It runs FIRST for exactly that reason — a governing document that no longer
+      # describes this tree should fail in seconds, not after a Postgres container, 65 test suites
+      # and a bundle have been paid for.
+      #
+      # This does NOT rename the job, and that is deliberate. The required status check is matched
+      # on the `name:` above — "typecheck · test · build" is an API identifier, not an inventory of
+      # steps (this job has always run `npm ci` and `ci:setup-db` without naming them either). So
+      # scripts/ci/branch-protection.json needs no edit and `verify:branch-protection` still passes.
+      # Renaming the job to list this gate would strand every open pull request on a context that
+      # no longer reports.
+      #
+      # CONV1 §8.4's fourth row read "Governing-document coherence: UNMEASURED — no gate exists".
+      # P2 built the gate, DOC-5 corrected the two defects it found, COH-3 wired it into
+      # release:check — which nothing automates. This step is where it finally runs by itself.
+      - name: Governing-document coherence (COH-1 · COH-2)
+        run: npm run verify:coherence
+
+      # Fails the pipeline on a migration failure, which is the point: a migration CI cannot
+      # apply to an empty database is a migration production cannot apply either.
+      - name: Set up the test database (schema + ordered migrations)
+        run: npm run ci:setup-db
+
+      # `tsc --noEmit` exits non-zero on this repository today (175 pre-existing errors), so it
+      # cannot be a pass/fail gate. This fails on typecheck REGRESSIONS — a new error — against
+      # a recorded baseline. See scripts/ci/typecheck-gate.ts.
+      - name: Typecheck (regression gate)
+        run: npm run typecheck:ci
+
+      # All 65 suites, including all six TRUST1 security suites. Sequential, as `npm test` is.
+      - name: Test
+        run: npm test
+
+      - name: Build
+        run: npm run build

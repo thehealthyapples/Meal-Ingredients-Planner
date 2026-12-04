@@ -13,18 +13,9 @@ import {
 } from "lucide-react";
 import type { PlannerEntry, Meal } from "@shared/schema";
 
-function useIsMobile() {
-  const [isMobile, setIsMobile] = useState(
-    () => typeof window !== "undefined" ? window.innerWidth < 768 : false
-  );
-  useEffect(() => {
-    const mq = window.matchMedia("(max-width: 767px)");
-    const handler = (e: MediaQueryListEvent) => setIsMobile(e.matches);
-    mq.addEventListener("change", handler);
-    return () => mq.removeEventListener("change", handler);
-  }, []);
-  return isMobile;
-}
+// PX1-W2 (fnd-px-breakpoint-six-truths): the local useIsMobile copy is retired;
+// breakpoint truth has one owner.
+import { useIsMobile } from "@/hooks/use-adaptive-density";
 
 interface FullDay {
   id: number;
@@ -113,10 +104,20 @@ function SlotSection({
   const [lastAddedMealId, setLastAddedMealId] = useState<number | null>(null);
   const [pairingsDismissed, setPairingsDismissed] = useState(false);
 
-  const { data: pairingsData = [] } = useQuery<PairingResult[]>({
+  // NUTPLAN2 — pairings now come through the canonical dietary safety gate, so
+  // the response carries what it withheld. A shortened list with no note reads
+  // as "there is nothing else", which is exactly the silent shortening PROD6
+  // forbids.
+  const { data: pairingsResponse } = useQuery<{
+    pairings: PairingResult[];
+    withheldForSafety: number;
+    withheldNote: string | null;
+  }>({
     queryKey: ["/api/meal-pairings", lastAddedMealId],
     enabled: lastAddedMealId !== null && !pairingsDismissed,
   });
+  const pairingsData = pairingsResponse?.pairings ?? [];
+  const pairingsWithheldNote = pairingsResponse?.withheldNote ?? null;
 
   const filteredResults = search.query.trim()
     ? allMeals.filter(m => {
@@ -150,7 +151,7 @@ function SlotSection({
       onPlannerInvalidate();
     },
     onError: () => {
-      toast({ title: "Failed to add meal", variant: "destructive" });
+      toast({ title: "Couldn't add the meal", description: "Try again in a moment.", variant: "destructive" });
     },
   });
 
@@ -162,7 +163,7 @@ function SlotSection({
       onPlannerInvalidate();
     },
     onError: () => {
-      toast({ title: "Failed to remove meal", variant: "destructive" });
+      toast({ title: "Couldn't remove the meal", description: "Try again in a moment.", variant: "destructive" });
     },
   });
 
@@ -176,7 +177,7 @@ function SlotSection({
       await apiRequest("PATCH", `/api/planner/entries/${entryA.id}`, { position: posB });
       onPlannerInvalidate();
     } catch {
-      toast({ title: "Failed to reorder meals", variant: "destructive" });
+      toast({ title: "Couldn't reorder the meals", description: "Try again in a moment.", variant: "destructive" });
     } finally {
       setSwapping(false);
     }
@@ -184,7 +185,8 @@ function SlotSection({
 
   const SlotIcon = slot.icon;
 
-  const showPairings = lastAddedMealId !== null && !pairingsDismissed && pairingsData.length > 0;
+  const showPairings =
+    lastAddedMealId !== null && !pairingsDismissed && (pairingsData.length > 0 || pairingsWithheldNote !== null);
 
   return (
     <div className="space-y-2">
@@ -207,7 +209,7 @@ function SlotSection({
                 data-testid={`card-day-entry-${entry.id}`}
               >
                 {meal?.imageUrl ? (
-                  <img src={meal.imageUrl} alt={meal.name} className="h-6 w-6 rounded object-cover flex-shrink-0" />
+                  <img src={meal.imageUrl} alt={meal.name} loading="lazy" decoding="async" className="h-6 w-6 rounded object-cover flex-shrink-0" />
                 ) : meal?.isReadyMeal ? (
                   <div className="h-6 w-6 rounded bg-green-500/10 flex items-center justify-center flex-shrink-0">
                     <UtensilsCrossed className="h-3 w-3 text-green-500/40" />
@@ -228,6 +230,7 @@ function SlotSection({
                     className="h-5 w-5 rounded hover:bg-muted flex items-center justify-center disabled:opacity-30"
                     data-testid={`button-move-up-${entry.id}`}
                     title="Move up"
+                    aria-label="Move up"
                   >
                     <ChevronUp className="h-3 w-3" />
                   </button>
@@ -237,6 +240,7 @@ function SlotSection({
                     className="h-5 w-5 rounded hover:bg-muted flex items-center justify-center disabled:opacity-30"
                     data-testid={`button-move-down-${entry.id}`}
                     title="Move down"
+                    aria-label="Move down"
                   >
                     <ChevronDown className="h-3 w-3" />
                   </button>
@@ -246,6 +250,7 @@ function SlotSection({
                     className="h-5 w-5 rounded hover:bg-destructive/10 text-muted-foreground hover:text-destructive flex items-center justify-center"
                     data-testid={`button-remove-entry-${entry.id}`}
                     title="Remove"
+                    aria-label="Remove meal"
                   >
                     {removeMutation.isPending ? <Loader2 className="h-3 w-3 animate-spin" /> : <X className="h-3 w-3" />}
                   </button>
@@ -266,11 +271,17 @@ function SlotSection({
             <button
               className="h-4 w-4 rounded text-muted-foreground hover:text-foreground flex items-center justify-center"
               onClick={() => setPairingsDismissed(true)}
+              aria-label="Dismiss pairing suggestions"
               data-testid={`button-dismiss-pairings-${slot.key}`}
             >
               <X className="h-3 w-3" />
             </button>
           </div>
+          {pairingsWithheldNote && (
+            <p className="text-[11px] text-muted-foreground" data-testid={`text-pairings-withheld-${slot.key}`}>
+              {pairingsWithheldNote}
+            </p>
+          )}
           <div className="flex flex-wrap gap-1.5">
             {pairingsData.map(({ pairing, meal: suggestedMeal }) => (
               <Button
@@ -327,6 +338,7 @@ function SlotSection({
               <Input
                 autoFocus
                 placeholder={slot.isDrink ? "Search drinks…" : "Search recipes…"}
+                aria-label={slot.isDrink ? "Search drinks" : "Search recipes"}
                 value={search.query}
                 onChange={e => {
                   setSearch(s => ({ ...s, query: e.target.value }));
@@ -348,7 +360,7 @@ function SlotSection({
                     data-testid={`option-meal-${meal.id}`}
                   >
                     {meal.imageUrl ? (
-                      <img src={meal.imageUrl} alt={meal.name} className="h-4 w-4 rounded object-cover flex-shrink-0" />
+                      <img src={meal.imageUrl} alt={meal.name} loading="lazy" decoding="async" className="h-4 w-4 rounded object-cover flex-shrink-0" />
                     ) : (
                       <ChefHat className="h-4 w-4 text-muted-foreground flex-shrink-0" />
                     )}

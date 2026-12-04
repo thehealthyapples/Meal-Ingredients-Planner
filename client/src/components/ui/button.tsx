@@ -3,10 +3,14 @@ import { Slot } from "@radix-ui/react-slot"
 import { cva, type VariantProps } from "class-variance-authority"
 
 import { cn } from "@/lib/utils"
+import { warnIfUnnamedIconButton } from "@/lib/a11y-dev-warnings"
 
 const buttonVariants = cva(
   "inline-flex items-center justify-center gap-2 whitespace-nowrap rounded-md text-sm font-medium focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50 [&_svg]:pointer-events-none [&_svg]:size-4 [&_svg]:shrink-0" +
-  " hover-elevate active-elevate-2",
+  // PX1-W2 (fnd-px-touch-floor-absent): `touch-target` extends the hit area to
+  // ≥44×44 on coarse pointers whatever the visual size; `relative` anchors it
+  // (an explicit position class from a call site still wins via twMerge).
+  " hover-elevate active-elevate-2 relative touch-target",
   {
     variants: {
       variant: {
@@ -41,13 +45,24 @@ const buttonVariants = cva(
 
 export interface ButtonProps
   extends React.ButtonHTMLAttributes<HTMLButtonElement>,
-    VariantProps<typeof buttonVariants> {
+    Omit<VariantProps<typeof buttonVariants>, "variant"> {
   asChild?: boolean
+  /**
+   * Required (PX1-W4.6, fnd-px-primary-action-unenforceable). EXP §7 demands
+   * exactly one obvious next thing to do on a surface — unenforceable while
+   * "primary" happened by omission (PX1 counted 4 explicit `default`s against
+   * 124 implicit ones). A surface must now DECLARE what its primary action is:
+   * `variant="default"` is a statement, not an accident.
+   */
+  variant: NonNullable<VariantProps<typeof buttonVariants>["variant"]>
 }
 
 const Button = React.forwardRef<HTMLButtonElement, ButtonProps>(
   ({ className, variant, size, asChild = false, ...props }, ref) => {
     const Comp = asChild ? Slot : "button"
+    // PROD4 — an icon-only button has no text to be named by. Development-only;
+    // production builds strip it. Same owner as the Input/Textarea enforcement.
+    if (size === "icon") warnIfUnnamedIconButton(props)
     return (
       <Comp
         className={cn(buttonVariants({ variant, size, className }))}

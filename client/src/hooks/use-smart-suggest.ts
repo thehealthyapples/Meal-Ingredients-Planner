@@ -4,6 +4,7 @@ import { useToast } from "@/hooks/use-toast";
 import { apiRequest } from "@/lib/queryClient";
 import type { Meal, Nutrition } from "@shared/schema";
 import type { FullWeek, SmartSuggestEntry, SmartSuggestResult } from "@/lib/planner-types";
+import { withheldClause } from "@shared/explanations/household-withholding";
 
 // ── Session persistence (mirrors scan-review pattern) ────────────────────────
 const SMART_SESSION_KEY = "planner-smart-review-session";
@@ -54,6 +55,9 @@ interface UseSmartSuggestOptions {
   fullPlanner: FullWeek[];
   activeWeek: string;
   activeWeekData: FullWeek | undefined;
+  /** 2026-11-22 — "this week" / "next week" / the dated range, never the raw
+   *  internal week ordinal. Falls back to `Week {activeWeek}` when omitted. */
+  activeWeekLabel?: string;
   onReviewReady?: () => void;
   onApplied?: () => void;
 }
@@ -63,6 +67,7 @@ export function useSmartSuggest({
   fullPlanner,
   activeWeek,
   activeWeekData,
+  activeWeekLabel,
   onReviewReady,
   onApplied,
 }: UseSmartSuggestOptions) {
@@ -155,26 +160,21 @@ export function useSmartSuggest({
     }
   }, [smartResult, lockedEntries]);
 
+  // 2026-11-22 (owner-reported) — this used to ALSO pre-populate `locked` with
+  // every entry already sitting in the active week's planner, unconditionally,
+  // on every call including the very first "Generate Suggestions". That is a
+  // second, invisible lock mechanism with no UI of its own, completely separate
+  // from the explicit 🔒 icon the review panel shows — and it meant that once a
+  // week had any meals in it at all, the wizard could never again propose
+  // anything different for those slots: "regenerate" just handed back what was
+  // already there. The explicit per-entry lock (`lockedEntries`, below) is the
+  // only mechanism that should survive a regenerate; what currently exists on
+  // the planner is no longer the wizard's concern at generation time — the
+  // Add-alongside-existing/Clear-first choice at Apply is where that now lives.
   const runSmartSuggest = async (preserveLocks = false) => {
     setSmartLoading(true);
     try {
       const locked: { dayOfWeek: number; slot: string; candidateId: string | number; candidateName: string }[] = [];
-
-      const mealNameById = new Map(meals.map(m => [m.id, m.name]));
-      const currentWeek = fullPlanner.find(w => String(w.weekNumber) === activeWeek);
-      if (currentWeek) {
-        for (const day of currentWeek.days) {
-          for (const entry of day.entries) {
-            const slot = entry.mealType === 'snacks' ? 'snack' : entry.mealType;
-            locked.push({
-              dayOfWeek: day.dayOfWeek,
-              slot,
-              candidateId: entry.mealId,
-              candidateName: mealNameById.get(entry.mealId) ?? '',
-            });
-          }
-        }
-      }
 
       if (preserveLocks && smartResult) {
         for (const entry of smartResult.entries) {
@@ -219,12 +219,27 @@ export function useSmartSuggest({
     });
   };
 
-  const applySmartSuggestion = async () => {
+  // 2026-11-22 (owner-reported) — applying used to be purely additive: every slot
+  // that already held a meal (e.g. from a previous apply) got a SECOND meal
+  // stacked into it, invisibly, because the planner allows multiple items per
+  // slot by design. Combined with the wizard's own locking of pre-existing
+  // entries, this is why a second "Apply" ever looked like "nothing changed" —
+  // the household needs to say up front whether this run should sit ALONGSIDE
+  // what's already on the week, or REPLACE it outright.
+  const applySmartSuggestion = async (mode: "add" | "replace" = "add") => {
     if (!smartResult || !activeWeekData) return;
     setApplyingSmartPlan(true);
     let importedCount = 0;
     let failedCount = 0;
+    // PLAN2 — withheld-for-safety is tracked apart from failed. A household that is
+    // told "3 could not be added" learns nothing; one told a meal was withheld because
+    // it breaks their own dietary rules learns something true and actionable.
+    let withheldCount = 0;
+    const withheldReasons = new Set<string>();
     try {
+      if (mode === "replace") {
+        await apiRequest('DELETE', `/api/planner/weeks/${activeWeekData.id}/entries`);
+      }
       for (const entry of smartResult.entries) {
         const day = activeWeekData.days.find(d => d.dayOfWeek === entry.dayOfWeek);
         if (!day) continue;
@@ -233,9 +248,26 @@ export function useSmartSuggest({
           if (entry.candidate.isExternal) {
             const importRes = await apiRequest('POST', '/api/smart-suggest/auto-import', { candidate: entry.candidate });
             const importData = await importRes.json();
-            // Server compliance gate may skip a non-compliant candidate (no mealId).
-            // Skip the planner add for that entry rather than posting an invalid id.
-            if (importData.skipped || !importData.mealId) {
+            // PLAN2 — a compliance SKIP is not a FAILURE, and must not be reported as
+            // one. The server's gate withholds a candidate that breaks this household's
+            // own dietary rules and returns the reason it did so
+            // (`routes.ts` smart-apply gate → `{ skipped: true, reason }`). That reason
+            // was logged server-side and thrown away here, so a deliberate safety
+            // decision reached the household as "could not be added" — the exact
+            // silent-shortening PROD6 fixed for meal pairings, still present here.
+            //
+            // Counted and named separately. Nothing new is computed: the server already
+            // decided and already said why.
+            if (importData.skipped) {
+              withheldCount++;
+              // The SERVER's note, rendered verbatim. `reason` is machine-readable
+              // ("household-hard-restriction") and is deliberately NOT shown.
+              if (typeof importData.withheldNote === "string" && importData.withheldNote.trim()) {
+                withheldReasons.add(importData.withheldNote.trim());
+              }
+              continue;
+            }
+            if (!importData.mealId) {
               failedCount++;
               continue;
             }
@@ -260,10 +292,26 @@ export function useSmartSuggest({
       setSmartResult(null);
       clearSmartSession();
       onApplied?.();
-      const desc = failedCount === 0
-        ? `${smartResult.entries.length - failedCount} meals added to Week ${activeWeek}.${importedCount > 0 ? ` ${importedCount} recipes auto-imported.` : ''}`
-        : `${smartResult.entries.length - failedCount} meals added. ${failedCount} could not be added.`;
-      toast({ title: "Plan applied", description: desc });
+      // PLAN2 — the outcome sentence now distinguishes three genuinely different
+      // things, where it previously collapsed two of them into "could not be added":
+      //   added     — it worked
+      //   withheld  — THA deliberately refused it, and says why (a safety statement)
+      //   failed    — something went wrong (an error statement)
+      // Naming the withhold is the point: a filtered result presented as the whole
+      // answer is the defect, not the filtering.
+      const addedCount = smartResult.entries.length - failedCount - withheldCount;
+      const parts = [
+        `${addedCount} meals added to ${activeWeekLabel ?? `Week ${activeWeek}`}.`,
+        importedCount > 0 ? `${importedCount} recipes auto-imported.` : "",
+        // The clause after the dash is the SERVER's sentence, rendered verbatim — the
+        // client composes only the count and the connective, never a claim about the
+        // household's own dietary data.
+        withheldCount > 0
+          ? `${withheldCount} left out because ${Array.from(withheldReasons)[0] ?? withheldClause(withheldCount)}.`
+          : "",
+        failedCount > 0 ? `${failedCount} could not be added.` : "",
+      ].filter(Boolean);
+      toast({ title: "Plan applied", description: parts.join(" ") });
     } catch {
       toast({ title: "Failed to apply plan", variant: "destructive" });
     } finally {

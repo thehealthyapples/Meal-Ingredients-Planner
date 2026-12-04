@@ -171,9 +171,193 @@ Captured immediately before Phase 0 of the THA planner architecture revamp begin
 
 ---
 
+## Deployment Configuration
+
+**This section is the canonical definition of where THA deploys and what governs it.**
+Established under `REL2` (2026-07-11). Enforced by `npm run verify:deployment-config`
+(`scripts/ci/verify-deployment-config.ts`).
+
+THA has **exactly one deployment target.**
+
+| | |
+|---|---|
+| **Production target** | **Render** — auto-deploys on push to `main` |
+| Trigger | A GitHub push. Nothing else. There is no deploy CLI, API token, or manual step |
+| Build | `npm run build` (`script/build.ts` → `dist/index.cjs` + `dist/public/`) |
+| Start | `npm start` → `node dist/index.cjs` |
+| Port | `PORT` — the server falls back to `5000` (`server/index.ts`) |
+| Database | Neon, owned by Render as a service environment variable |
+| Schema | Migrations auto-run at boot (see *What auto-runs on deploy*) |
+
+### THA does not deploy from Replit
+
+Replit is the **development environment**. It is not a deployment target, and `.replit` is not the
+deployment configuration — it configures the workspace (the run button, port forwarding, the
+`postMerge` hook).
+
+`.replit` used to declare `[deployment] deploymentTarget = "autoscale"` with its own build and run
+commands. Nothing ever released from it. But a dead deployment declaration does not sit quietly —
+**it gets believed.** `REL1` read that block and diagnosed the ephemeral-uploads blocker against
+Replit autoscale, which is not the platform THA runs on. The block was removed under `REL2`, and
+`verify:deployment-config` fails the release if it returns.
+
+If THA ever genuinely adopts a second target, that is an architectural decision: **declare it in
+this section first**, then update the gate. A deployment target that exists only in a config file
+is a deployment target nobody has agreed to.
+
+### Media storage — required before households can upload photos (`OPS1`)
+
+Uploaded meal photos do **not** live on the web service's disk. Render rebuilds that disk on every
+deploy and does not share it between instances, so a photo written there is destroyed by the next
+release while its URL survives in the `meals` row, pointing at nothing. That was `REL1` Blocker 2 /
+`REL2` Blocker B, and `OPS1` closes it: meal photos are stored in **S3-compatible object storage**
+(Cloudflare R2 is the approved bucket) and served directly from it. THA never proxies media.
+
+**Set these in the Render dashboard before the first release that lets households upload photos:**
+
+| Variable | Value |
+|---|---|
+| `MEDIA_STORAGE_PROVIDER` | `s3` |
+| `MEDIA_S3_BUCKET` | the bucket name |
+| `MEDIA_S3_ACCESS_KEY_ID` | R2 / S3 access key |
+| `MEDIA_S3_SECRET_ACCESS_KEY` | R2 / S3 secret |
+| `MEDIA_S3_ENDPOINT` | `https://<account-id>.r2.cloudflarestorage.com` (omit for AWS S3 proper) |
+| `MEDIA_PUBLIC_BASE_URL` | the bucket's public origin, no trailing slash — it is served straight into `<img src>` |
+| `MEDIA_S3_REGION` | optional; defaults to `auto`, which is what R2 requires |
+
+**If they are not set, production does not fall back to local disk — it declines.** Photo uploads
+return `503` with an honest message, nothing is written, and the boot log carries
+`[Startup] Media storage UNAVAILABLE`. Every other feature is unaffected. This is deliberate: the
+old behaviour was to write the photo, report success, and lose it. A half-configured bucket (some
+variables set, others missing) also declines, and also does not fall back — bytes written where they
+cannot be read back are worse than bytes not written.
+
+A persistent volume is the other legitimate answer: `MEDIA_STORAGE_PROVIDER=local` with `UPLOAD_DIR`
+pointing at a **mounted Render disk**. It must be typed explicitly, because a Render disk cannot be
+attached to more than one instance and therefore pins the service to a single instance. Object
+storage is the approved default for exactly that reason.
+
+### What is NOT reproducible from the repository — and why that is stated, not hidden
+
+**Render's service configuration is not in version control.** There is no `render.yaml`. The build
+command, start command, environment variables, health check and instance settings live in the
+**Render dashboard**, and nothing in this repository can read them or verify they match the table
+above.
+
+`REL2` deliberately did **not** invent one. A Render service created from the dashboard *ignores* a
+`render.yaml`, so committing an unverified file would create a second source of truth that Render
+never reads and that drifts silently from the real config — a worse failure than the honest gap, and
+a direct breach of *one owner per fact*. The gate therefore prints this limitation on **every run,
+pass or fail**: a green result means THA's own configuration is committed and coherent; it does not
+mean Render agrees with it.
+
+**This is an open deployment blocker** (`REL2` Blocker A). Closing it means a human with dashboard
+access either adopts a Render Blueprint deliberately, or records the live settings here — where they
+can at least be reviewed.
+
+---
+
+## The Release Package
+
+**This section is the canonical definition of what THA ships.** Established under `REL1`
+(2026-07-11). Enforced by `npm run verify:release-packaging`
+(`scripts/ci/verify-release-packaging.ts`).
+
+The deploy is a **clean checkout of `main` plus `npm run build`**. Nothing is copied by hand.
+If a file is not committed, it is not in production — there is no other channel.
+
+### What production loads
+
+| Artefact | Produced / sourced by | Loaded by |
+|---|---|---|
+| `dist/index.cjs` | `npm run build` (esbuild) | `npm start` — the server |
+| `dist/public/**` | `npm run build` (vite) | `server/static.ts` — the SPA |
+| `eng.traineddata` | Committed at the repo root | `tesseract.js` via `server/services/ocr.ts`, resolved from the working directory |
+| `server/data/canonical-map.json`<br>`server/data/ambiguity-map.json` | Committed | `server/lib/item-resolver.ts` — **inlined into `dist/index.cjs` at build time**, not read from disk at runtime |
+| `migrations/` + `server/migrations/runner.ts` | Committed | Applied at boot (see *What auto-runs on deploy*) |
+| Production database (Neon) | Migrations + seeds | Everything else — recipes, foods, households |
+
+**`eng.traineddata` is the only file production reads from the filesystem at runtime** other
+than its own build output. That is why it lives at the root and why moving it is a behaviour
+change (`docs/architecture/REPOSITORY_CONVENTIONS.md` §2).
+
+### What is intentionally excluded from production
+
+These are committed to the repository — so a clean checkout can reproduce the platform — but
+they are **not part of the production runtime**, and production must never read them.
+
+| Excluded | Why | Guard |
+|---|---|---|
+| `data/development_world/` | Development-only fixture world (50 synthetic households). Its admin surface is DEV-only by design. | `assertDevelopmentWorldAllowed()` — refuses when `NODE_ENV=production`, no override |
+| `data/cookbook/` | **Seed source**, not a runtime asset. The 500 founding recipes reach production as rows in the `meals` table, never as files — written by the canonical seeder at release time (Step 4a), never read by the server. | No server runtime file reads it (packaging gate, Check 4). The seeder refuses a production target unless the operator passes `--production` |
+| `data/usda-snapshot/`, `data/alternatives/`, `data/discovery/`, `data/seasonal/`, `data/stories/` | Build/analysis inputs and workstream report output | Read only by `scripts/` and `server/scripts/` |
+| `scripts/`, `docs/`, `.engineering/`, `server/tests/`, `attached_assets/` | Tooling, documentation, tests, and design source | Not imported by `server/index.ts`; never enter `dist/` |
+
+`data/` as a whole is a **development and seed-source tree**. No production code path may read
+it. Check 4 of the packaging gate enforces exactly this: any server runtime file that reaches
+into repo-root `data/` must refuse to run in production, or the gate fails.
+
+### The rule this exists to enforce
+
+> **Production code must never depend on a file that is absent from the repository.**
+
+Before `REL1`, `data/development_world/` and `data/cookbook/` were untracked while
+`server/development-world/world-reader.ts` read the first of them at runtime and *described it
+in a comment as "a committed, immutable file."* The code would have shipped; the data would not.
+Typecheck, tests and the build all passed, because they ran against a working tree that still
+had the files. Only git knew. `npm run verify:release-packaging` is the check that asks git.
+
+---
+
 ## Release Checklist
 
 Use this every release. Do not skip steps.
+
+### Step 0 — Deployment configuration gate
+
+```bash
+npm run verify:deployment-config   # must PASS — proves the config that deploys is the config in git
+```
+
+Fails if `.replit` is uncommitted or modified, if a rival `[deployment]` block reappears, if a
+port mapping silently exposes a localhost-bound service, if the declared `PORT` disagrees with the
+server, if `[postMerge]` points at a file absent from a clean checkout, or if `npm start` and the
+build emit different artefacts. **A FAIL here means the configuration you are about to deploy is
+not the one in the repository.**
+
+Read the NOTE it prints. It states what it cannot check: Render's own dashboard config.
+
+### Step 0b — Release packaging gate
+
+```bash
+npm run verify:release-packaging   # must PASS — proves a clean checkout can reproduce prod
+```
+
+Fails if any runtime asset is untracked, any asset directory has uncommitted files, or any
+server runtime path resolves to a file the repository does not contain. **A FAIL here means the
+deploy would ship code that reads files that will not be there.**
+
+### Step 0c — Governing-document coherence gate
+
+```bash
+npm run verify:coherence   # must PASS — proves the governing architecture still describes this tree
+```
+
+Fails if a Source of Truth Register domain names a source of truth that does not exist (`COH-1`),
+or if a `file:line` citation anywhere in `docs/architecture/` resolves to nowhere (`COH-2`). **A
+FAIL here means a governing document disagrees with the code it governs** — and the document is not
+automatically the wrong one, but one of them is.
+
+Read what it *cannot* see: a citation that resolves to the **wrong place** still passes — only one
+that resolves to **nowhere** fails. A line number is a claim with a short half-life; cite the owner
+and the behaviour. It also reads only each domain's *declared* owner, and only inside `### Domain N:`
+blocks — Appendix A's second copy of every path is not yet checked.
+
+Added by `COH-3` (2026-07-16). It is deliberately the **cheapest** gate here — pure filesystem
+reads, no database, no network — so documentation rot fails before typecheck/test/build spend
+anything.
+
+All three gates run, in this order, ahead of typecheck/test/build in `npm run release:check`.
 
 ### Step 1 — Git clean
 
@@ -202,6 +386,44 @@ After deploy, open Render Logs and confirm:
 
 If you see `Schema head mismatch` or a migration failure, paste the printed SQL into the Neon SQL Editor and run it manually, then redeploy.
 
+### Step 4a — Seed the THA Founding Cookbook (`CBK1`)
+
+**This is the canonical mechanism by which the 500 THA founding recipes reach a production
+database.** There is no other, and there must never be a second one. It is idempotent: run it on
+every release, or only when the cookbook changes — the result is the same.
+
+It must run **after Step 3**, and specifically after the app has started at least once. The seeder
+resolves `meal_categories` by name, and those categories are created at server boot by
+`seedReadyMeals()`. Seeding a database that has never booted the app is refused, loudly, rather
+than filing 500 recipes under category ids that do not exist.
+
+**Dry run first (preview only — writes nothing):**
+```bash
+DATABASE_URL="<prod neon url>" npm run seed:cookbook -- --dry-run
+```
+
+**Apply if the output looks correct:**
+```bash
+DATABASE_URL="<prod neon url>" npm run seed:cookbook -- --production
+```
+
+`--production` is required against a production database and must be typed every time. Without it
+the seeder refuses — a managed database host counts as production **even when `NODE_ENV` is unset**,
+which is the normal shape of the command above.
+
+**Then verify (read-only, safe against prod):**
+```bash
+DATABASE_URL="<prod neon url>" npm run verify:cookbook-seed   # must PASS
+```
+
+This checks all 500 recipes are present, that no recipe was duplicated, that every recipe identity
+matches the committed source, and that provenance is canonical (`tha_library` / `authored`). **The
+seed does not get to mark its own homework.**
+
+> **`--rollback` is refused against a production database, always, with no override.** It deletes
+> all 500 recipes. Re-running the seed repairs a bad seed in place — deleting first is never the
+> remedy. (See *Production Data Rules* below.)
+
 ### Step 4 — Data reconciliation / backfill
 
 After every deploy that adds new runtime-critical fields, run the item resolution backfill against prod:
@@ -221,12 +443,37 @@ This resolves `shopping_list` rows still in `resolution_state = 'raw'`. It is id
 > Skip this step if you made no changes to the shopping list add/import paths
 > and no new items have been added since last run.
 
-### Step 5 — Verify live paths
+### Step 5 — Verify the database (mechanical gate, `REL3`)
+
+Run the production verifier. It is **read-only** — SELECTs only — and safe against prod:
+
+```bash
+DATABASE_URL="<prod neon url>" npm run verify:prod   # must not FAIL
+```
+
+It derives what it expects from `server/migrations/runner.ts` (the canonical migration runner), so
+it cannot go stale. It reports:
+
+- **Schema migration state** — every reviewed migration applied. A missing one is a **FAIL**: the
+  tables and indexes it creates are not there, and the features that need them are broken.
+- **Schema migration provenance** — migrations recorded in the database that this code does not
+  contain. A **WARN**: nothing is missing, but this database ran a build you are not deploying.
+- **Cookbook seed** — delegated to `verify:cookbook-seed` (Step 4a).
+- **TRUST1 controls a database can witness** — S5's shared `auth_rate_limits` counter, CBK1's
+  canonical-identity index.
+
+> **What it cannot tell you.** `SESSION_SECRET` (TRUST1-S1, which **fails closed** — if it is
+> missing in Render the app does not start), secure cookies, route guards, and log redaction are
+> environment and HTTP-layer facts. A PASS here says **nothing** about them. Check them in the
+> Render dashboard; `verify:prod` does not, and does not pretend to.
+
+### Step 5b — Verify live paths
 
 Check these exact paths are working in the deployed prod app:
 
 | Path | What to check |
 |------|---------------|
+| Cookbook | The THA library is populated, not empty. `npm run verify:cookbook-seed` is the mechanical check (Step 4a). |
 | Planner | Week selector shows 6 weeks. Click a day, add a meal. No 500 error. |
 | Shopping list | Add an item manually. Add from planner. Both appear on the list. |
 | Shopping list — chooser | Add an ambiguous item (e.g. "berries"). Review prompt appears. Select a variant. Item resolves. |
@@ -257,7 +504,12 @@ Check these exact paths are working in the deployed prod app:
 | Sync pantry defaults | `storage.syncAllPantryDefaults()` | Every server start (background, idempotent) |
 
 **What does NOT auto-run:**
-- `server/scripts/backfill-item-resolution.ts` — must be run manually per release
+- `server/scripts/backfill-item-resolution.ts` — must be run manually per release (Step 4)
+- `scripts/import-tha-founding-cookbook-500.ts` — the canonical cookbook seeder. Run manually per
+  release (Step 4a). It is **deliberately not a boot-time seed**: `data/cookbook/` is a seed source
+  and is not part of the production release package, so no server runtime path may read it
+  (packaging gate, Check 4). Making it auto-run would either put the corpus in the runtime bundle
+  or create a second seeding pipeline. Both are refused.
 
 ---
 

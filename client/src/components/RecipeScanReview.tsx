@@ -11,6 +11,7 @@ import { IngredientRow, parseIngredientString, buildIngredientString } from "@/c
 import { useToast } from "@/hooks/use-toast";
 import { apiRequest } from "@/lib/queryClient";
 import { api } from "@shared/routes";
+import { invalidateMealLibrary } from "@/hooks/use-meals";
 
 // TODO (future phase - multi-page recipe capture):
 //   Some recipes span multiple pages (cookbook page 1 + page 2, or ingredients page + steps page).
@@ -206,7 +207,7 @@ export function RecipeScanReview({ open, onOpenChange, scanData, scanning = fals
       });
       const savedMeal = await mealRes.json();
 
-      queryClient.invalidateQueries({ queryKey: [api.meals.list.path] });
+      invalidateMealLibrary(queryClient);
       toast({ title: "Recipe saved", description: title.trim() || "Scanned Recipe" });
       onMealCreated?.(savedMeal.id, savedMeal.name || title.trim() || "Scanned Recipe");
       onSaved?.();
@@ -466,6 +467,7 @@ export function RecipeScanReview({ open, onOpenChange, scanData, scanning = fals
                           variant="ghost"
                           size="icon"
                           className="h-9 w-9 shrink-0 self-start mt-1"
+                          aria-label="Remove this step"
                           onClick={() => removeStep(step.id)}
                         >
                           <X className="h-3.5 w-3.5" />
@@ -511,7 +513,7 @@ export function RecipeScanReview({ open, onOpenChange, scanData, scanning = fals
               Cancel
             </Button>
             {!isFailedParse && (
-              <Button
+              <Button variant="default"
                 onClick={handleConfirm}
                 disabled={saving || !canConfirm}
                 title={!canConfirm ? "Resolve all issues above before saving" : undefined}

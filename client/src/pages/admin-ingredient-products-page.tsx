@@ -207,7 +207,7 @@ export default function AdminIngredientProductsPage() {
           />
         </div>
         <Button onClick={handleSearch} variant="outline" data-testid="button-search-picks">Search</Button>
-        <Button onClick={openCreate} className="ml-auto gap-2" data-testid="button-add-pick">
+        <Button variant="default" onClick={openCreate} className="ml-auto gap-2" data-testid="button-add-pick">
           <Plus className="h-4 w-4" />
           Add THA Pick
         </Button>
@@ -272,6 +272,7 @@ export default function AdminIngredientProductsPage() {
                         size="icon"
                         variant="ghost"
                         onClick={() => openEdit(pick)}
+                        aria-label={`Edit ${pick.productName ?? "this product"}`}
                         data-testid={`button-edit-${pick.id}`}
                       >
                         <Edit2 className="h-4 w-4" />
@@ -282,6 +283,7 @@ export default function AdminIngredientProductsPage() {
                           variant="ghost"
                           className="text-destructive hover:text-destructive"
                           onClick={() => setDeactivateItem(pick)}
+                          aria-label={`Deactivate ${pick.productName ?? "this product"}`}
                           data-testid={`button-deactivate-${pick.id}`}
                         >
                           <Trash2 className="h-4 w-4" />
@@ -293,6 +295,7 @@ export default function AdminIngredientProductsPage() {
                           className="text-green-600 hover:text-green-700"
                           onClick={() => reactivateMutation.mutate(pick.id)}
                           disabled={reactivateMutation.isPending}
+                          aria-label={`Reactivate ${pick.productName ?? "this product"}`}
                           data-testid={`button-reactivate-${pick.id}`}
                         >
                           <RotateCcw className="h-4 w-4" />
@@ -316,7 +319,7 @@ export default function AdminIngredientProductsPage() {
           <PickFormFields form={form} onChange={handleFormChange} normalizedPreview={normalizedPreview} />
           <DialogFooter>
             <Button variant="outline" onClick={() => setCreateOpen(false)}>Cancel</Button>
-            <Button
+            <Button variant="default"
               onClick={handleCreateSubmit}
               disabled={createMutation.isPending || !form.ingredientKey.trim() || !form.productName.trim() || !form.retailer.trim()}
               data-testid="button-submit-create"
@@ -336,7 +339,7 @@ export default function AdminIngredientProductsPage() {
           <PickFormFields form={form} onChange={handleFormChange} normalizedPreview={normalizedPreview} />
           <DialogFooter>
             <Button variant="outline" onClick={() => { setEditItem(null); setForm(emptyForm); }}>Cancel</Button>
-            <Button
+            <Button variant="default"
               onClick={handleEditSubmit}
               disabled={updateMutation.isPending || !form.ingredientKey.trim() || !form.productName.trim() || !form.retailer.trim()}
               data-testid="button-submit-edit"

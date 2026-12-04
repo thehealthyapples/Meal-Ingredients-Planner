@@ -1,3 +1,35 @@
+// The demo-session banner.
+//
+// ─── BUS2A WITHDREW A COMMERCIAL CLAIM FROM THIS FILE ────────────────────────
+//
+// It previously read "Save your progress & get 25% off your first 6 months",
+// and on submission "Got it! Your 25% discount code is on its way."
+//
+// Every part of that was untrue. THA had no subscription, no price, no payment
+// path, no six-month term, and no mechanism that generates or sends a discount
+// code — `POST /api/demo/save-email` writes `users.demo_claimed_email` and does
+// nothing else (server/auth.ts). It was a discount off an unstated price for a
+// product that could not be bought, and it contradicted THA's own published
+// Terms of Service in the same repository, which say: "The Healthy Apples does
+// not currently charge for anything, and does not process payments."
+//
+// BUS1 found it and recorded it as out of scope, belonging to BUS2
+// (BUS1_TRUST_AND_COMPLIANCE_FOUNDATION.md, Suggestion 1). This is BUS2A
+// discharging it. The copy now states exactly what the button does.
+//
+// It is NOT replaced with a configured-price offer, because there is no
+// approved pricing: `isPublishable()` in shared/commerce/plans.ts returns false
+// for the whole platform, and that gate — not this comment — is what stops the
+// next claim. Nothing may quote a price, saving or percentage until it passes.
+//
+// ─── THIS IS A DEMO SESSION, NOT A COMMERCIAL TRIAL ──────────────────────────
+//
+// Worth stating because the word "trial" now means two different things. This
+// banner counts down `users.demo_expires_at` — a 20-minute anonymous demo whose
+// data is discarded (server/storage.ts). BUS2A's `trialing` subscription status
+// is an unrelated commercial concept with its own duration and lifecycle. They
+// share no column, no code path and no vocabulary, and must not be merged.
+
 import { useEffect, useRef, useState } from "react";
 import { Clock, AlertTriangle, X, CheckCircle2, Loader2 } from "lucide-react";
 import { useUser } from "@/hooks/use-user";
@@ -61,7 +93,7 @@ export default function TrialBanner() {
     <div
       className={`w-full px-4 py-2.5 flex items-center gap-3 text-sm font-medium transition-colors z-50 ${
         isWarning
-          ? "bg-amber-500 text-amber-950"
+          ? "bg-secondary text-secondary-foreground"
           : "bg-primary text-primary-foreground"
       }`}
       data-testid="banner-trial-mode"
@@ -86,11 +118,11 @@ export default function TrialBanner() {
           {submitState === "done" ? (
             <span className="flex items-center gap-1.5 font-semibold" data-testid="text-email-confirmed">
               <CheckCircle2 className="h-4 w-4 shrink-0" />
-              Got it! Your 25% discount code is on its way.
+              Thanks — we&apos;ve saved your email.
             </span>
           ) : (
             <>
-              <span className="opacity-90 whitespace-nowrap">- Save your progress &amp; get 25% off your first 6 months:</span>
+              <span className="opacity-90 whitespace-nowrap">- Save your progress:</span>
               <form onSubmit={handleSaveEmail} className="flex items-center gap-1.5">
                 <input
                   ref={inputRef}
@@ -100,41 +132,42 @@ export default function TrialBanner() {
                   onChange={e => setEmail(e.target.value)}
                   placeholder="your@email.com"
                   disabled={submitState === "loading"}
-                  className="h-7 px-2.5 rounded text-sm bg-white/90 text-gray-900 placeholder-gray-400 border-0 outline-none focus:ring-2 focus:ring-amber-800/40 disabled:opacity-60 w-44"
+                  className="h-7 px-2.5 rounded text-sm bg-background text-foreground placeholder:text-muted-foreground border border-border outline-none focus:ring-2 focus:ring-ring/40 disabled:opacity-60 w-44"
                   data-testid="input-trial-email"
                 />
                 <button
                   type="submit"
                   disabled={submitState === "loading" || !email.trim()}
-                  className="h-7 px-3 rounded bg-amber-800 text-amber-50 text-xs font-semibold hover:bg-amber-900 disabled:opacity-50 transition-colors flex items-center gap-1"
+                  className="h-7 px-3 rounded bg-primary text-primary-foreground text-xs font-semibold hover:bg-primary/90 disabled:opacity-50 transition-colors flex items-center gap-1"
                   data-testid="button-trial-claim"
                 >
                   {submitState === "loading" ? (
                     <Loader2 className="h-3 w-3 animate-spin" />
                   ) : (
-                    "Claim offer →"
+                    "Save →"
                   )}
                 </button>
                 {submitState === "error" && (
-                  <span className="text-xs text-red-800">Try again</span>
+                  <span className="text-xs text-destructive">Try again</span>
                 )}
               </form>
             </>
           )}
         </div>
       ) : (
+        // LHC1 — the calm arrival state opens with no ticking clock (GEA3: nothing
+        // engineered to inject urgency; Experience Language anti-pattern: anxiety
+        // at the threshold of the one room built to feel welcoming). The honest
+        // "changes are temporary" line stays (Core Principle 6). The countdown is
+        // kept only for the <2-minute warning below, where an honest heads-up
+        // before unsaved preview data is discarded is hospitality, not pressure —
+        // and the timer effect (expiry → /auth) is untouched, so functionality is
+        // unchanged. See docs/implementation/LIVING_HOME_COMPLETION_PROGRAMME.md.
         <span className="flex-1 min-w-0">
-          <span className="font-semibold">Time trial</span>
+          <span className="font-semibold">Preview</span>
           {" - "}
           <span className="opacity-90">
             You have full access to The Healthy Apples. Changes are temporary.
-          </span>
-          {" "}
-          <span
-            className="font-mono font-bold"
-            data-testid="text-trial-countdown"
-          >
-            Trial expires in {isExpired ? "0:00" : formatCountdown(msLeft)}.
           </span>
         </span>
       )}

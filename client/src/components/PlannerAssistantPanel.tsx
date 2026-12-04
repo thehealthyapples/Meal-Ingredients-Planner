@@ -3,7 +3,7 @@ import { useLocation } from "wouter";
 import { useQueryClient } from "@tanstack/react-query";
 import { subscribeStagingBus } from "@/lib/planner-staging-bus";
 import { AlertTriangle, Camera, Upload, X, Loader2, ScanLine, Sparkles, DollarSign, Shield, Fish, Beef, Salad, LayoutGrid, Plus, Calendar, CalendarDays, ScanSearch, Settings, Baby, PersonStanding, Wine, Search, Wand2, BookOpen, ChevronLeft, ChevronDown, ChefHat, CheckCircle2, ClipboardList, Lightbulb, Coffee, Sun, Moon, Cookie, GripVertical, Globe, Copy, Share2, Microscope, ShoppingCart, Snowflake, PackageCheck } from "lucide-react";
-import type { ShoppingHandoffData, FreezerDeduction } from "@/hooks/use-planner-operations";
+import type { ShoppingHandoffData, FreezerDeduction, FreezerTarget } from "@/hooks/use-planner-operations";
 import { PlannerAnalyserContent } from "@/components/PlannerAnalyserContent";
 import { useToast } from "@/hooks/use-toast";
 import { DraggableProposalCard } from "@/components/PlannerDragDrop";
@@ -105,6 +105,9 @@ interface PlannerAssistantPanelProps {
   onSharePlan?: () => void;
   /** Phase 3: post-generation shopping handoff data */
   shoppingHandoff?: ShoppingHandoffData | null;
+  /** P3 — open the freezer-recording dialog pre-filled with this meal's toFreeze
+   *  target, instead of the household retyping the number from the review summary. */
+  onRecordFreezer?: (mealId: number, toFreeze: number) => void;
   /** Phase 3: number of distinct meals currently in shopping list (from basketMealIds) */
   basketMealsCount?: number;
   /** Embedded build-a-meal mode: prefill title (e.g. from placeholder resolve context) */
@@ -113,18 +116,10 @@ interface PlannerAssistantPanelProps {
   onBuildCreated?: (mealId: number) => void;
 }
 
-function useIsMobile() {
-  const [isMobile, setIsMobile] = useState(
-    () => typeof window !== "undefined" ? window.innerWidth < 768 : false
-  );
-  useEffect(() => {
-    const mq = window.matchMedia("(max-width: 767px)");
-    const handler = (e: MediaQueryListEvent) => setIsMobile(e.matches);
-    mq.addEventListener("change", handler);
-    return () => mq.removeEventListener("change", handler);
-  }, []);
-  return isMobile;
-}
+// PX1-W2 (fnd-px-breakpoint-six-truths): the local useIsMobile copy is retired;
+// breakpoint truth has one owner.
+import { useIsMobile } from "@/hooks/use-adaptive-density";
+import { invalidateMealLibrary } from "@/hooks/use-meals";
 
 interface ScanContentProps {
   onScanFile: (file: File) => void;
@@ -158,7 +153,7 @@ function ScanContent({ onScanFile, scanLoading, onUploadClick }: ScanContentProp
       />
 
       <div className="space-y-2">
-        <Button
+        <Button variant="default"
           className="w-full realm-banner-btn"
           onClick={() => cameraInputRef.current?.click()}
           disabled={scanLoading}
@@ -334,18 +329,24 @@ function SmartContent() {
           </div>
         </div>
 
-        <div className="flex items-center gap-2 pt-1">
+        <div className="flex items-start gap-2 pt-1">
           <Switch
             id="panel-smart-leftovers"
             checked={smartLeftovers}
             onCheckedChange={c => setSmartLeftovers(!!c)}
             data-testid="toggle-smart-leftovers"
+            className="mt-0.5"
           />
-          <label htmlFor="panel-smart-leftovers" className="text-xs cursor-pointer">Include leftovers</label>
+          <label htmlFor="panel-smart-leftovers" className="text-xs cursor-pointer">
+            Batch cook lunches &amp; dinners
+            <span className="block text-[11px] text-muted-foreground font-normal">
+              Cook once, eat the leftovers for lunch the next day — breakfast stays separate.
+            </span>
+          </label>
         </div>
       </div>
 
-      <Button
+      <Button variant="default"
         className="w-full realm-banner-btn"
         onClick={onRunSmartSuggest}
         disabled={smartLoading}
@@ -439,7 +440,9 @@ function ResolveSearchContent({ mealName, meals, onSelectRecipe, onBack, isResol
   const qc = useQueryClient();
   const [search, setSearch] = useState(mealName);
   const [importingWebId, setImportingWebId] = useState<string | null>(null);
-  const isMobileResolve = typeof window !== "undefined" ? window.innerWidth < 768 : false;
+  // PX1-W2 (fnd-px-breakpoint-six-truths): was a one-shot innerWidth read that
+  // never updated on rotation; now the canonical reactive hook.
+  const isMobileResolve = useIsMobile();
 
   const {
     previewItem: resolvePreviewItem,
@@ -491,7 +494,7 @@ function ResolveSearchContent({ mealName, meals, onSelectRecipe, onBack, isResol
       });
       if (!res.ok) throw new Error("Failed to save recipe");
       const meal = await res.json();
-      qc.invalidateQueries({ queryKey: ["/api/meals"] });
+      invalidateMealLibrary(qc);
       onSelectRecipe(meal.id);
     } catch {
       toast({ title: "Could not import web recipe", variant: "destructive" });
@@ -577,7 +580,7 @@ function ResolveSearchContent({ mealName, meals, onSelectRecipe, onBack, isResol
                 data-testid={`button-resolve-select-${meal.id}`}
               >
                 {meal.imageUrl ? (
-                  <img src={meal.imageUrl} alt={meal.name} className="h-9 w-9 rounded-md object-cover flex-shrink-0" />
+                  <img src={meal.imageUrl} alt={meal.name} loading="lazy" decoding="async" className="h-9 w-9 rounded-md object-cover flex-shrink-0" />
                 ) : (
                   <div className="h-9 w-9 rounded-md bg-muted flex items-center justify-center flex-shrink-0">
                     <ChefHat className="h-4 w-4 text-muted-foreground/40" />
@@ -636,7 +639,7 @@ function ResolveSearchContent({ mealName, meals, onSelectRecipe, onBack, isResol
                   data-testid={`button-resolve-web-${recipe.id}`}
                 >
                   {recipe.image ? (
-                    <img src={recipe.image} alt={recipe.name} className="h-9 w-9 rounded-md object-cover flex-shrink-0" />
+                    <img src={recipe.image} alt={recipe.name} loading="lazy" decoding="async" className="h-9 w-9 rounded-md object-cover flex-shrink-0" />
                   ) : (
                     <div className="h-9 w-9 rounded-md bg-muted flex items-center justify-center flex-shrink-0">
                       <Globe className="h-4 w-4 text-muted-foreground/40" />
@@ -874,7 +877,7 @@ interface IdlePanelContentProps {
   onBrowseRecipes?: () => void;
   /** Phase 5F: open create-recipe modal from idle state */
   onBuildRecipe?: () => void;
-  /** Phase 5F: navigate to /meals with scan mode open */
+  /** Phase 5F: navigate to /cookbook/grid with scan mode open */
   onScanRecipe?: () => void;
   /** Phase A: proposal ID consumed by drag-to-planner; triggers removal from tray */
   consumedProposalId?: string | null;
@@ -1424,7 +1427,7 @@ function IdlePanelContent({ onSetMode, onCreateIntent, selectedDayLabel, placeho
                             <button
                               onPointerDown={e => e.stopPropagation()}
                               onClick={e => { e.stopPropagation(); removeProposal(p.id); }}
-                              className="opacity-0 group-hover:opacity-100 p-0.5 rounded hover:bg-accent/60 text-muted-foreground hover:text-foreground transition-opacity shrink-0"
+                              className="hover-reveal group-hover:opacity-100 p-0.5 rounded hover:bg-accent/60 text-muted-foreground hover:text-foreground transition-opacity shrink-0"
                               title="Remove"
                               data-testid={`button-proposal-remove-${p.id}`}
                             >
@@ -1467,9 +1470,11 @@ interface ShoppingHandoffPanelProps {
   itemCount: number;
   needsReviewCount: number;
   freezerDeductions: FreezerDeduction[];
+  freezerTargets: FreezerTarget[];
+  onRecordFreezer?: (mealId: number, toFreeze: number) => void;
 }
 
-function ShoppingHandoffPanel({ itemCount, needsReviewCount, freezerDeductions }: ShoppingHandoffPanelProps) {
+function ShoppingHandoffPanel({ itemCount, needsReviewCount, freezerDeductions, freezerTargets, onRecordFreezer }: ShoppingHandoffPanelProps) {
   const [, navigate] = useLocation();
   return (
     <div className="space-y-3" data-testid="panel-shopping-ready">
@@ -1515,6 +1520,35 @@ function ShoppingHandoffPanel({ itemCount, needsReviewCount, freezerDeductions }
             <p className="text-[11px] text-muted-foreground/60 mt-1.5 pl-5">
               Ingredients for these meals removed from shopping
             </p>
+          </div>
+        )}
+
+        {/* P3 — the household said how many extra servings this cook should yield for
+            the freezer (review dialog's "more family meals to freeze"); that number
+            is handed straight to the freezer-recording dialog here instead of asking
+            them to remember and retype it. */}
+        {freezerTargets.length > 0 && (
+          <div className="rounded-lg border border-sky-200/60 dark:border-sky-700/40 bg-sky-50/40 dark:bg-sky-950/10 px-3 py-2.5" data-testid="shopping-handoff-freezer-targets">
+            <div className="flex items-center gap-1.5 mb-1.5">
+              <Snowflake className="h-3.5 w-3.5 shrink-0 text-sky-500" />
+              <p className="text-xs font-medium text-sky-700 dark:text-sky-400">Record for the freezer after cooking</p>
+            </div>
+            <ul className="space-y-1.5">
+              {freezerTargets.map((t) => (
+                <li key={t.mealId} className="flex items-center justify-between gap-2 text-xs">
+                  <span className="text-muted-foreground leading-snug min-w-0 truncate">
+                    {t.mealName} — {t.toFreeze} serving{t.toFreeze === 1 ? "" : "s"}
+                  </span>
+                  <button
+                    onClick={() => onRecordFreezer?.(t.mealId, t.toFreeze)}
+                    className="shrink-0 rounded-md border border-sky-300/60 dark:border-sky-700/60 px-2 py-1 text-[11px] font-medium text-sky-700 dark:text-sky-400 hover:bg-sky-100/60 dark:hover:bg-sky-900/30 transition-colors"
+                    data-testid={`button-record-freezer-${t.mealId}`}
+                  >
+                    Record {t.toFreeze}
+                  </button>
+                </li>
+              ))}
+            </ul>
           </div>
         )}
       </div>
@@ -1615,11 +1649,82 @@ export function PlannerAssistantPanel({
   freezerMeals = [],
   onSharePlan,
   shoppingHandoff,
+  onRecordFreezer,
   basketMealsCount = 0,
   buildInitialTitle,
   onBuildCreated,
 }: PlannerAssistantPanelProps) {
   const isMobile = useIsMobile();
+
+  // 2026-11-03 (owner) — "I would like the workspace floatable and
+  // moveable". The desktop panel is `position: fixed` (planner-physical.css,
+  // FNDFIX7 follow-up) so it floats over the page instead of squeezing the
+  // grid; this is the "moveable" half — drag from the handle bar, offset
+  // applied as a `transform: translate()` on top of that fixed position.
+  // Only wired for the ≥1024px fixed layout: the handle itself is
+  // `hidden lg:flex`, so pointerdown can never fire on the tablet-docked or
+  // mobile-drawer variants, and a resize below that drops any stored offset
+  // so returning to a docked/drawer layout never carries a stray translate.
+  const [dragOffset, setDragOffset] = useState<{ x: number; y: number } | null>(null);
+  const dragStartRef = useRef<{ pointerId: number; mouseX: number; mouseY: number; offsetX: number; offsetY: number } | null>(null);
+
+  useEffect(() => {
+    const dropOffsetIfDocked = () => {
+      if (window.innerWidth < 1024) setDragOffset(null);
+    };
+    window.addEventListener("resize", dropOffsetIfDocked);
+    return () => window.removeEventListener("resize", dropOffsetIfDocked);
+  }, []);
+
+  const handleDragPointerDown = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0 && e.pointerType === "mouse") return;
+    e.preventDefault();
+    e.currentTarget.setPointerCapture(e.pointerId);
+    dragStartRef.current = {
+      pointerId: e.pointerId,
+      mouseX: e.clientX,
+      mouseY: e.clientY,
+      offsetX: dragOffset?.x ?? 0,
+      offsetY: dragOffset?.y ?? 0,
+    };
+  }, [dragOffset]);
+
+  const handleDragPointerMove = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
+    const start = dragStartRef.current;
+    if (!start || start.pointerId !== e.pointerId) return;
+    setDragOffset({
+      x: start.offsetX + (e.clientX - start.mouseX),
+      y: start.offsetY + (e.clientY - start.mouseY),
+    });
+  }, []);
+
+  const endDrag = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
+    if (dragStartRef.current?.pointerId !== e.pointerId) return;
+    dragStartRef.current = null;
+    try { e.currentTarget.releasePointerCapture(e.pointerId); } catch {}
+  }, []);
+
+  const dragHandleProps = {
+    onPointerDown: handleDragPointerDown,
+    onPointerMove: handleDragPointerMove,
+    onPointerUp: endDrag,
+    onPointerCancel: endDrag,
+  };
+  const dragTransformStyle = dragOffset
+    ? { transform: `translate(${dragOffset.x}px, ${dragOffset.y}px)` }
+    : undefined;
+
+  const DragHandle = (
+    <div
+      className="hidden lg:flex items-center justify-center py-1 cursor-grab touch-none select-none shrink-0"
+      {...dragHandleProps}
+      data-testid="handle-workspace-drag"
+      aria-hidden="true"
+    >
+      <GripVertical className="h-3 w-3 rotate-90 opacity-35" />
+    </div>
+  );
+
   const RESOLVE_SUBVIEW_KEY = "planner:resolve-subview";
   const [resolveSubview, setResolveSubview] = useState<"menu" | "search">(() => {
     if (mode !== "resolve") return "menu";
@@ -1677,6 +1782,8 @@ export function PlannerAssistantPanel({
           itemCount={shoppingHandoff.itemCount}
           needsReviewCount={shoppingHandoff.needsReviewCount}
           freezerDeductions={shoppingHandoff.freezerDeductions}
+          freezerTargets={shoppingHandoff.freezerTargets}
+          onRecordFreezer={onRecordFreezer}
         />
       )}
       {mode === "templates" && (
@@ -1854,6 +1961,7 @@ export function PlannerAssistantPanel({
       >
         <DrawerContent
           className="flex flex-col max-h-[75vh]"
+          id="planner-workspace-panel"
           data-testid="drawer-planner-assistant"
           data-realm="planner"
         >
@@ -1900,10 +2008,12 @@ export function PlannerAssistantPanel({
   if (!mode) {
     return (
       <aside
-        className="shrink-0 w-[244px] sticky top-28 mt-4 self-start rounded-xl flex flex-col max-h-[calc(100vh-6rem)] overflow-hidden"
-        style={{ border: "1px solid var(--realm-border)", background: "var(--realm-bg)" }}
+        className="shrink-0 w-[244px] sticky top-28 mt-4 self-start rounded-xl flex flex-col max-h-[calc(100dvh-11.5rem)] overflow-hidden"
+        style={{ border: "1px solid var(--realm-border)", background: "var(--realm-bg)", ...dragTransformStyle }}
+        id="planner-workspace-panel"
         data-testid="panel-planner-assistant-idle"
       >
+        {DragHandle}
         <div className="flex-1 overflow-y-auto min-h-0 px-2.5 pb-3 pt-2.5">
           {onSetMode ? (
             <IdlePanelContent
@@ -1929,11 +2039,20 @@ export function PlannerAssistantPanel({
   // ── Desktop: active assistant sidebar ────────────────────────────────────
   return (
     <aside
-      className="shrink-0 w-[244px] sticky top-28 mt-4 self-start rounded-xl flex flex-col max-h-[calc(100vh-6rem)] overflow-hidden"
-      style={{ border: "1px solid var(--realm-border)", background: "var(--realm-bg)" }}
+      className="shrink-0 w-[244px] sticky top-28 mt-4 self-start rounded-xl flex flex-col max-h-[calc(100dvh-11.5rem)] overflow-hidden"
+      style={{ border: "1px solid var(--realm-border)", background: "var(--realm-bg)", ...dragTransformStyle }}
+      id="planner-workspace-panel"
       data-testid="panel-planner-assistant"
     >
-      <div className="flex items-center justify-end px-2 pt-1.5 pb-1 shrink-0">
+      <div className="flex items-center justify-between px-1 pt-1.5 pb-1 shrink-0">
+        <div
+          className="hidden lg:flex items-center justify-center flex-1 h-full cursor-grab touch-none select-none"
+          {...dragHandleProps}
+          data-testid="handle-workspace-drag"
+          aria-hidden="true"
+        >
+          <GripVertical className="h-3 w-3 rotate-90 opacity-35" />
+        </div>
         <button
           onClick={onClose}
           className="rounded-md p-1 hover:bg-accent/40 text-muted-foreground transition-colors"

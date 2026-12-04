@@ -6,7 +6,11 @@ import {
   Smile, Flame, Sprout, ChevronDown, type LucideIcon,
 } from "lucide-react";
 import { getCategoryEmoji } from "@/lib/ingredient-imagery";
+import { EmptyState } from "@/components/ui/empty-state";
+import { Skeleton } from "@/components/ui/skeleton";
 import { HEALTH_DISCLAIMER } from "@/lib/health-benefits-model";
+import { semanticSurface, semanticText } from "@/components/intelligence/intelligence-tokens";
+import { FoodPreparationList, hasPreparationMethods, type FoodPreparation } from "@/components/intelligence";
 
 /**
  * WS2 — Pantry Explore V2.
@@ -16,7 +20,8 @@ import { HEALTH_DISCLAIMER } from "@/lib/health-benefits-model";
  *
  * Structure:
  *   Home → Search / Recent / This Season / Discover / Your Household / Explore Topics
- *   Food Page → Hero / Benefits / Nutrients / Varieties / Discover / Alternatives / Stories / Seasonal
+ *   Food Page → Hero / Also known as / Benefits / Nutrients / Varieties /
+ *               How it's prepared / Storing it / Discover / Alternatives / Stories / Seasonal
  *
  * Trust rules (enforced, not aspirational):
  *   • No scores, rankings, grades, percentages anywhere.
@@ -41,6 +46,11 @@ interface FoodDetail {
   };
   benefits: BenefitChip[];
   nutrients: NutrientChip[];
+  // SURF1A: the server has always sent this (`FoodDetailView.preparations`). This
+  // type omitted it, so react-query parsed the field away and every one of the 420
+  // published food→preparation links was discarded before a component could see it.
+  // The gap was never the data; it was this line not existing.
+  preparations: FoodPreparation[];
 }
 interface NutrientDetail { nutrient: { slug: string; name: string; description: string | null; category: string | null }; foods: FoodCard[]; benefits: BenefitChip[]; }
 interface BenefitDetail { benefit: { slug: string; name: string; description: string | null; icon: string | null }; foods: FoodCard[]; }
@@ -83,11 +93,22 @@ type View =
   | { type: "topic"; id: string };
 
 // ── Style constants ────────────────────────────────────────────────────────────────
+//
+// PX1-W4b (fnd-px-ad-hoc-semantic-tints): the tints below were raw palette classes —
+// this file's own private answer to "what colour is a notice", decided again here
+// after `intelligence-tokens` had already decided it. The SHAPE stays local (these
+// pills are bigger than a chip); only the TONE is now borrowed from the one owner,
+// keyed by meaning rather than by hue. Three of the surfaces below had drifted apart
+// even within this file — two of them forgot their dark border entirely.
 const PILL = "inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] border transition-colors";
-const PILL_EMERALD = `${PILL} bg-emerald-50 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-400 border-emerald-200/60 dark:border-emerald-800/40`;
+const PILL_POSITIVE = `${PILL} ${semanticSurface.positive} ${semanticText.positive}`;
 const PILL_MUTED = `${PILL} bg-muted/40 text-foreground/70 border-border/40 hover:text-foreground hover:border-border`;
-const PILL_AMBER = `${PILL} bg-amber-50 dark:bg-amber-950/20 text-amber-700 dark:text-amber-400 border-amber-200/60 dark:border-amber-800/40`;
-const PILL_BLUE = `${PILL} bg-blue-50 dark:bg-blue-950/20 text-blue-700 dark:text-blue-400 border-blue-200/60 dark:border-blue-800/40`;
+const PILL_NOTICE = `${PILL} ${semanticSurface.notice} ${semanticText.notice}`;
+const PILL_INFO = `${PILL} ${semanticSurface.info} ${semanticText.info}`;
+
+/** A tinted panel: one rounded surface, one tone, one owner. */
+const NOTICE_PANEL = `rounded-xl border p-4 ${semanticSurface.notice}`;
+const POSITIVE_PANEL = `rounded-xl border p-4 space-y-2 ${semanticSurface.positive}`;
 
 // ── Explore Topics editorial manifest ─────────────────────────────────────────────
 // Contents are always derived — only title / icon / query are editorial.
@@ -265,7 +286,7 @@ function HomeView({ onOpenFood, onPush }: { onOpenFood: (slug: string) => void; 
           {/* 3. This Season */}
           {hasSeasonalContent && (
             <HomeSection title={`This season · ${seasonalData!.label}`} icon="🌿">
-              <div className="rounded-xl bg-emerald-50/60 dark:bg-emerald-950/20 border border-emerald-200/40 dark:border-emerald-800/30 p-4 space-y-2">
+              <div className={POSITIVE_PANEL}>
                 {seasonalHabitsBlock && seasonalHabitsBlock.cards.slice(0, 2).map((card, i) => (
                   <p key={i} className="text-sm text-foreground/80 leading-relaxed">{card.headline}</p>
                 ))}
@@ -302,7 +323,7 @@ function HomeView({ onOpenFood, onPush }: { onOpenFood: (slug: string) => void; 
           {/* 5. Your Household */}
           {homeStoryCard && (
             <HomeSection title="Your household">
-              <div className="rounded-xl bg-amber-50/60 dark:bg-amber-950/20 border border-amber-200/40 dark:border-amber-800/30 p-4">
+              <div className={NOTICE_PANEL}>
                 <p className="text-sm text-foreground/80 leading-relaxed">{homeStoryCard.headline}</p>
               </div>
             </HomeSection>
@@ -344,10 +365,10 @@ function HomeSearchResults({
   results?: SearchResult; loading: boolean;
   onOpenFood: (slug: string) => void; onPush: (v: View) => void;
 }) {
-  if (loading) return <EmptyState message="Searching…" />;
+  if (loading) return <HubLoading />;
   if (!results) return null;
   const total = results.foods.length + results.nutrients.length + results.benefits.length;
-  if (total === 0) return <EmptyState message="Nothing matched — try another word." />;
+  if (total === 0) return <EmptyState variant="filtered" size="compact" icon={Sparkles} title="Nothing matched — try another word." />;
 
   return (
     <div className="divide-y divide-border/30">
@@ -458,10 +479,10 @@ function BrowseView({
         <>
           <div className="px-5 py-3 border-b border-border/50">
             <div className="flex flex-wrap gap-1.5">
-              <button onClick={() => setActiveCategory(null)} className={activeCategory === null ? PILL_EMERALD : PILL_MUTED} data-testid="button-category-all">All foods</button>
+              <button onClick={() => setActiveCategory(null)} className={activeCategory === null ? PILL_POSITIVE : PILL_MUTED} data-testid="button-category-all">All foods</button>
               {categories.map(c => (
                 <button key={c.category} onClick={() => setActiveCategory(c.category)}
-                  className={activeCategory === c.category ? PILL_EMERALD : PILL_MUTED}
+                  className={activeCategory === c.category ? PILL_POSITIVE : PILL_MUTED}
                   data-testid={`button-category-${c.category}`}>
                   <span aria-hidden="true">{getCategoryEmoji(c.category)}</span>
                   {c.category}
@@ -470,7 +491,7 @@ function BrowseView({
               ))}
             </div>
           </div>
-          {foodsLoading ? <EmptyState message="Loading foods…" /> : foods.length === 0 ? <EmptyState message="No foods here yet." /> : (
+          {foodsLoading ? <HubLoading /> : foods.length === 0 ? <EmptyState variant="empty" size="compact" icon={Sparkles} title="No foods here yet." /> : (
             <ul className="divide-y divide-border/30">
               {foods.map(f => <FoodRow key={f.slug} food={f} onOpen={() => onOpenFood(f.slug)} />)}
             </ul>
@@ -485,8 +506,8 @@ function BrowseSearchResults({
   results, loading, onOpenFood, onPush,
 }: { results?: SearchResult; loading: boolean; onOpenFood: (slug: string) => void; onPush: (v: View) => void; }) {
   const total = results ? results.foods.length + results.nutrients.length + results.benefits.length : 0;
-  if (loading) return <EmptyState message="Searching…" />;
-  if (!results || total === 0) return <EmptyState message="Nothing matched. Try another word." />;
+  if (loading) return <HubLoading />;
+  if (!results || total === 0) return <EmptyState variant="filtered" size="compact" icon={Sparkles} title="Nothing matched. Try another word." />;
 
   return (
     <div className="divide-y divide-border/30">
@@ -575,12 +596,12 @@ function TopicView({ id, onOpenFood, onBack }: { id: string; onOpenFood: (slug: 
         favouriteSection && favouriteSection.cards.length > 0 ? (
           <div className="px-5 py-4 space-y-3">
             {favouriteSection.cards.map((card, i) => (
-              <div key={i} className="rounded-xl bg-amber-50/60 dark:bg-amber-950/20 border border-amber-200/40 p-4">
+              <div key={i} className={NOTICE_PANEL}>
                 <p className="text-sm text-foreground/80 leading-relaxed">{card.headline}</p>
               </div>
             ))}
           </div>
-        ) : <EmptyState message="" />
+        ) : <EmptyState variant="unavailable" size="compact" icon={Sparkles} title="Nothing to show here yet." />
       )}
 
       {kind === "seasonal" && (
@@ -596,7 +617,7 @@ function TopicView({ id, onOpenFood, onBack }: { id: string; onOpenFood: (slug: 
               </button>
             ))}
           </div>
-        ) : <EmptyState message="" />
+        ) : <EmptyState variant="unavailable" size="compact" icon={Sparkles} title="Nothing to show here yet." />
       )}
 
       {!kind && (
@@ -604,7 +625,7 @@ function TopicView({ id, onOpenFood, onBack }: { id: string; onOpenFood: (slug: 
           <ul className="divide-y divide-border/30">
             {foods.map(f => <FoodRow key={f.slug} food={f} onOpen={() => onOpenFood(f.slug)} />)}
           </ul>
-        ) : <EmptyState message="" />
+        ) : <EmptyState variant="unavailable" size="compact" icon={Sparkles} title="Nothing to show here yet." />
       )}
     </div>
   );
@@ -640,10 +661,10 @@ function FoodDetailView({
     staleTime: 5 * 60 * 1000,
   });
 
-  if (isLoading) return <DetailShell onBack={onBack} onHome={onHome} title="Loading…"><EmptyState message="" /></DetailShell>;
-  if (!data) return <DetailShell onBack={onBack} onHome={onHome} title="Not found"><EmptyState message="This food isn't in the library." /></DetailShell>;
+  if (isLoading) return <DetailShell onBack={onBack} onHome={onHome} title={<Skeleton className="h-6 w-40" />}><HubLoading /></DetailShell>;
+  if (!data) return <DetailShell onBack={onBack} onHome={onHome} title="Not found"><EmptyState variant="unavailable" size="compact" icon={Sparkles} title="This food isn't in the library." /></DetailShell>;
 
-  const { food, benefits, nutrients } = data;
+  const { food, benefits, nutrients, preparations } = data;
 
   // Seasonal chip: is this food in season right now?
   const seasonalHabitsBlock = seasonalData?.blocks.find(b => b.type === "seasonal_habits");
@@ -663,19 +684,29 @@ function FoodDetailView({
       {/* 1. Hero chips (seasonal / positive-only) */}
       {seasonLabel && (
         <div className="flex flex-wrap gap-1.5 mb-3">
-          <span className={PILL_BLUE}>🌿 {seasonLabel}</span>
+          <span className={PILL_INFO}>🌿 {seasonLabel}</span>
         </div>
       )}
 
       {/* Description */}
       {food.description && <p className="text-sm text-foreground/75 leading-relaxed mb-4">{food.description}</p>}
 
+      {/* 1b. Also known as (SURF1A) — 801 published aliases, previously served and
+          never rendered. Prose, not chips: these are names for the same thing, and
+          a household reads them as a sentence, not as a set of things to tap. */}
+      {food.aliases.length > 0 && (
+        <p className="text-xs text-muted-foreground/65 leading-relaxed mb-4" data-testid="food-aliases">
+          <span className="text-muted-foreground/50">Also known as </span>
+          {food.aliases.join(", ")}
+        </p>
+      )}
+
       {/* 2. Benefits */}
       {benefits.length > 0 && (
         <FoodSection title="Benefits">
           <div className="flex flex-wrap gap-1.5">
             {benefits.map(b => (
-              <button key={b.slug} className={PILL_EMERALD} onClick={() => onPush({ type: "benefit", slug: b.slug })} data-testid={`food-benefit-${b.slug}`}>
+              <button key={b.slug} className={PILL_POSITIVE} onClick={() => onPush({ type: "benefit", slug: b.slug })} data-testid={`food-benefit-${b.slug}`}>
                 <BenefitIcon icon={b.icon} className="h-3 w-3" />
                 {b.name}
               </button>
@@ -709,6 +740,25 @@ function FoodDetailView({
         </FoodSection>
       )}
 
+      {/* 4b. How it's prepared (SURF1A) — the field this component's own type used
+          to drop. Rendered through the one preparation owner, which holds down the
+          rule that "no-change" and "unreviewed" never look alike. */}
+      {hasPreparationMethods(preparations) && (
+        <FoodSection title="How it's prepared">
+          <FoodPreparationList preparations={preparations} />
+        </FoodSection>
+      )}
+
+      {/* 4c. Storing it (SURF1A) — served on the wire and present in this file's own
+          type since PUB1; simply never referenced in JSX until now. */}
+      {food.storageGuidance && (
+        <FoodSection title="Storing it">
+          <p className="text-sm text-foreground/75 leading-relaxed" data-testid="food-storage-guidance">
+            {food.storageGuidance}
+          </p>
+        </FoodSection>
+      )}
+
       {/* 5. Discover (WS8) */}
       {discoverData && discoverData.sections.length > 0 && (
         <FoodSection title="Discover — you might enjoy">
@@ -738,7 +788,7 @@ function FoodDetailView({
               <button
                 key={opt.id}
                 onClick={() => setOpenDiet(openDiet === opt.id ? null : opt.id)}
-                className={openDiet === opt.id ? PILL_AMBER : PILL_MUTED}
+                className={openDiet === opt.id ? PILL_NOTICE : PILL_MUTED}
                 data-testid={`button-alternatives-${opt.id}`}
               >
                 {opt.label}
@@ -777,7 +827,7 @@ function FoodDetailView({
         <FoodSection title="Your household">
           {storiesData.sections.slice(0, 2).map(section =>
             section.cards.slice(0, 3).map((card, i) => (
-              <div key={`${section.type}-${i}`} className="rounded-xl bg-amber-50/60 dark:bg-amber-950/20 border border-amber-200/40 p-4 mb-2">
+              <div key={`${section.type}-${i}`} className={`${NOTICE_PANEL} mb-2`}>
                 <p className="text-sm text-foreground/80 leading-relaxed">{card.headline}</p>
                 {card.facts.length > 0 && (
                   <ul className="mt-2 space-y-0.5">
@@ -798,7 +848,7 @@ function FoodDetailView({
       {/* 8. Seasonal (WS11) */}
       {seasonalData && seasonalData.blocks.length > 0 && (seasonalHabitsBlock || lookingAheadBlock) && (
         <FoodSection title={`${seasonalData.label}`}>
-          <div className="rounded-xl bg-emerald-50/60 dark:bg-emerald-950/20 border border-emerald-200/40 p-4 space-y-2">
+          <div className={POSITIVE_PANEL}>
             {seasonalHabitsBlock && seasonalHabitsBlock.cards.slice(0, 1).map((card, i) => (
               <p key={i} className="text-sm text-foreground/80 leading-relaxed">{card.headline}</p>
             ))}
@@ -815,8 +865,8 @@ function FoodDetailView({
 // ── Nutrient detail ────────────────────────────────────────────────────────────────
 function NutrientDetailView({ slug, onBack, onHome, onPush }: DetailProps) {
   const { data, isPending: isLoading } = useQuery<NutrientDetail>({ queryKey: ["/api/knowledge/nutrients", slug] });
-  if (isLoading) return <DetailShell onBack={onBack} onHome={onHome} title="Loading…"><EmptyState message="" /></DetailShell>;
-  if (!data) return <DetailShell onBack={onBack} onHome={onHome} title="Not found"><EmptyState message="This nutrient isn't in the library." /></DetailShell>;
+  if (isLoading) return <DetailShell onBack={onBack} onHome={onHome} title={<Skeleton className="h-6 w-40" />}><HubLoading /></DetailShell>;
+  if (!data) return <DetailShell onBack={onBack} onHome={onHome} title="Not found"><EmptyState variant="unavailable" size="compact" icon={Sparkles} title="This nutrient isn't in the library." /></DetailShell>;
 
   const { nutrient, foods, benefits } = data;
   return (
@@ -826,7 +876,7 @@ function NutrientDetailView({ slug, onBack, onHome, onPush }: DetailProps) {
         <FoodSection title="Linked health benefits">
           <div className="flex flex-wrap gap-1.5">
             {benefits.map(b => (
-              <button key={b.slug} className={PILL_EMERALD} onClick={() => onPush({ type: "benefit", slug: b.slug })} data-testid={`nutrient-benefit-${b.slug}`}>
+              <button key={b.slug} className={PILL_POSITIVE} onClick={() => onPush({ type: "benefit", slug: b.slug })} data-testid={`nutrient-benefit-${b.slug}`}>
                 <BenefitIcon icon={b.icon} className="h-3 w-3" />
                 {b.name}
               </button>
@@ -848,8 +898,8 @@ function NutrientDetailView({ slug, onBack, onHome, onPush }: DetailProps) {
 // ── Benefit detail ─────────────────────────────────────────────────────────────────
 function BenefitDetailView({ slug, onBack, onHome, onPush }: DetailProps) {
   const { data, isPending: isLoading } = useQuery<BenefitDetail>({ queryKey: ["/api/knowledge/benefits", slug] });
-  if (isLoading) return <DetailShell onBack={onBack} onHome={onHome} title="Loading…"><EmptyState message="" /></DetailShell>;
-  if (!data) return <DetailShell onBack={onBack} onHome={onHome} title="Not found"><EmptyState message="This benefit isn't in the library." /></DetailShell>;
+  if (isLoading) return <DetailShell onBack={onBack} onHome={onHome} title={<Skeleton className="h-6 w-40" />}><HubLoading /></DetailShell>;
+  if (!data) return <DetailShell onBack={onBack} onHome={onHome} title="Not found"><EmptyState variant="unavailable" size="compact" icon={Sparkles} title="This benefit isn't in the library." /></DetailShell>;
 
   const { benefit, foods } = data;
   return (
@@ -862,7 +912,7 @@ function BenefitDetailView({ slug, onBack, onHome, onPush }: DetailProps) {
           </ul>
         </FoodSection>
       ) : (
-        <EmptyState message="No foods linked yet." />
+        <EmptyState variant="empty" size="compact" icon={Sparkles} title="No foods linked yet." />
       )}
     </DetailShell>
   );
@@ -874,7 +924,10 @@ interface DetailProps { slug: string; onBack: () => void; onHome: () => void; on
 function DetailShell({
   title, subtitle, emoji, icon, onBack, onHome, children,
 }: {
-  title: string; subtitle?: string; emoji?: string; icon?: React.ReactNode;
+  // UINORTH1 — widened string → ReactNode (a safe widening: string is a ReactNode)
+  // so a loading detail can show a Skeleton title (UIA §12 "shape before spin")
+  // instead of the literal "Loading…" text §12 retires.
+  title: React.ReactNode; subtitle?: string; emoji?: string; icon?: React.ReactNode;
   onBack: () => void; onHome: () => void; children: React.ReactNode;
 }) {
   return (
@@ -955,11 +1008,14 @@ function SectionBlock({ title, icon: Icon, children }: { title: string; icon: Lu
   );
 }
 
-function EmptyState({ message }: { message: string }) {
+// PX1-W4.8: the private `EmptyState` that lived here — and doubled as the hub's
+// LOADING state, so waiting and having-nothing rendered identically — is retired.
+// Absence is the canonical `ui/empty-state` owner's; waiting is `Skeleton`'s.
+function HubLoading() {
   return (
-    <div className="px-5 py-10 text-center">
-      <Sparkles className="h-5 w-5 mx-auto text-muted-foreground/30 mb-2" />
-      {message && <p className="text-sm text-muted-foreground/50">{message}</p>}
+    <div className="px-5 py-6 space-y-2" aria-hidden="true">
+      <Skeleton className="h-5 w-full" />
+      <Skeleton className="h-5 w-3/4" />
     </div>
   );
 }

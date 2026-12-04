@@ -10,10 +10,10 @@ import {
 } from "@/components/ui/dropdown-menu";
 import {
   LayoutDashboard, CalendarDays, ShoppingCart,
-  LogOut, ShieldCheck, Star,
-  Sliders, Search, ChevronLeft, ChevronRight,
-  Microscope, BookOpen, Heart, ChefHat,
-  User, BarChart3,
+  LogOut, ShieldCheck,
+  Search, ChevronLeft, ChevronRight,
+  BookOpen, ChefHat, UtensilsCrossed,
+  User, Users, Home, Trees,
 } from "lucide-react";
 import { api } from "@shared/routes";
 import thaAppleSrc from "@/assets/icons/tha-apple.png";
@@ -32,97 +32,182 @@ function PantryIcon({ className }: { className?: string }) {
   );
 }
 
-const NAV_ITEMS_MAIN = [
-  { href: "/planner", label: "Planner", icon: CalendarDays },
-  { href: "/plant-diversity", label: "Nutrition", icon: BarChart3 },
-  { href: "/cookbook", label: "Cookbook", icon: ChefHat },
-  { href: "/pantry", label: "Pantry", icon: PantryIcon },
-  { href: "/analyser", label: "Analyser", icon: Microscope },
-  { href: "/shopping-workspace", label: "Shopping", icon: ShoppingCart },
-  { href: "/my-diary", label: "Diary", icon: BookOpen },
-];
-
-// Mobile bottom nav — Shopping accessed via basket icon in header; Dashboard via THA logo.
-// hasWorkspace: true → repeat-tap on active page opens that page's workspace drawer
-const MOBILE_BOTTOM_ITEMS = [
+// UX1 — Canonical navigation. ONE ordered list is the single source of truth for
+// every navigation surface (the canonical BottomNav on all screen sizes, and the
+// retired-but-retained DesktopSidebar kept dormant for safe rollback).
+// hasWorkspace: true → repeat-tap on the active page opens that page's workspace drawer.
+//
+// NORTH1 (2026-07-17) exported it. Home's North Star shows four of the house's rooms as
+// doors on the counter, which makes Home a navigation surface — and "ONE ordered list is
+// the single source of truth for EVERY navigation surface" is this comment's own rule. A
+// second list on Home would have been a second owner of every room's href, label and
+// glyph, so Home reads its doors from here (`roomsByHref`) and owns only their
+// descriptions. Consumers may read this list; nothing may reorder or fork it.
+export const NAV_ITEMS = [
+  { href: "/", label: "Home", icon: Home, hasWorkspace: false },
   { href: "/planner", label: "Planner", icon: CalendarDays, hasWorkspace: true },
-  { href: "/plant-diversity", label: "Nutrition", icon: BarChart3, hasWorkspace: true },
   { href: "/cookbook", label: "Cookbook", icon: ChefHat, hasWorkspace: true },
+  { href: "/shopping-workspace", label: "Shopping", icon: ShoppingCart, hasWorkspace: false },
   { href: "/pantry", label: "Pantry", icon: PantryIcon, hasWorkspace: true },
-  { href: "/analyser", label: "Analyser", icon: Microscope, hasWorkspace: true },
-  { href: "/my-diary", label: "Diary", icon: BookOpen, hasWorkspace: true },
+  // FOODUI1 (2026-10-29) — Nutrition and Analyser merged into one destination:
+  // the household's own food history plus looking up and comparing any food,
+  // fresh or packaged, behind one door instead of two. The route stays
+  // /nutrition (unchanged hrefs, no redirect needed); the label and icon are
+  // what changed. Analyser's own full page is still reachable at /analyser —
+  // this is a first merge pass, not a deletion of that page.
+  { href: "/food", label: "Food", icon: UtensilsCrossed, hasWorkspace: true },
+  { href: "/diary", label: "Diary", icon: BookOpen, hasWorkspace: true },
+  // COMM2 (2026-07-19) — the Orchard. ONE entry, deliberately: the Orchard
+  // overview, Neighbourhoods, the Village and the High Street are the experience
+  // INSIDE this room, not four destinations. Adding them as separate nav entries
+  // would fork this list into four owners of one place, and would admit three
+  // rooms to the map (Experience Blueprint § 5.1) where the governance admitted one.
+  // `hasWorkspace: false` — the Orchard has no workspace drawer; there is no
+  // bulk work to do in it, and there is deliberately nothing to compose.
+  { href: "/orchard", label: "Orchard", icon: Trees, hasWorkspace: false },
+  // EXP1 (2026-07-20) — the North Star names Household a room of the house, and
+  // the header's top-right utility cluster is retired: global actions belong to
+  // the navigation, not floating above the environment. Household is the family
+  // record (the former profile door); Admin is the study off the hall, shown
+  // only to the people who hold its key — the same `role === "admin"` fact the
+  // retired profile menu read. Display only: `server/lib/access.ts` remains the
+  // sole authorisation authority, exactly as before.
+  { href: "/profile", label: "Household", icon: Users, hasWorkspace: false },
+  { href: "/admin", label: "Admin", icon: ShieldCheck, hasWorkspace: false, adminOnly: true },
 ];
 
-const REALM_STYLES: Record<string, { active: string; hover: string; inactive: string; mobileActive: string; mobileInactive: string }> = {
+export type NavItem = (typeof NAV_ITEMS)[number];
+
+/**
+ * The canonical entries for the given hrefs, in the order asked for.
+ *
+ * Home's doors are a chosen SUBSET in a chosen order, and the choice is Home's to make —
+ * but the href, the label and the glyph of each room stay this file's. Throws on an
+ * unknown href rather than rendering a door to nowhere: a typo is a broken room, and it
+ * should fail where it is written, not in front of a household.
+ */
+export function roomsByHref(hrefs: readonly string[]): NavItem[] {
+  return hrefs.map((href) => {
+    const item = NAV_ITEMS.find((i) => i.href === href);
+    if (!item) throw new Error(`roomsByHref: no canonical nav item for "${href}"`);
+    return item;
+  });
+}
+
+/* ── Realm styling ────────────────────────────────────────────────────────────
+ *
+ * UX_NAV1 (2026-07-19) — `mobileActive` / `mobileInactive` are GONE, replaced by
+ * `hue`: the one number both of those strings were always built out of.
+ *
+ * They were the nine filled pills the shelf no longer draws. Every room carried
+ * a fill — including the eight you were not in — so navigation read as nine
+ * coloured buttons rather than one piece of furniture. The lit room is now shown
+ * by light (`.nav-shelf-item--lit`, index.css), which needs the hue and nothing
+ * else. NO REALM CHANGED HUE: each `hue` below is read straight off the fills it
+ * replaces, so wayfinding (UIA § 6) means exactly what it meant before and is
+ * only quieter. Realm tint still carries no status and no emphasis.
+ *
+ * `active` / `hover` / `inactive` are UNTOUCHED. They belong to `SidebarNavItem`
+ * and the `DesktopSidebar` that UX1 retired — dormant, mounted nowhere, kept for
+ * safe rollback. They hard-code these same hues a third time, which is a
+ * pre-existing duplication that dies with the sidebar; UX_NAV1 neither fixes it
+ * (the sidebar is out of a visual-refinement brief's scope) nor adds to it.
+ */
+const REALM_STYLES: Record<string, { active: string; hover: string; inactive: string; hue: number }> = {
+  "/": {
+    // orchard/apple green — the calm brand-green home anchor
+    active:         "bg-[hsl(132,24%,88%)] text-[hsl(132,36%,20%)] dark:bg-[hsl(132,15%,17%)] dark:text-[hsl(132,26%,70%)]",
+    hover:          "hover:bg-[hsl(132,18%,92%)] hover:text-[hsl(132,30%,26%)] dark:hover:bg-[hsl(132,10%,14%)] dark:hover:text-[hsl(132,20%,58%)]",
+    inactive:       "bg-[hsl(132,10%,94%)] text-[hsl(132,20%,40%)] dark:bg-[hsl(132,8%,12%)] dark:text-[hsl(132,12%,46%)]",
+    hue:            132,
+  },
   "/dashboard": {
     active:         "bg-[hsl(42,45%,88%)] text-[hsl(42,58%,20%)] dark:bg-[hsl(42,22%,17%)] dark:text-[hsl(42,48%,72%)]",
     hover:          "hover:bg-[hsl(42,38%,93%)] hover:text-[hsl(42,52%,28%)] dark:hover:bg-[hsl(42,14%,14%)] dark:hover:text-[hsl(42,38%,60%)]",
     inactive:       "bg-[hsl(42,26%,94%)] text-[hsl(42,32%,44%)] dark:bg-[hsl(42,12%,12%)] dark:text-[hsl(42,20%,46%)]",
-    mobileActive:   "bg-[hsl(42,45%,86%)] text-[hsl(42,58%,20%)] dark:bg-[hsl(42,22%,19%)] dark:text-[hsl(42,48%,72%)]",
-    mobileInactive: "bg-[hsl(42,28%,92%)] text-[hsl(42,28%,44%)] dark:bg-[hsl(42,12%,14%)] dark:text-[hsl(42,16%,44%)]",
+    hue:            42,
   },
-  "/plant-diversity": {
+  "/food": {
     active:         "bg-[hsl(145,22%,88%)] text-[hsl(145,36%,20%)] dark:bg-[hsl(145,14%,17%)] dark:text-[hsl(145,26%,70%)]",
     hover:          "hover:bg-[hsl(145,16%,92%)] hover:text-[hsl(145,30%,26%)] dark:hover:bg-[hsl(145,10%,14%)] dark:hover:text-[hsl(145,20%,58%)]",
     inactive:       "bg-[hsl(145,10%,94%)] text-[hsl(145,20%,42%)] dark:bg-[hsl(145,8%,12%)] dark:text-[hsl(145,12%,46%)]",
-    mobileActive:   "bg-[hsl(145,22%,86%)] text-[hsl(145,36%,20%)] dark:bg-[hsl(145,14%,19%)] dark:text-[hsl(145,26%,70%)]",
-    mobileInactive: "bg-[hsl(145,12%,92%)] text-[hsl(145,16%,44%)] dark:bg-[hsl(145,8%,14%)] dark:text-[hsl(145,10%,44%)]",
+    hue:            145,
   },
   "/cookbook": {
     // wheat amber - warm baked honey tones
     active:         "bg-[hsl(38,50%,87%)] text-[hsl(38,65%,20%)] dark:bg-[hsl(38,28%,17%)] dark:text-[hsl(38,55%,78%)]",
     hover:          "hover:bg-[hsl(38,42%,92%)] hover:text-[hsl(38,58%,27%)] dark:hover:bg-[hsl(38,22%,14%)] dark:hover:text-[hsl(38,45%,65%)]",
     inactive:       "bg-[hsl(38,28%,94%)] text-[hsl(38,40%,40%)] dark:bg-[hsl(38,15%,12%)] dark:text-[hsl(38,28%,52%)]",
-    mobileActive:   "bg-[hsl(38,50%,85%)] text-[hsl(38,65%,20%)] dark:bg-[hsl(38,28%,19%)] dark:text-[hsl(38,55%,78%)]",
-    mobileInactive: "bg-[hsl(38,30%,92%)] text-[hsl(38,38%,40%)] dark:bg-[hsl(38,16%,14%)] dark:text-[hsl(38,24%,50%)]",
+    hue:            38,
   },
   "/planner": {
     // teal-green - cooler, clearer separation from pantry
     active:         "bg-[hsl(172,26%,87%)] text-[hsl(172,38%,18%)] dark:bg-[hsl(172,16%,17%)] dark:text-[hsl(172,30%,72%)]",
     hover:          "hover:bg-[hsl(172,20%,92%)] hover:text-[hsl(172,32%,26%)] dark:hover:bg-[hsl(172,12%,14%)] dark:hover:text-[hsl(172,24%,60%)]",
     inactive:       "bg-[hsl(172,14%,94%)] text-[hsl(172,22%,42%)] dark:bg-[hsl(172,8%,12%)] dark:text-[hsl(172,14%,48%)]",
-    mobileActive:   "bg-[hsl(172,26%,85%)] text-[hsl(172,38%,18%)] dark:bg-[hsl(172,16%,19%)] dark:text-[hsl(172,30%,72%)]",
-    mobileInactive: "bg-[hsl(172,16%,92%)] text-[hsl(172,20%,44%)] dark:bg-[hsl(172,8%,14%)] dark:text-[hsl(172,12%,46%)]",
+    hue:            172,
   },
   "/pantry": {
     // orchard green - warm mid-green, grounded home-storage
     active:         "bg-[hsl(115,22%,88%)] text-[hsl(115,30%,22%)] dark:bg-[hsl(115,15%,17%)] dark:text-[hsl(115,26%,70%)]",
     hover:          "hover:bg-[hsl(115,16%,92%)] hover:text-[hsl(115,26%,28%)] dark:hover:bg-[hsl(115,10%,14%)] dark:hover:text-[hsl(115,20%,58%)]",
     inactive:       "bg-[hsl(115,10%,94%)] text-[hsl(115,20%,40%)] dark:bg-[hsl(115,8%,12%)] dark:text-[hsl(115,14%,46%)]",
-    mobileActive:   "bg-[hsl(115,22%,86%)] text-[hsl(115,30%,22%)] dark:bg-[hsl(115,15%,19%)] dark:text-[hsl(115,26%,70%)]",
-    mobileInactive: "bg-[hsl(115,12%,92%)] text-[hsl(115,18%,42%)] dark:bg-[hsl(115,8%,14%)] dark:text-[hsl(115,12%,44%)]",
+    // EXPADOPT1 — 115 → 118, corrected TO `index.css`'s `[data-realm="pantry"]`,
+    // which is the canonical owner of a realm's hue (UIA § 16). This shelf lit
+    // the Pantry at 115 while the room's own header titled it at 118: one room,
+    // two colours, which EXPGOV1 § C2 measured as the first arrival of the drift
+    // a second colour authority always produces. The token was not moved to meet
+    // the nav; the nav was moved to meet the token.
+    hue:            118,
   },
   "/analyser": {
     // warm olive - shifted toward golden-olive for clear separation from pantry
     active:         "bg-[hsl(74,22%,89%)] text-[hsl(74,32%,18%)] dark:bg-[hsl(74,12%,18%)] dark:text-[hsl(74,25%,70%)]",
     hover:          "hover:bg-[hsl(74,16%,93%)] hover:text-[hsl(74,26%,26%)] dark:hover:bg-[hsl(74,8%,15%)] dark:hover:text-[hsl(74,18%,58%)]",
     inactive:       "bg-[hsl(74,10%,94%)] text-[hsl(74,18%,44%)] dark:bg-[hsl(74,6%,12%)] dark:text-[hsl(74,10%,44%)]",
-    mobileActive:   "bg-[hsl(74,22%,87%)] text-[hsl(74,32%,18%)] dark:bg-[hsl(74,12%,20%)] dark:text-[hsl(74,25%,70%)]",
-    mobileInactive: "bg-[hsl(74,12%,92%)] text-[hsl(74,14%,44%)] dark:bg-[hsl(74,6%,14%)] dark:text-[hsl(74,10%,42%)]",
+    hue:            74,
   },
-  "/my-diary": {
+  "/diary": {
     // apple blossom rose - warm muted berry, reflective and gentle
     active:         "bg-[hsl(348,35%,89%)] text-[hsl(348,45%,24%)] dark:bg-[hsl(348,22%,18%)] dark:text-[hsl(348,35%,72%)]",
     hover:          "hover:bg-[hsl(348,26%,93%)] hover:text-[hsl(348,38%,30%)] dark:hover:bg-[hsl(348,16%,15%)] dark:hover:text-[hsl(348,28%,60%)]",
     inactive:       "bg-[hsl(348,16%,94%)] text-[hsl(348,28%,44%)] dark:bg-[hsl(348,10%,12%)] dark:text-[hsl(348,18%,48%)]",
-    mobileActive:   "bg-[hsl(348,35%,87%)] text-[hsl(348,45%,24%)] dark:bg-[hsl(348,22%,20%)] dark:text-[hsl(348,35%,72%)]",
-    mobileInactive: "bg-[hsl(348,18%,92%)] text-[hsl(348,24%,46%)] dark:bg-[hsl(348,10%,14%)] dark:text-[hsl(348,14%,44%)]",
+    hue:            348,
   },
   "/shopping-workspace": {
     // market teal - fresh, operational, in-store feel
     active:         "bg-[hsl(190,30%,88%)] text-[hsl(190,42%,20%)] dark:bg-[hsl(190,18%,17%)] dark:text-[hsl(190,32%,72%)]",
     hover:          "hover:bg-[hsl(190,22%,92%)] hover:text-[hsl(190,34%,28%)] dark:hover:bg-[hsl(190,12%,14%)] dark:hover:text-[hsl(190,22%,60%)]",
     inactive:       "bg-[hsl(190,12%,94%)] text-[hsl(190,22%,42%)] dark:bg-[hsl(190,8%,12%)] dark:text-[hsl(190,14%,48%)]",
-    mobileActive:   "bg-[hsl(190,30%,86%)] text-[hsl(190,42%,20%)] dark:bg-[hsl(190,18%,19%)] dark:text-[hsl(190,32%,72%)]",
-    mobileInactive: "bg-[hsl(190,16%,92%)] text-[hsl(190,18%,44%)] dark:bg-[hsl(190,8%,14%)] dark:text-[hsl(190,12%,46%)]",
+    hue:            190,
   },
-  "/shopping-list": {
-    // soft sage - light, quick-capture feel
-    active:         "bg-[hsl(95,22%,88%)] text-[hsl(95,32%,22%)] dark:bg-[hsl(95,14%,17%)] dark:text-[hsl(95,26%,70%)]",
-    hover:          "hover:bg-[hsl(95,16%,92%)] hover:text-[hsl(95,26%,28%)] dark:hover:bg-[hsl(95,10%,14%)] dark:hover:text-[hsl(95,18%,58%)]",
-    inactive:       "bg-[hsl(95,10%,94%)] text-[hsl(95,20%,42%)] dark:bg-[hsl(95,6%,12%)] dark:text-[hsl(95,12%,46%)]",
-    mobileActive:   "bg-[hsl(95,22%,86%)] text-[hsl(95,32%,22%)] dark:bg-[hsl(95,14%,19%)] dark:text-[hsl(95,26%,70%)]",
-    mobileInactive: "bg-[hsl(95,12%,92%)] text-[hsl(95,16%,44%)] dark:bg-[hsl(95,6%,14%)] dark:text-[hsl(95,10%,44%)]",
+  "/orchard": {
+    // COMM2 — warm terracotta; the brick and clay of a settled village, not a
+    // tenth green. The house already spends four hues on green (home 132, pantry
+    // 115, nutrition 145, analyser 74), and a fifth would make the Orchard
+    // unreadable as wayfinding at exactly the moment it is meant to say
+    // "somewhere else". Hue 20 sits clear of cookbook's wheat (38) and diary's
+    // rose (348). Realm tint is wayfinding only (UIA § 6) — this colour carries
+    // no status, no emphasis, and appears nowhere inside the room's content.
+    active:         "bg-[hsl(20,34%,89%)] text-[hsl(20,44%,22%)] dark:bg-[hsl(20,20%,18%)] dark:text-[hsl(20,32%,72%)]",
+    hover:          "hover:bg-[hsl(20,26%,93%)] hover:text-[hsl(20,38%,28%)] dark:hover:bg-[hsl(20,14%,15%)] dark:hover:text-[hsl(20,24%,60%)]",
+    inactive:       "bg-[hsl(20,14%,94%)] text-[hsl(20,24%,42%)] dark:bg-[hsl(20,9%,12%)] dark:text-[hsl(20,14%,47%)]",
+    hue:            20,
+  },
+  "/profile": {
+    // EXP1 — Household: warm oak, the family record's own material. Sits clear
+    // of cookbook's wheat (38) and orchard's terracotta (20). Wayfinding only.
+    active:         "bg-[hsl(30,32%,88%)] text-[hsl(30,44%,22%)] dark:bg-[hsl(30,18%,17%)] dark:text-[hsl(30,32%,72%)]",
+    hover:          "hover:bg-[hsl(30,24%,92%)] hover:text-[hsl(30,38%,28%)] dark:hover:bg-[hsl(30,14%,14%)] dark:hover:text-[hsl(30,24%,60%)]",
+    inactive:       "bg-[hsl(30,14%,94%)] text-[hsl(30,24%,42%)] dark:bg-[hsl(30,9%,12%)] dark:text-[hsl(30,14%,47%)]",
+    hue:            30,
+  },
+  "/admin": {
+    // EXP1 — Admin: cool slate, the one working door that is not a family room.
+    active:         "bg-[hsl(220,16%,88%)] text-[hsl(220,26%,24%)] dark:bg-[hsl(220,12%,18%)] dark:text-[hsl(220,20%,72%)]",
+    hover:          "hover:bg-[hsl(220,12%,92%)] hover:text-[hsl(220,22%,30%)] dark:hover:bg-[hsl(220,10%,15%)] dark:hover:text-[hsl(220,16%,60%)]",
+    inactive:       "bg-[hsl(220,8%,94%)] text-[hsl(220,16%,44%)] dark:bg-[hsl(220,6%,12%)] dark:text-[hsl(220,10%,48%)]",
+    hue:            220,
   },
 };
 
@@ -245,22 +330,32 @@ function SidebarBody({
     <div className="flex flex-col flex-1 min-h-0 py-3">
       {/* Main nav */}
       <nav className="flex flex-col gap-0.5 px-2 flex-1 overflow-y-auto">
-        {NAV_ITEMS_MAIN.map((item) => (
+        {NAV_ITEMS.map((item) => (
           <SidebarNavItem
             key={item.href}
             href={item.href}
             label={item.label}
             icon={item.icon}
             isCollapsed={isCollapsed}
-            isActive={location === item.href.split("?")[0] || (item.href === "/my-diary" && location === "/diary")}
+            isActive={isNavItemActive(item.href.split("?")[0], location)}
             onClick={onClose}
           />
         ))}
 
       </nav>
 
-      {/* Bottom section: logout */}
+      {/* Bottom section: Admin (admins only) + logout */}
       <div className="px-2 pt-2 border-t border-border flex flex-col gap-0.5">
+        {isAdmin && (
+          <SidebarNavItem
+            href="/admin"
+            label="Admin"
+            icon={ShieldCheck}
+            isCollapsed={isCollapsed}
+            isActive={location.startsWith("/admin")}
+            onClick={onClose}
+          />
+        )}
         {isCollapsed ? (
           <Tooltip>
             <TooltipTrigger asChild>{logoutBtn}</TooltipTrigger>
@@ -346,223 +441,25 @@ function AppleMenu({ location, isAdmin }: { location: string; isAdmin: boolean }
             Profile
           </Link>
         </DropdownMenuItem>
-        <DropdownMenuItem asChild>
-          <Link href="/partners" className="flex items-center gap-2 cursor-pointer" data-testid="apple-menu-partners">
-            <Heart className="h-4 w-4" />
-            Partners
-          </Link>
-        </DropdownMenuItem>
+        {/* PROD2: the "Partners" entry was withdrawn. Every one of the 12
+            partners in client/src/data/partners.ts is invented, with an
+            example.com URL, shipped behind a real affiliate-disclosure notice —
+            so THA was recommending health and nutrition practitioners that do
+            not exist. The page and its data are kept for a real partner
+            programme; the doors are closed until the partners are real. */}
         {isAdmin && (
           <>
             <DropdownMenuSeparator />
             <DropdownMenuItem asChild>
-              <Link href="/admin/users" className="flex items-center gap-2 cursor-pointer" data-testid="apple-menu-admin-users">
+              <Link href="/admin" className="flex items-center gap-2 cursor-pointer" data-testid="apple-menu-admin">
                 <ShieldCheck className="h-4 w-4" />
-                Users
-              </Link>
-            </DropdownMenuItem>
-            <DropdownMenuItem asChild>
-              <Link href="/admin/ingredient-products" className="flex items-center gap-2 cursor-pointer" data-testid="apple-menu-admin-picks">
-                <Star className="h-4 w-4" />
-                Picks
-              </Link>
-            </DropdownMenuItem>
-            <DropdownMenuItem asChild>
-              <Link href="/admin/recipe-sources" className="flex items-center gap-2 cursor-pointer" data-testid="apple-menu-admin-sources">
-                <Sliders className="h-4 w-4" />
-                Recipe Sources
+                Admin
               </Link>
             </DropdownMenuItem>
           </>
         )}
       </DropdownMenuContent>
     </DropdownMenu>
-  );
-}
-
-/* ── TopBar - logo only on desktop, hamburger + logo + search on mobile ── */
-export function TopBar() {
-  const [location] = useLocation();
-  const { user } = useUser();
-  const [mobileSearchOpen, setMobileSearchOpen] = useState(false);
-  const [searchOpen, setSearchOpen] = useState(false);
-  const [searchValue, setSearchValue] = useState("");
-  const [, navigate] = useLocation();
-  const { data: shoppingListItems = [] } = useQuery<any[]>({
-    queryKey: [api.shoppingList.list.path],
-    enabled: !!user,
-  });
-  const itemCount = shoppingListItems.length;
-  const isAdmin = (user as any)?.role === "admin";
-
-  if (!user) return null;
-
-  const handleMobileSearch = () => {
-    if (searchValue.trim()) {
-      navigate(`/cookbook?q=${encodeURIComponent(searchValue.trim())}`);
-      setMobileSearchOpen(false);
-      setSearchValue("");
-    }
-  };
-
-  return (
-    <div className="sticky top-0 z-50 shrink-0" data-testid="top-nav-bar">
-      <header className="w-full bg-card/60 backdrop-blur-md border-b border-border py-0.5">
-
-        {/* Desktop: [Dashboard, Search, Diary] | logo (center) | [Basket, Partners, Profile] */}
-        <div className="hidden md:grid items-center px-4" style={{ gridTemplateColumns: "1fr auto 1fr" }}>
-          {/* Left: Dashboard + Search + List */}
-          <div className="flex items-center gap-1">
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <Link
-                  href="/dashboard"
-                  className={`flex items-center justify-center h-10 w-10 rounded-lg transition-colors ${location === "/dashboard" ? "bg-[hsl(42,45%,88%)] text-[hsl(42,58%,20%)] dark:bg-[hsl(42,22%,17%)] dark:text-[hsl(42,48%,72%)]" : "text-muted-foreground hover:bg-accent/60 hover:text-foreground"}`}
-                  aria-label="Dashboard"
-                  data-testid="button-topbar-dashboard"
-                >
-                  <LayoutDashboard className="h-5 w-5" />
-                </Link>
-              </TooltipTrigger>
-              <TooltipContent>Dashboard</TooltipContent>
-            </Tooltip>
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <button
-                  className="flex items-center justify-center h-10 w-10 rounded-lg hover:bg-accent/60 text-muted-foreground hover:text-foreground transition-colors"
-                  onClick={() => setSearchOpen(true)}
-                  aria-label="Search"
-                  data-testid="button-topbar-search"
-                >
-                  <Search className="h-5 w-5" />
-                </button>
-              </TooltipTrigger>
-              <TooltipContent>Search</TooltipContent>
-            </Tooltip>
-          </div>
-
-          {/* Center: logo */}
-          <Link href="/dashboard" data-testid="link-logo" className="flex items-center justify-center">
-            <img
-              src="/logo-long.png"
-              alt="The Healthy Apples"
-              className="h-auto max-h-[88px] w-auto max-w-[700px]"
-            />
-          </Link>
-
-          {/* Right: Basket + Apple menu */}
-          <div className="flex items-center gap-1 justify-end">
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <Link
-                  href="/shopping-workspace"
-                  className={`relative flex items-center justify-center h-10 w-10 rounded-lg transition-colors ${location === "/shopping-workspace" || location === "/basket" || location === "/analyse-basket" ? "bg-[hsl(190,30%,86%)] text-[hsl(190,42%,20%)] dark:bg-[hsl(190,18%,17%)] dark:text-[hsl(190,32%,72%)]" : "text-[hsl(190,38%,44%)] hover:bg-[hsl(190,22%,92%)] hover:text-[hsl(190,42%,28%)] dark:text-[hsl(190,28%,58%)] dark:hover:bg-[hsl(190,12%,18%)] dark:hover:text-[hsl(190,28%,68%)]"}`}
-                  aria-label="Shopping"
-                  data-testid="button-topbar-basket"
-                >
-                  <ShoppingCart className="h-5 w-5" />
-                  {itemCount > 0 && (
-                    <span className="absolute top-1 right-1 bg-primary text-primary-foreground text-[10px] font-semibold rounded-full min-w-[15px] h-[15px] flex items-center justify-center px-0.5 leading-none pointer-events-none">
-                      {itemCount > 99 ? "99+" : itemCount}
-                    </span>
-                  )}
-                </Link>
-              </TooltipTrigger>
-              <TooltipContent>Shopping{itemCount > 0 ? ` (${itemCount})` : ""}</TooltipContent>
-            </Tooltip>
-            <AppleMenu location={location} isAdmin={isAdmin} data-testid="button-topbar-apple-menu" />
-          </div>
-        </div>
-
-        {/* Mobile: [Dashboard, Search] | logo | [Basket, Profile] */}
-        <div className="md:hidden flex items-center justify-between px-1 h-14">
-
-          {/* Left: Dashboard + Search + List */}
-          <div className="flex items-center">
-            <Link
-              href="/dashboard"
-              className={`flex items-center justify-center h-11 w-11 rounded-lg transition-colors ${location === "/dashboard" ? "text-[hsl(42,58%,20%)] dark:text-[hsl(42,48%,72%)]" : "text-muted-foreground hover:bg-accent/60 hover:text-foreground"}`}
-              aria-label="Dashboard"
-              data-testid="button-topbar-dashboard"
-            >
-              <LayoutDashboard className="h-5 w-5" />
-            </Link>
-            <button
-              className="flex items-center justify-center h-11 w-11 rounded-lg hover:bg-accent/60 text-muted-foreground transition-colors"
-              onClick={() => setMobileSearchOpen((v) => !v)}
-              aria-label="Search"
-              data-testid="button-mobile-search"
-            >
-              <Search className="h-5 w-5" />
-            </button>
-          </div>
-
-          {/* Center: logo */}
-          <Link href="/dashboard" data-testid="link-logo-mobile" className="flex items-center">
-            <img
-              src="/logo-long.png"
-              alt="The Healthy Apples"
-              className="h-auto max-h-[44px] w-auto max-w-[160px]"
-            />
-          </Link>
-
-          {/* Right: Basket + Apple menu */}
-          <div className="flex items-center">
-            <Link
-              href="/shopping-workspace"
-              className={`relative flex items-center justify-center h-11 w-11 rounded-lg transition-colors ${location === "/shopping-workspace" || location === "/basket" || location === "/analyse-basket" ? "text-[hsl(190,42%,20%)] dark:text-[hsl(190,32%,72%)]" : "text-[hsl(190,38%,44%)] hover:bg-[hsl(190,22%,92%)] dark:text-[hsl(190,28%,58%)] dark:hover:bg-[hsl(190,12%,18%)]"}`}
-              aria-label="Shopping"
-              data-testid="button-topbar-basket"
-            >
-              <ShoppingCart className="h-5 w-5" />
-              {itemCount > 0 && (
-                <span className="absolute top-1.5 right-1.5 bg-primary text-primary-foreground text-[10px] font-semibold rounded-full min-w-[15px] h-[15px] flex items-center justify-center px-0.5 leading-none pointer-events-none">
-                  {itemCount > 99 ? "99+" : itemCount}
-                </span>
-              )}
-            </Link>
-            <AppleMenu location={location} isAdmin={isAdmin} />
-          </div>
-
-        </div>
-      </header>
-
-      <SearchModal open={searchOpen} onClose={() => setSearchOpen(false)} />
-
-      {/* Mobile search panel */}
-      {mobileSearchOpen && (
-        <div className="md:hidden bg-card/90 backdrop-blur-md border-b border-border px-3 py-2 flex items-center gap-2">
-          <div className="relative flex-1">
-            <input
-              type="text"
-              placeholder="Search meals…"
-              value={searchValue}
-              onChange={(e) => setSearchValue(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") handleMobileSearch();
-                if (e.key === "Escape") setMobileSearchOpen(false);
-              }}
-              autoFocus
-              className="w-full h-9 pl-3 pr-8 rounded-lg border border-border bg-background text-sm placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-primary/30"
-              data-testid="input-search"
-            />
-            <button
-              onClick={handleMobileSearch}
-              className="absolute right-2 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground transition-colors"
-              aria-label="Search"
-            >
-              <Search className="h-4 w-4" />
-            </button>
-          </div>
-          <button
-            className="text-muted-foreground hover:text-foreground text-sm shrink-0 px-1"
-            onClick={() => setMobileSearchOpen(false)}
-          >
-            Cancel
-          </button>
-        </div>
-      )}
-    </div>
   );
 }
 
@@ -575,7 +472,14 @@ export function BrandBanner() {
       className="hidden md:flex items-center shrink-0 realm-header-bg border-b realm-header-border h-11 px-4"
       data-testid="brand-banner"
     >
-      <Link href="/dashboard" aria-label="Dashboard" className="flex items-center">
+      {/* HOUSE2: aligned with the two canonical logos in `workspace-header.tsx:249,387`,
+          which both target `/`. Stated honestly: this component is **exported but
+          mounted nowhere** (verified — `BrandBanner` has no reference in the repo outside
+          this definition), so the change has no runtime effect today. It is corrected
+          rather than left wrong so the component is right if it is ever mounted.
+          Consequently this was NOT the live mechanism behind `fnd-home-dashboard-rivalry`,
+          as had been supposed — see the HOUSE2 report. */}
+      <Link href="/" aria-label="Home" className="flex items-center">
         <img
           src="/logo-long.png"
           alt="The Healthy Apples"
@@ -610,7 +514,7 @@ export function DesktopSidebar() {
           style={{
             background:
               "linear-gradient(180deg, hsl(var(--accent)) 0%, hsl(var(--background)) 80%)",
-            opacity: "var(--orchard-sidebar-opacity, 0.40)",
+            opacity: "var(--sidebar-tint-opacity)",
           }}
         />
 
@@ -652,14 +556,40 @@ export function DesktopSidebar() {
   );
 }
 
-/* ── Mobile Nav Item — tap navigates; repeat-tap on active page opens workspace ── */
-function MobileNavItem({
+/* ── Canonical active-page aliases ──────────────────────────────────────────────
+ * Routes that render the same page as a canonical nav destination, so the nav
+ * pill stays clearly highlighted regardless of which alias the user is on. */
+const NAV_ACTIVE_ALIASES: Record<string, string[]> = {
+  "/cookbook": ["/cookbook/grid"],
+  "/planner": ["/weekly-planner"],
+  "/analyser": ["/products"],
+  // FOODUI1 follow-up (2026-10-30) — /food was /nutrition (itself previously
+  // /plant-diversity); both redirect at the router, but a bookmark or an
+  // in-flight navigation can briefly show the old path before it settles.
+  "/food": ["/nutrition", "/plant-diversity"],
+};
+
+function isNavItemActive(basePath: string, location: string): boolean {
+  if (location === basePath) return true;
+  // EXP1 — the Admin door lights for every admin subpage: /admin/* is one room.
+  if (basePath === "/admin" && location.startsWith("/admin/")) return true;
+  // FOODUI1 follow-up (2026-10-30) — a food's own detail page (/foods/:slug) is
+  // reached FROM Food (the lookup result's "View food details" link) and its
+  // own back-link returns there; it is the same door, not a separate one, so
+  // Food stays lit the same way /admin/* keeps Admin lit.
+  if (basePath === "/food" && location.startsWith("/foods/")) return true;
+  return NAV_ACTIVE_ALIASES[basePath]?.includes(location) ?? false;
+}
+
+/* ── Bottom Nav Item — tap navigates; repeat-tap on active page opens workspace ── */
+function BottomNavItem({
   href,
   label,
   icon: Icon,
   isActive,
   realm,
   hasWorkspace = false,
+  badge,
 }: {
   href: string;
   label: string;
@@ -667,6 +597,9 @@ function MobileNavItem({
   isActive: boolean;
   realm: (typeof REALM_STYLES)[string] | undefined;
   hasWorkspace?: boolean;
+  /** EXP1 — a live count a household must act on (the shopping list's), moved
+      here from the retired header basket. Absent everywhere else. */
+  badge?: number;
 }) {
   const [, navigate] = useLocation();
   const basePath = href.split("?")[0];
@@ -685,38 +618,109 @@ function MobileNavItem({
     <button
       type="button"
       onClick={handleClick}
-      className={`flex flex-col items-center gap-0.5 px-1.5 py-2 rounded-lg transition-colors min-w-[44px] min-h-[44px] justify-center select-none ${
+      aria-current={isActive ? "page" : undefined}
+      /* The hue the lit room is lit IN. Passed per item rather than inherited,
+         because nine rooms sit on the shelf at once and `[data-realm]` describes
+         only the one you are in. Inert on the eight unlit ones. */
+      style={{ "--nav-hue": realm?.hue ?? 132 } as React.CSSProperties}
+      className={`nav-shelf-item flex flex-col items-center gap-1 px-1.5 md:px-5 py-2 rounded-xl transition-colors duration-200 min-w-[44px] md:min-w-[64px] min-h-[44px] justify-center select-none ${
         isActive
-          ? realm ? realm.mobileActive : "bg-accent text-primary"
-          : realm ? realm.mobileInactive : "text-muted-foreground"
+          ? "nav-shelf-item--lit"
+          : "text-muted-foreground/80 hover:text-foreground/90"
       }`}
       data-testid={`mobile-nav-${label.toLowerCase().replace(/\s+/g, "-")}`}
     >
-      <Icon className={`h-5 w-5 ${isActive ? "stroke-[2.5]" : ""}`} />
-      <span className="text-[10px] font-medium leading-tight">{label}</span>
+      {/* One glyph size and ONE stroke weight, lit or not. The active glyph used
+          to jump to `stroke-[2.5]` while the rest sat at lucide's 2 and the
+          hand-drawn `PantryIcon` at 1.75 — three weights on one shelf, and a
+          thickening glyph as you walked between rooms. The room is now told by
+          light; the furniture does not change shape underneath it. */}
+      <span className="relative">
+        <Icon className="h-[18px] w-[18px] stroke-[1.75]" />
+        {typeof badge === "number" && badge > 0 && (
+          <span className="absolute -top-1.5 -right-2 bg-primary text-primary-foreground text-[9px] font-semibold rounded-full min-w-[14px] h-[14px] flex items-center justify-center px-0.5 leading-none pointer-events-none">
+            {badge > 99 ? "99+" : badge}
+          </span>
+        )}
+      </span>
+      <span className={`text-[10px] md:text-[11px] leading-tight tracking-[0.01em] ${isActive ? "font-medium" : "font-normal"}`}>
+        {label}
+      </span>
     </button>
   );
 }
 
-/* ── Mobile Bottom Nav ── */
-export function MobileNav() {
+/* ── Canonical Bottom Nav (UX1) — primary navigation on Desktop, Tablet & Mobile ── */
+export function BottomNav() {
   const [location] = useLocation();
   const { user } = useUser();
+
+  // EXP1 — the shopping list's count, moved from the retired header basket to
+  // the one Shopping door. A number a household must act on is not resting
+  // state; it keeps its `--primary` fill, in its room's own doorway.
+  const { data: shoppingListItems = [] } = useQuery<any[]>({
+    queryKey: [api.shoppingList.list.path],
+    enabled: !!user,
+  });
+  const shoppingCount = shoppingListItems.length;
+  const isAdmin = (user as any)?.role === "admin";
 
   if (!user) return null;
 
   return (
     <nav
-      className="md:hidden fixed bottom-0 left-0 right-0 z-50 bg-card/95 backdrop-blur-xl border-t border-border"
+      /* UX_NAV1 — the shelf, as ONE surface. `border-border/45` instead of the
+         full-weight rule: the header above already draws a hard realm-tinted
+         edge, and two hard rules bracketing the room made the content between
+         them feel boxed in. The shelf is the quieter of the two on purpose —
+         the header names the room you are in, the shelf only offers the others.
+
+         THE SHELF IS OPAQUE, and the translucency is deliberately retired.
+         `bg-card/95 backdrop-blur-xl` was frosted glass: the room's own content
+         scrolls under a fixed bar, so 5% of it read THROUGH the navigation as
+         ghost words — ingredient names inside the shelf. That was always true;
+         it was merely hidden, because the nine filled pills masked the middle of
+         the bar and the bleed only showed in the gaps. Removing the fills
+         exposed it end to end, which is the useful kind of regression: it showed
+         what the pills had been covering for.
+         Carrying it sheerer (`/85`) was tried first and made it worse. The fix
+         is not a better opacity — it is that a shelf is furniture, and furniture
+         is opaque. Frosted glass is also a technology signature rather than a
+         material one (Blueprint § 8 grounds a surface in material; § 1.5 asks
+         technology to disappear), so the blur goes with it: nothing is left
+         behind that needs blurring. */
+      className="fixed bottom-0 left-0 right-0 z-50 bg-card border-t border-border/45"
       style={{ paddingBottom: "env(safe-area-inset-bottom, 0px)" }}
       data-testid="mobile-bottom-nav"
+      aria-label="Primary"
     >
-      <div className="flex items-center justify-around px-1 py-1 max-w-lg mx-auto">
-        {MOBILE_BOTTOM_ITEMS.map((item) => {
-          const isActive = location === item.href.split("?")[0] || (item.href === "/my-diary" && location === "/diary");
-          const realm = REALM_STYLES[item.href.split("?")[0]];
+      {/* COMM2 — `overflow-x-auto` added when the Orchard made this list nine.
+          The arithmetic, so nobody re-derives it: nine items at the 44px
+          touch-target floor need 396px, and the narrowest supported viewport is
+          390px. The row overflowed by ~14px and CLIPPED — "Orchard" rendered as
+          "Orchar" and the Cookbook/Shopping labels collided.
+          Labels cannot fix this: `min-w-[44px]` is the binding constraint, not
+          the text. Shrinking that floor was the other way out and is refused —
+          the accessibility floors are one of the shell constants § 5.2 says may
+          never vary per domain, and a tenth room would break it again anyway.
+          Scrolling costs a small horizontal nudge on the narrowest phones only;
+          every other viewport is byte-identical, and no room is unreachable.
+          `md:overflow-visible` keeps desktop exactly as it was. */}
+      {/* UX_NAV1 — `py-1.5` and `md:gap-1` for calmer air around the rooms. The
+          desktop gap came DOWN (2 → 1) and that is not a typo: gaps were what
+          separated nine filled pills, and with the fills gone the same gap only
+          pulls one shelf apart again. Air now sits INSIDE each room's padding
+          (`md:px-5`) where it reads as spacing, not as a seam.
+          The 390px arithmetic COMM2 recorded below is untouched: `min-w-[44px]`
+          is unchanged, `px-1.5` is unchanged, and mobile adds no gap — so nine
+          rooms still need the same ~396px and still scroll, exactly as before. */}
+      <div className="flex items-center justify-around md:justify-center md:gap-1 px-1 py-1.5 max-w-lg md:max-w-3xl mx-auto overflow-x-auto md:overflow-visible [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+        {NAV_ITEMS.filter((item) => !(item as any).adminOnly || isAdmin).map((item) => {
+          const base = item.href.split("?")[0];
+          const isActive = isNavItemActive(base, location);
+          const realm = REALM_STYLES[base];
           return (
-            <MobileNavItem
+            <BottomNavItem
               key={item.href}
               href={item.href}
               label={item.label}
@@ -724,6 +728,7 @@ export function MobileNav() {
               isActive={isActive}
               realm={realm}
               hasWorkspace={!!(item as any).hasWorkspace}
+              badge={base === "/shopping-workspace" ? shoppingCount : undefined}
             />
           );
         })}

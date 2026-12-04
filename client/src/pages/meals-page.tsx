@@ -1,14 +1,35 @@
-import { useState, useEffect, useMemo, useRef, useCallback, Fragment } from "react";
-import thaAppleLogo from "@/assets/icons/tha-apple.png";
-import { useMeals } from "@/hooks/use-meals";
+import { useState, useEffect, useMemo, useRef, useCallback, useDeferredValue, Fragment } from "react";
+// CONV1 P6 (Phase 3) — the freezer consumes the one owner of household time
+// instead of hand-rolling a private clock (HT1). shared/ is importable by both
+// sides precisely so the rule has one implementation, not two.
+import {
+  DECLARED_DEFAULT_ZONE,
+  civilDaysBetween,
+  compareCivilDates,
+  householdToday,
+  parseCivilDate,
+} from "@shared/time/household-time";
+import { Skeleton } from "@/components/ui/skeleton";
+import { AppleStencil } from "@/components/icons/apple-stencil";
+import { useMeals, invalidateMealLibrary } from "@/hooks/use-meals";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Card, CardContent, CardHeader, CardTitle, CardFooter } from "@/components/ui/card";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger, DialogFooter } from "@/components/ui/dialog";
+import {
+  AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent,
+  AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
 import { Form, FormControl, FormField, FormItem, FormLabel, FormMessage } from "@/components/ui/form";
 import { Badge } from "@/components/ui/badge";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Trash2, Plus, X, Search, ChefHat, ImageOff, Flame, Beef, Wheat, Droplets, Activity, AlertTriangle, ArrowRight, Loader2, Sparkles, Cookie, Droplet, Leaf, Globe, Save, Download, Minus, ShoppingBasket, Check, Package, CalendarPlus, CalendarDays, Coffee, Sun, Moon, UtensilsCrossed, Snowflake, Microscope, Baby, PersonStanding, Wine, ExternalLink, Pencil, Camera, Mic, Share2, Zap, Layers, ScanLine, ListPlus, Info, ClipboardList, Image as ImageIcon, Wand2, ChevronDown, Users, UserPlus, Shield, Eye, EyeOff, Sliders, MoreVertical } from "lucide-react";
+// PROD1 — adopt the canonical state owners (PX1-W4.8 / PX1-W0). PX1 built these
+// and rolled them out to Home/Dashboard/Profile; the six bottom-nav rooms never
+// adopted them. They are adopted here as a PAIR: EmptyState alone would make the
+// "you have nothing" lie more confident on a failed load, not less.
+import { EmptyState } from "@/components/ui/empty-state";
+import { LoadError } from "@/components/ui/load-error";
 import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import { CreateMealModal, type ImportedRecipeDraft } from "@/components/create-meal-modal";
@@ -36,15 +57,25 @@ import { useToast } from "@/hooks/use-toast";
 import { useBasket } from "@/hooks/use-basket";
 import { useLocation, useSearch } from "wouter";
 import { MealWatermark, getWatermarkType } from "@/components/meal-watermark";
-import ScoreBadge from "@/components/ui/score-badge";
+import AppleRating from "@/components/AppleRating";
 import { Switch } from "@/components/ui/switch";
-import { shouldExcludeRecipe } from "@shared/dietRules";
+import { shouldExcludeRecipe, type RecipeFields } from "@shared/dietRules";
 import { useUser } from "@/hooks/use-user";
 import { scoreMealSearch } from "@shared/food-synonyms";
+// COOKBOOK1 — the Cookbook no longer decides for itself what belongs on its
+// shelf. `shared/cookbook/curation.ts` is the single owner of that question
+// (GEA17: the presentation layer owns no fact), and it retired this page's
+// private `getMealDisplayCategory` / `SECTION_LABELS` / `MEAL_CATEGORY_ORDER`
+// in the same change (GEA18: the successor retires the predecessor).
+import {
+  shelfForMeal,
+  SHELF_ORDER,
+  SHELF_LABELS,
+  type CookbookShelf,
+} from "@shared/cookbook/curation";
 import { writePendingIngredients, appendPendingIngredient } from "@/lib/quick-list";
-import { WorkspaceHeader } from "@/components/workspace-header";
+import { WorkspaceHeader, pageContainerClass } from "@/components/workspace-header";
 import { CookbookWorkspacePanel, type CookbookWorkspaceMode } from "@/components/CookbookWorkspacePanel";
-import { CookbookMealIntelligenceStrip } from "@/components/CookbookMealIntelligenceStrip";
 import { Drawer, DrawerContent, DrawerTitle } from "@/components/ui/drawer";
 import { compressImage, inferMimeFromFilename } from "@/lib/image-utils";
 
@@ -105,28 +136,13 @@ interface AnalysisResult {
   swaps: { ingredient: string; original: string; healthier: string }[];
 }
 
-function HealthScoreRing({ score }: { score: number }) {
-  const radius = 32;
-  const circumference = 2 * Math.PI * radius;
-  const offset = circumference - (score / 100) * circumference;
-  const color = score >= 70 ? 'text-green-500' : score >= 40 ? 'text-amber-500' : 'text-red-500';
-  const strokeColor = score >= 70 ? '#22c55e' : score >= 40 ? '#f59e0b' : '#ef4444';
-
-  return (
-    <div className="flex flex-col items-center gap-1">
-      <div className="relative w-20 h-20">
-        <svg className="w-20 h-20 -rotate-90" viewBox="0 0 80 80">
-          <circle cx="40" cy="40" r={radius} fill="none" stroke="currentColor" strokeWidth="6" className="text-muted/30" />
-          <circle cx="40" cy="40" r={radius} fill="none" stroke={strokeColor} strokeWidth="6" strokeDasharray={circumference} strokeDashoffset={offset} strokeLinecap="round" className="transition-all duration-700" />
-        </svg>
-        <div className="absolute inset-0 flex items-center justify-center">
-          <span className={`text-lg font-semibold ${color}`} data-testid="text-health-score">{score}</span>
-        </div>
-      </div>
-      <span className="text-xs text-muted-foreground font-medium">Health Score</span>
-    </div>
-  );
-}
+// NSR1 Phase 2 (Cookbook, 2026-07-22) — THE HEALTH SCORE RING IS RETIRED.
+// It rendered a 0–100 grade with a red/amber/green traffic light (its own #22c55e/
+// #f59e0b/#ef4444, outside the house palette) — a verdict on a meal, which is exactly
+// what GEA13 forbids ("THA never scores, ranks or grades"; the test: *does this measure
+// the food, or grade the household?* — a 0–100 ring reads as a grade). UIOWN1 §5 records
+// that the Cookbook owns no nutrition verdict. The nutrition facts now stand alone; any
+// reading of them is the Companion's, not this room's (GEA8/9/16).
 
 function DietBadges({ mealId }: { mealId: number }) {
   const { data: mealDiets = [] } = useQuery<MealDiet[]>({
@@ -165,13 +181,16 @@ function DietBadges({ mealId }: { mealId: number }) {
 function NutritionBadges({ mealId, nutrition }: { mealId: number; nutrition?: Nutrition | null }) {
   if (!nutrition) return null;
 
+  // NSR1 Phase 2 (Cookbook): icon colours muted to the house's one calm register — a
+  // six-colour nutrient rainbow (orange/red/amber/yellow/pink/blue) reads as a dashboard,
+  // not a page in a warm recipe book (CRAFT1 §3 — one coherent hand; UIA §10).
   const items = [
-    { label: 'Calories', value: nutrition.calories, icon: Flame, color: 'text-orange-500' },
-    { label: 'Protein', value: nutrition.protein, icon: Beef, color: 'text-red-500' },
-    { label: 'Carbs', value: nutrition.carbs, icon: Wheat, color: 'text-amber-600' },
-    { label: 'Fat', value: nutrition.fat, icon: Droplets, color: 'text-yellow-500' },
-    { label: 'Sugar', value: nutrition.sugar, icon: Cookie, color: 'text-pink-500' },
-    { label: 'Salt', value: nutrition.salt, icon: Droplet, color: 'text-blue-500' },
+    { label: 'Calories', value: nutrition.calories, icon: Flame },
+    { label: 'Protein', value: nutrition.protein, icon: Beef },
+    { label: 'Carbs', value: nutrition.carbs, icon: Wheat },
+    { label: 'Fat', value: nutrition.fat, icon: Droplets },
+    { label: 'Sugar', value: nutrition.sugar, icon: Cookie },
+    { label: 'Salt', value: nutrition.salt, icon: Droplet },
   ];
 
   const hasAny = items.some(i => i.value);
@@ -181,10 +200,10 @@ function NutritionBadges({ mealId, nutrition }: { mealId: number; nutrition?: Nu
     <div className="mt-3 space-y-1.5">
       <h4 className="text-xs font-semibold text-muted-foreground" data-testid={`text-nutrition-widget-header-${mealId}`}>Nutrition (per serving)</h4>
       <div className="grid grid-cols-3 gap-1.5">
-        {items.map(({ label, value, icon: Icon, color }) => (
+        {items.map(({ label, value, icon: Icon }) => (
           <div key={label} className="flex items-center gap-1 rounded-md bg-muted/50 px-1.5 py-0.5" data-testid={`text-nutrition-widget-${label.toLowerCase()}-${mealId}`}>
-            <Icon className={`h-3 w-3 flex-shrink-0 ${color}`} />
-            <span className="text-xs font-medium truncate">{value || 'N/A'}</span>
+            <Icon className="h-3 w-3 flex-shrink-0 text-muted-foreground" />
+            <span className="text-xs font-medium truncate">{value || '—'}</span>
           </div>
         ))}
       </div>
@@ -198,28 +217,28 @@ function NutritionBadges({ mealId, nutrition }: { mealId: number; nutrition?: Nu
 function AnalysisResultContent({ analysis }: { analysis: AnalysisResult }) {
   return (
     <div className="space-y-6">
-      <div className="flex items-start gap-6">
-        <HealthScoreRing score={analysis.healthScore} />
-        <div className="flex-1 space-y-3">
-          <h4 className="text-sm font-semibold text-foreground" data-testid="text-per-serving-header">Nutrition (per serving)</h4>
-          <div className="grid grid-cols-2 gap-2">
-            {[
-              { label: 'Calories', value: analysis.nutrition.calories, icon: Flame, color: 'text-orange-500' },
-              { label: 'Protein', value: analysis.nutrition.protein, icon: Beef, color: 'text-red-500' },
-              { label: 'Carbs', value: analysis.nutrition.carbs, icon: Wheat, color: 'text-amber-600' },
-              { label: 'Fat', value: analysis.nutrition.fat, icon: Droplets, color: 'text-yellow-500' },
-              { label: 'Sugar', value: analysis.nutrition.sugar, icon: Cookie, color: 'text-pink-500' },
-              { label: 'Salt', value: analysis.nutrition.salt, icon: Droplet, color: 'text-blue-500' },
-            ].map(({ label, value, icon: Icon, color }) => (
-              <div key={label} className="flex items-center gap-2 p-2 rounded-md bg-muted/50">
-                <Icon className={`h-4 w-4 ${color}`} />
-                <div>
-                  <p className="text-xs text-muted-foreground">{label}</p>
-                  <p className="text-sm font-medium" data-testid={`text-nutrition-${label.toLowerCase()}`}>{value || 'N/A'}</p>
-                </div>
+      {/* NSR1 Phase 2 (Cookbook): the Health Score ring that stood here is retired (see the
+          retirement note above). The nutrition facts stand on their own, icon colours muted
+          to the house register (CRAFT1 §3). */}
+      <div className="space-y-3">
+        <h4 className="text-sm font-semibold text-foreground" data-testid="text-per-serving-header">Nutrition (per serving)</h4>
+        <div className="grid grid-cols-2 gap-2">
+          {[
+            { label: 'Calories', value: analysis.nutrition.calories, icon: Flame },
+            { label: 'Protein', value: analysis.nutrition.protein, icon: Beef },
+            { label: 'Carbs', value: analysis.nutrition.carbs, icon: Wheat },
+            { label: 'Fat', value: analysis.nutrition.fat, icon: Droplets },
+            { label: 'Sugar', value: analysis.nutrition.sugar, icon: Cookie },
+            { label: 'Salt', value: analysis.nutrition.salt, icon: Droplet },
+          ].map(({ label, value, icon: Icon }) => (
+            <div key={label} className="flex items-center gap-2 p-2 rounded-md bg-muted/50">
+              <Icon className="h-4 w-4 text-muted-foreground" />
+              <div>
+                <p className="text-xs text-muted-foreground">{label}</p>
+                <p className="text-sm font-medium" data-testid={`text-nutrition-${label.toLowerCase()}`}>{value || '—'}</p>
               </div>
-            ))}
-          </div>
+            </div>
+          ))}
         </div>
       </div>
 
@@ -241,32 +260,15 @@ function AnalysisResultContent({ analysis }: { analysis: AnalysisResult }) {
         </div>
       )}
 
-      {analysis.swaps.length > 0 && (
-        <div className="space-y-2">
-          <h4 className="text-sm font-semibold text-foreground flex items-center gap-2">
-            <ArrowRight className="h-4 w-4 text-primary" />
-            Healthier Alternatives
-          </h4>
-          <div className="space-y-2">
-            {analysis.swaps.map((swap, i) => (
-              <div key={i} className="flex items-center gap-2 p-2 rounded-md bg-accent/20 border border-border" data-testid={`swap-suggestion-${i}`}>
-                <Badge variant="secondary" className="text-xs">{swap.original}</Badge>
-                <ArrowRight className="h-3 w-3 text-primary shrink-0" />
-                <Badge variant="outline" className="text-xs border-primary/30 text-primary">{swap.healthier}</Badge>
-              </div>
-            ))}
-          </div>
-        </div>
-      )}
-
+      {/* NSR1 Phase 2 (Cookbook): the "Healthier Alternatives" swaps surface and the
+          "this meal already uses great ingredients" line are retired. Healthier-ingredient
+          advice, and any verdict on a meal, are the Companion's to give (GEA8/9/21 — rooms
+          report, the Companion counsels); UIOWN1 §5 records the Cookbook owns no nutrition
+          knowledge (Domain 1). The room reports what a meal *is* — nutrition and allergens —
+          and neither advises nor congratulates. */}
       {analysis.allergens.length === 0 && (
         <p className="text-sm text-muted-foreground flex items-center gap-2" data-testid="text-no-allergens">
           No common allergens detected in this meal.
-        </p>
-      )}
-      {analysis.swaps.length === 0 && (
-        <p className="text-sm text-muted-foreground">
-          No healthier ingredient swaps found. This meal already uses great ingredients.
         </p>
       )}
     </div>
@@ -414,7 +416,7 @@ function MealActionBar({ mealId, mealName, ingredients, isReadyMeal, isDrink, au
   const queryClient = useQueryClient();
   const [, navigate] = useLocation();
   const [qty, setQty] = useState(1);
-  const { isMealInBasket, addToBasket } = useBasket();
+  const { isMealInBasket, addToBasketAsync } = useBasket();
   const inBasket = isMealInBasket(mealId);
 
   const addToListMutation = useMutation({
@@ -437,7 +439,7 @@ function MealActionBar({ mealId, mealName, ingredients, isReadyMeal, isDrink, au
       toast({ title: "Added to basket", description: qty > 1 ? `${qty} × ${mealName}` : mealName });
     },
     onError: () => {
-      toast({ title: "Failed to add", description: "Could not add to shopping list.", variant: "destructive" });
+      toast({ title: "Couldn't add that to your basket", description: "Try again in a moment.", variant: "destructive" });
     },
   });
 
@@ -473,7 +475,7 @@ function MealActionBar({ mealId, mealName, ingredients, isReadyMeal, isDrink, au
       toast({ title: "Added to basket", description: mealName });
     },
     onError: () => {
-      toast({ title: "Couldn't add product", description: "Something went wrong - try again", variant: "destructive" });
+      toast({ title: "Couldn't add that product", description: "Try again in a moment.", variant: "destructive" });
     },
   });
 
@@ -495,6 +497,7 @@ function MealActionBar({ mealId, mealName, ingredients, isReadyMeal, isDrink, au
                     size="icon"
                     variant="ghost"
                     className="h-7 w-7 text-[11px] font-semibold realm-banner-btn"
+                    aria-label={`How many to cook: currently ${qty}. Change`}
                     data-testid={`button-qty-${mealId}`}
                   >
                     {qty}
@@ -542,6 +545,7 @@ function MealActionBar({ mealId, mealName, ingredients, isReadyMeal, isDrink, au
                       setListContextOpen(true);
                     }
                   }}
+                  aria-label="Add to quick list"
                   data-testid={`button-add-to-list-${mealId}`}
                 >
                   <ListPlus className="h-3.5 w-3.5" />
@@ -561,6 +565,7 @@ function MealActionBar({ mealId, mealName, ingredients, isReadyMeal, isDrink, au
                   variant="ghost"
                   className="h-7 w-7 text-blue-400 realm-banner-btn"
                   onClick={(e) => { e.stopPropagation(); onFreezeClick(); }}
+                  aria-label="Add to freezer"
                   data-testid={`button-freeze-${mealId}`}
                 >
                   <Snowflake className="h-3.5 w-3.5" />
@@ -579,6 +584,7 @@ function MealActionBar({ mealId, mealName, ingredients, isReadyMeal, isDrink, au
                 variant="ghost"
                 className="h-7 w-7 realm-banner-btn"
                 onClick={(e) => { e.stopPropagation(); setPlannerOpen(true); }}
+                aria-label="Add to planner"
                 data-testid={`button-add-planner-${mealId}`}
               >
                 <CalendarDays className="h-3.5 w-3.5" />
@@ -598,6 +604,7 @@ function MealActionBar({ mealId, mealName, ingredients, isReadyMeal, isDrink, au
                   className="h-7 w-7 realm-banner-btn"
                   onClick={(e) => { e.stopPropagation(); analyzeMutation.mutate(); }}
                   disabled={analyzeMutation.isPending}
+                  aria-label="Analyse meal"
                   data-testid={`button-analyze-meal-${mealId}`}
                 >
                   {analyzeMutation.isPending ? (
@@ -630,6 +637,7 @@ function MealActionBar({ mealId, mealName, ingredients, isReadyMeal, isDrink, au
                     }
                   }}
                   disabled={isReadyMeal ? addProductToBasketMutation.isPending : addToListMutation.isPending}
+                  aria-label="Add to basket"
                   data-testid={`button-add-basket-${mealId}`}
                 >
                   {(isReadyMeal ? addProductToBasketMutation.isPending : addToListMutation.isPending) ? (
@@ -651,14 +659,21 @@ function MealActionBar({ mealId, mealName, ingredients, isReadyMeal, isDrink, au
         mealName={mealName}
         open={listContextOpen}
         onOpenChange={setListContextOpen}
-        onAdd={(ctx) => {
+        onAdd={async (ctx) => {
           setListContextOpen(false);
           if (listDialogMode === 'quicklist') {
             onAddToQuickList!(ingredients);
-          } else {
-            addToBasket({ mealId, quantity: qty });
-            addToListMutation.mutate(ctx);
+            return;
           }
+          // PX1-W0: the basket write is awaited, and the shopping-list write only
+          // follows if it landed. Previously this fired the basket write into the
+          // void and let the LIST call's success toast say "Added to basket".
+          try {
+            await addToBasketAsync({ mealId, quantity: qty });
+          } catch {
+            return; // useBasket has already said what went wrong.
+          }
+          addToListMutation.mutate(ctx);
         }}
       />
 
@@ -703,7 +718,7 @@ function CardActionsMenu({
   const [, navigate] = useLocation();
   const { toast } = useToast();
   const queryClient = useQueryClient();
-  const { addToBasket } = useBasket();
+  const { addToBasketAsync } = useBasket();
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const [plannerOpen, setPlannerOpen] = useState(false);
@@ -726,7 +741,7 @@ function CardActionsMenu({
       queryClient.invalidateQueries({ queryKey: [api.shoppingList.totalCost.path] });
       toast({ title: "Added to shopping", description: meal.name });
     },
-    onError: () => toast({ title: "Failed to add to shopping", variant: "destructive" }),
+    onError: () => toast({ title: "Couldn't add that to your basket", description: "Try again in a moment.", variant: "destructive" }),
   });
 
   const addProductMutation = useMutation({
@@ -801,7 +816,7 @@ function CardActionsMenu({
       if (!res.ok) { const e = await res.json().catch(() => ({})); throw new Error((e as any).message || "Generation failed"); }
       const updated = await res.json();
       onImageChange(meal.id, updated.imageUrl ?? null);
-      toast({ title: "AI image generated" });
+      toast({ title: "Illustration added" });
     } catch (err: any) {
       toast({ variant: "destructive", title: "Image generation failed", description: err?.message || "Please try again." });
     } finally {
@@ -891,7 +906,7 @@ function CardActionsMenu({
                 </DropdownMenuItem>
                 <DropdownMenuItem onSelect={handleGenerate} disabled={imageLoading !== null}>
                   <Wand2 className="h-4 w-4 shrink-0" />
-                  {meal.imageUrl ? "Regenerate AI image" : "Generate AI image"}
+                  {meal.imageUrl ? "Illustrate it again" : "Illustrate this recipe"}
                 </DropdownMenuItem>
                 {meal.imageUrl && (
                   <DropdownMenuItem onSelect={handleRemove} disabled={imageLoading !== null} className="text-destructive focus:text-destructive">
@@ -922,9 +937,13 @@ function CardActionsMenu({
         mealName={meal.name}
         open={basketOpen}
         onOpenChange={setBasketOpen}
-        onAdd={(ctx) => {
+        onAdd={async (ctx) => {
           setBasketOpen(false);
-          addToBasket({ mealId: meal.id, quantity: 1 });
+          try {
+            await addToBasketAsync({ mealId: meal.id, quantity: 1 });
+          } catch {
+            return; // useBasket has already said what went wrong.
+          }
           addToListMutation.mutate(ctx);
         }}
       />
@@ -962,7 +981,7 @@ function MobileMealActionSheet({
   const [, navigate] = useLocation();
   const { toast } = useToast();
   const queryClient = useQueryClient();
-  const { addToBasket } = useBasket();
+  const { addToBasketAsync } = useBasket();
   const [qty, setQty] = useState(1);
   const [plannerOpen, setPlannerOpen] = useState(false);
   const [basketOpen, setBasketOpen] = useState(false);
@@ -986,7 +1005,7 @@ function MobileMealActionSheet({
       toast({ title: "Added to shopping", description: qty > 1 ? `${qty} × ${meal?.name}` : meal?.name });
       onClose();
     },
-    onError: () => toast({ title: "Failed to add to shopping", variant: "destructive" }),
+    onError: () => toast({ title: "Couldn't add that to your basket", description: "Try again in a moment.", variant: "destructive" }),
   });
 
   const addProductMutation = useMutation({
@@ -1065,7 +1084,7 @@ function MobileMealActionSheet({
       if (!res.ok) { const e = await res.json().catch(() => ({})); throw new Error((e as any).message || "Generation failed"); }
       const updated = await res.json();
       onImageChange(meal.id, updated.imageUrl ?? null);
-      toast({ title: "AI image generated" });
+      toast({ title: "Illustration added" });
       onClose();
     } catch (err: any) {
       toast({ variant: "destructive", title: "Image generation failed", description: err?.message || "Please try again." });
@@ -1118,7 +1137,7 @@ function MobileMealActionSheet({
           {/* ── Recipe context header ── */}
           <div className="flex items-center gap-3 px-4 pt-1 pb-3 shrink-0 realm-header-bg">
             {meal.imageUrl ? (
-              <img src={meal.imageUrl} alt={meal.name} className="h-14 w-14 rounded-xl object-cover shrink-0" />
+              <img src={meal.imageUrl} alt={meal.name} loading="lazy" decoding="async" className="h-14 w-14 rounded-xl object-cover shrink-0" />
             ) : (
               <div className="h-14 w-14 rounded-xl bg-muted flex items-center justify-center shrink-0">
                 <ChefHat className="h-6 w-6 text-muted-foreground/40" />
@@ -1266,7 +1285,7 @@ function MobileMealActionSheet({
                   data-testid={`sheet-action-photo-generate-${meal.id}`}
                 >
                   {imageLoading === "generate" ? <Loader2 className="h-4 w-4 animate-spin shrink-0 text-muted-foreground" /> : <Wand2 className="h-4 w-4 text-muted-foreground shrink-0" />}
-                  <span className="text-sm text-muted-foreground">{meal.imageUrl ? "Regenerate AI Image" : "Generate AI Image"}</span>
+                  <span className="text-sm text-muted-foreground">{meal.imageUrl ? "Illustrate it again" : "Illustrate this recipe"}</span>
                 </button>
                 {meal.imageUrl && (
                   <button
@@ -1315,9 +1334,13 @@ function MobileMealActionSheet({
         mealName={meal.name}
         open={basketOpen}
         onOpenChange={setBasketOpen}
-        onAdd={(ctx) => {
+        onAdd={async (ctx) => {
           setBasketOpen(false);
-          addToBasket({ mealId: meal.id, quantity: qty });
+          try {
+            await addToBasketAsync({ mealId: meal.id, quantity: qty });
+          } catch {
+            return; // useBasket has already said what went wrong.
+          }
           addToListMutation.mutate(ctx);
         }}
       />
@@ -1366,7 +1389,7 @@ interface PlannerAssignment {
 }
 
 
-function AddToPlannerDialog({ mealId, mealName, isDrink, audience: mealAudience, open, onOpenChange }: {
+export function AddToPlannerDialog({ mealId, mealName, isDrink, audience: mealAudience, open, onOpenChange }: {
   mealId: number;
   mealName: string;
   isDrink: boolean;
@@ -1490,7 +1513,7 @@ function AddToPlannerDialog({ mealId, mealName, isDrink, audience: mealAudience,
       toast({ title: "Added to planner", description: `"${mealName}" added to ${assignments.length} slot${assignments.length !== 1 ? 's' : ''}.` });
     },
     onError: () => {
-      toast({ title: "Failed to add to planner", variant: "destructive" });
+      toast({ title: "Couldn't add that to your planner", description: "Try again in a moment.", variant: "destructive" });
     },
   });
 
@@ -1728,6 +1751,7 @@ function AddToPlannerDialog({ mealId, mealName, isDrink, audience: mealAudience,
                     <input
                       className="w-full rounded-md border border-input bg-background px-3 py-1.5 text-sm outline-none focus:ring-1 focus:ring-ring"
                       placeholder="Guest name"
+                      aria-label="Guest name"
                       value={newGuestName}
                       onChange={e => setNewGuestName(e.target.value)}
                       onKeyDown={e => { if (e.key === "Enter") { e.preventDefault(); addPendingGuest(); } }}
@@ -1772,7 +1796,7 @@ function AddToPlannerDialog({ mealId, mealName, isDrink, audience: mealAudience,
                       </div>
                     </div>
                     <div className="flex gap-2">
-                      <Button size="sm" className="h-7 text-xs" onClick={addPendingGuest} disabled={!newGuestName.trim()}>Add</Button>
+                      <Button variant="default" size="sm" className="h-7 text-xs" onClick={addPendingGuest} disabled={!newGuestName.trim()}>Add</Button>
                       <Button size="sm" variant="ghost" className="h-7 text-xs" onClick={() => { setGuestFormOpen(false); setNewGuestName(""); setNewGuestDietTypes(new Set()); setNewGuestAllergyTypes(new Set()); }}>Cancel</Button>
                     </div>
                   </div>
@@ -1791,7 +1815,7 @@ function AddToPlannerDialog({ mealId, mealName, isDrink, audience: mealAudience,
                             <span className="text-xs text-destructive/70 truncate">⚠ {g.hardRestrictions.join(", ")}</span>
                           )}
                         </div>
-                        <button onClick={() => setPendingGuests(prev => prev.filter(x => x.id !== g.id))} className="text-muted-foreground hover:text-foreground shrink-0">
+                        <button onClick={() => setPendingGuests(prev => prev.filter(x => x.id !== g.id))} aria-label="Remove guest" className="text-muted-foreground hover:text-foreground shrink-0">
                           <X className="h-3.5 w-3.5" />
                         </button>
                       </div>
@@ -1810,7 +1834,7 @@ function AddToPlannerDialog({ mealId, mealName, isDrink, audience: mealAudience,
             {step === 1 && (
               <>
                 <Button variant="outline" onClick={resetState}>Cancel</Button>
-                <Button
+                <Button variant="default"
                   disabled={assignments.length === 0 || addMutation.isPending}
                   onClick={() => {
                     setSelectedEaterIds(new Set(householdEaters.map(e => Number(e.id))));
@@ -1833,7 +1857,7 @@ function AddToPlannerDialog({ mealId, mealName, isDrink, audience: mealAudience,
                 >
                   Skip
                 </Button>
-                <Button
+                <Button variant="default"
                   disabled={addMutation.isPending}
                   onClick={() => addMutation.mutate(true)}
                   data-testid="button-assign-with-context"
@@ -1963,6 +1987,7 @@ function AddToShoppingListDialog({ mealName, open, onOpenChange, onAdd }: {
                 <input
                   className="w-full rounded-md border border-input bg-background px-3 py-1.5 text-sm outline-none focus:ring-1 focus:ring-ring"
                   placeholder="Guest name"
+                  aria-label="Guest name"
                   value={newGuestName}
                   onChange={e => setNewGuestName(e.target.value)}
                   onKeyDown={e => { if (e.key === "Enter") { e.preventDefault(); addPendingGuest(); } }}
@@ -2007,7 +2032,7 @@ function AddToShoppingListDialog({ mealName, open, onOpenChange, onAdd }: {
                   </div>
                 </div>
                 <div className="flex gap-2">
-                  <Button size="sm" className="h-7 text-xs" onClick={addPendingGuest} disabled={!newGuestName.trim()}>Add</Button>
+                  <Button variant="default" size="sm" className="h-7 text-xs" onClick={addPendingGuest} disabled={!newGuestName.trim()}>Add</Button>
                   <Button size="sm" variant="ghost" className="h-7 text-xs" onClick={() => { setGuestFormOpen(false); setNewGuestName(""); setNewGuestDietTypes(new Set()); setNewGuestAllergyTypes(new Set()); }}>Cancel</Button>
                 </div>
               </div>
@@ -2026,7 +2051,7 @@ function AddToShoppingListDialog({ mealName, open, onOpenChange, onAdd }: {
                         <span className="text-xs text-destructive/70 truncate">⚠ {g.hardRestrictions.join(", ")}</span>
                       )}
                     </div>
-                    <button onClick={() => setPendingGuests(prev => prev.filter(x => x.id !== g.id))} className="text-muted-foreground hover:text-foreground shrink-0">
+                    <button onClick={() => setPendingGuests(prev => prev.filter(x => x.id !== g.id))} aria-label="Remove guest" className="text-muted-foreground hover:text-foreground shrink-0">
                       <X className="h-3.5 w-3.5" />
                     </button>
                   </div>
@@ -2048,7 +2073,7 @@ function AddToShoppingListDialog({ mealName, open, onOpenChange, onAdd }: {
           >
             Skip
           </Button>
-          <Button
+          <Button variant="default"
             onClick={() => {
               const ctx = {
                 eaterIds: selectedEaterIds.size > 0 ? Array.from(selectedEaterIds) : undefined,
@@ -2195,7 +2220,7 @@ function WebPreviewActionBar({ recipe, importedMealId, importedMeal, onImport, n
   const [listDialogMode, setListDialogMode] = useState<'basket' | 'quicklist'>('basket');
   const [analysisResult, setAnalysisResult] = useState<AnalysisResult | null>(null);
   const [analysisOpen, setAnalysisOpen] = useState(false);
-  const { isMealInBasket, addToBasket } = useBasket();
+  const { isMealInBasket, addToBasketAsync } = useBasket();
 
   useEffect(() => {
     if (importedMealId) setLocalMealId(importedMealId);
@@ -2245,10 +2270,10 @@ function WebPreviewActionBar({ recipe, importedMealId, importedMeal, onImport, n
     try {
       const res = await apiRequest('POST', buildUrl(api.meals.copy.path, { id: mealId }));
       const newMeal = await res.json() as { id: number; name: string };
-      queryClient.invalidateQueries({ queryKey: [api.meals.list.path] });
+      invalidateMealLibrary(queryClient);
       navigate(`/meals/${newMeal.id}`);
     } catch {
-      toast({ title: "Failed to create editable copy", variant: "destructive" });
+      toast({ title: "Couldn't create an editable copy", description: "Your original recipe is untouched — try again.", variant: "destructive" });
     }
     setPendingAction(null);
   };
@@ -2262,8 +2287,16 @@ function WebPreviewActionBar({ recipe, importedMealId, importedMeal, onImport, n
     setPendingAction("basket");
     const mealId = await ensureImported();
     if (!mealId) { setPendingAction(null); return; }
+    // PX1-W0: the basket write is awaited FIRST. It used to be fired unawaited, and
+    // the shopping-list POST below was the one whose success was toasted as
+    // "Added to basket" — so a basket that never took the meal said it had.
     try {
-      addToBasket({ mealId, quantity: 1 });
+      await addToBasketAsync({ mealId, quantity: 1 });
+    } catch {
+      setPendingAction(null);
+      return; // useBasket has already said what went wrong.
+    }
+    try {
       const res = await apiRequest('POST', api.shoppingList.generateFromMeals.path, {
         mealSelections: [{
           mealId,
@@ -2279,7 +2312,13 @@ function WebPreviewActionBar({ recipe, importedMealId, importedMeal, onImport, n
       queryClient.invalidateQueries({ queryKey: [api.shoppingList.totalCost.path] });
       toast({ title: "Added to basket", description: recipe.name });
     } catch {
-      toast({ title: "Failed to add to basket", variant: "destructive" });
+      // The basket DID take the meal — only its ingredients did not reach the list.
+      // Saying "failed to add to basket" here would be the same lie in reverse.
+      toast({
+        title: "Couldn't add the ingredients to your shopping list",
+        description: `${recipe.name} is in your basket. Please try adding it to the list again.`,
+        variant: "destructive",
+      });
     }
     setPendingAction(null);
   };
@@ -2335,6 +2374,7 @@ function WebPreviewActionBar({ recipe, importedMealId, importedMeal, onImport, n
               className="realm-banner-btn"
               onClick={handleEdit}
               disabled={isDisabled}
+              aria-label="Edit recipe"
               data-testid={`button-web-edit-${recipe.id}`}
             >
               {pendingAction === "edit" ? <Loader2 className="h-4 w-4 animate-spin" /> : <Pencil className="h-4 w-4" />}
@@ -2350,6 +2390,7 @@ function WebPreviewActionBar({ recipe, importedMealId, importedMeal, onImport, n
               className="realm-banner-btn"
               onClick={handleBasket}
               disabled={isDisabled}
+              aria-label="Add to basket"
               data-testid={`button-web-basket-${recipe.id}`}
             >
               {pendingAction === "basket" ? <Loader2 className="h-4 w-4 animate-spin" /> : <ShoppingBasket className="h-4 w-4" />}
@@ -2365,6 +2406,7 @@ function WebPreviewActionBar({ recipe, importedMealId, importedMeal, onImport, n
               className="realm-banner-btn"
               onClick={handleAnalyse}
               disabled={isDisabled}
+              aria-label="Analyse recipe"
               data-testid={`button-web-analyse-${recipe.id}`}
             >
               {pendingAction === "analyse" ? <Loader2 className="h-4 w-4 animate-spin" /> : <Microscope className="h-4 w-4" />}
@@ -2380,6 +2422,7 @@ function WebPreviewActionBar({ recipe, importedMealId, importedMeal, onImport, n
               className="realm-banner-btn"
               onClick={handlePlanner}
               disabled={isDisabled}
+              aria-label="Add to planner"
               data-testid={`button-web-planner-${recipe.id}`}
             >
               {pendingAction === "planner" ? <Loader2 className="h-4 w-4 animate-spin" /> : <CalendarDays className="h-4 w-4" />}
@@ -2396,6 +2439,7 @@ function WebPreviewActionBar({ recipe, importedMealId, importedMeal, onImport, n
                 className="text-primary realm-banner-btn"
                 onClick={handleAddToList}
                 disabled={isDisabled}
+                aria-label="Add to quick list"
                 data-testid={`button-web-add-to-list-${recipe.id}`}
               >
                 {pendingAction === "list" ? <Loader2 className="h-4 w-4 animate-spin" /> : <ListPlus className="h-4 w-4" />}
@@ -2443,27 +2487,51 @@ function WebPreviewActionBar({ recipe, importedMealId, importedMeal, onImport, n
   );
 }
 
-const MEAL_CATEGORY_ORDER = ["user_meals", "from_web", "tha_meals", "drinks", "ready_meals"] as const;
-const SECTION_LABELS: Record<string, string> = {
-  user_meals: "My Recipes",
-  from_web: "Recipes from the Web",
-  tha_meals: "Wholefood Suggestions",
-  ready_meals: "Packaged & Processed",
-  drinks: "Drinks",
-};
+/**
+ * COOKBOOK1 — RETIRED: `MEAL_CATEGORY_ORDER` and `SECTION_LABELS`.
+ *
+ * Both were private to this page, which meant the Cookbook was the owner of
+ * "what kind of recipe is this?" — a fact about a meal, owned by a component
+ * that renders it. Their successor is `@shared/cookbook/curation`
+ * (`SHELF_ORDER`, `SHELF_LABELS`, `shelfForMeal`), imported at the top of this
+ * file. Nothing here decides shelving any more.
+ *
+ * The label "Wholefood Suggestions" died with them. It sat above five hundred
+ * template-generated recipes and was wrong twice over: a room does not suggest
+ * (GEA21), and what sat beneath it was a library, not a set of suggestions.
+ */
 const CATEGORY_DROPDOWN_ORDER = ["Drink", "Smoothie", "Baby Meal", "Kids Meal", "Frozen Meal"];
 
-function getMealDisplayCategory(meal: Meal): string {
-  if (meal.isDrink || meal.mealFormat === "drink") return "drinks";
-  if (meal.isReadyMeal || meal.mealFormat === "ready-meal") return "ready_meals";
-  if (meal.mealSourceType === "openfoodfacts") return "ready_meals";
-  if (meal.isSystemMeal) return "tha_meals";
-  if (meal.sourceUrl) return "from_web";
-  return "user_meals";
+/**
+ * Render a stored civil date (`YYYY-MM-DD` text) in the viewer's locale.
+ *
+ * CONV1 P6 / BEH-6. The retired shape was `new Date(frozen.frozenDate)
+ * .toLocaleDateString()`, which parses a bare date as UTC midnight and then
+ * renders it in the *local* zone — so a stored 17 July displays as 16 July for
+ * every household west of Greenwich. Building the Date from civil PARTS gives it
+ * no zone to convert through, so what is stored is what is shown.
+ *
+ * This is a display formatter, not a derivation: the civil date is parsed by the
+ * owner (`shared/time/household-time.ts`); only the locale rendering is local to
+ * this page, which is the UI's concern and not Household Time's (HT13).
+ */
+function displayCivilDate(text: string | null): string {
+  const date = parseCivilDate(text);
+  if (date === null) return text ?? "";
+  return new Date(date.year, date.month - 1, date.day).toLocaleDateString();
 }
 
+/**
+ * COOKBOOK1 — RETIRED: `getMealDisplayCategory`.
+ *
+ * Replaced by `shelfForMeal` from `@shared/cookbook/curation`. The old function
+ * could not tell an authored THA recipe from a template-generated one — it
+ * returned `"tha_meals"` for all five hundred — which is precisely why the room
+ * presented a generator's output as a cookbook.
+ */
+
 export default function MealsPage() {
-  const { meals, isLoading, deleteMeal, createMeal } = useMeals();
+  const { meals, isLoading, isError: mealsError, refetch: refetchMeals, deleteMeal, createMeal } = useMeals();
   const { user } = useUser();
   const [, navigate] = useLocation();
   const searchStr = useSearch();
@@ -2472,6 +2540,12 @@ export default function MealsPage() {
     const params = new URLSearchParams(searchStr);
     return params.get("q") || "";
   });
+  // PX1-W3 (fnd-px-cookbook-search-jank / -refetch): the input renders from
+  // searchTerm immediately; the expensive work — filtering and fuzzy-scoring
+  // 884+ meals, and the visible-set nutrition fetch keyed off the result — runs
+  // against this deferred value, so typing never waits for it and intermediate
+  // keystrokes never reach the network.
+  const deferredSearchTerm = useDeferredValue(searchTerm);
   const [searchSource, setSearchSource] = useState<"all" | "recipes" | "products">("all");
   const [viewMode, setViewMode] = useViewPreference();
   const [categoryFilter, setCategoryFilter] = useState<string>("all");
@@ -2496,6 +2570,10 @@ export default function MealsPage() {
   const [webSearchQuery, setWebSearchQuery] = useState("");
   const [cookbookMode, setCookbookMode] = useState<CookbookWorkspaceMode>(null);
   const [mobileCookbookOpen, setMobileCookbookOpen] = useState(false);
+  // PX1-W2 (fnd-px-invisible-destructive-controls): every recipe-delete path fired
+  // deleteMeal.mutate immediately — a whole recipe gone with no ask. The canonical
+  // AlertDialog asks first; all three delete paths route through it.
+  const [confirmDeleteMeal, setConfirmDeleteMeal] = useState<{ id: number; name: string } | null>(null);
   const [cookbookAddRecipeOpen, setCookbookAddRecipeOpen] = useState(false);
   const [scanLoading, setScanLoading] = useState(false);
   const [scanDialogOpen, setScanDialogOpen] = useState(false);
@@ -2504,6 +2582,17 @@ export default function MealsPage() {
   const scanFileRef = useRef<HTMLInputElement>(null);
   const scanCancelledRef = useRef(false);
   const [visibleCount, setVisibleCount] = useState(48);
+  /**
+   * COOKBOOK1 — the wider library is opened, never scrolled into.
+   *
+   * The 490 template-generated recipes of the founding import are not deleted,
+   * not hidden from search, and not withheld from the planner. They are simply
+   * not part of what a household *browses*, because browsing 490 permutations
+   * of three vegetables is the experience EXPREVIEW1 § 6 identified as the one
+   * that stops a household believing the house. A household who wants them asks
+   * once, and then has them.
+   */
+  const [libraryOpen, setLibraryOpen] = useState(false);
   const [webImportingIds, setWebImportingIds] = useState<Set<string>>(new Set());
   const [webImportCategoryMap, setWebImportCategoryMap] = useState<Record<string, number | undefined>>({});
   const [recentlyImportedIds, setRecentlyImportedIds] = useState<Set<string>>(new Set());
@@ -2552,7 +2641,7 @@ export default function MealsPage() {
       return res.json() as Promise<Meal>;
     },
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: [api.meals.list.path] });
+      invalidateMealLibrary(queryClient);
     },
     onError: () => {
       toast({ title: "Could not update cookbook visibility", variant: "destructive" });
@@ -2562,9 +2651,28 @@ export default function MealsPage() {
   const { data: freezerMeals = [], refetch: refetchFreezer } = useQuery<FreezerMeal[]>({
     queryKey: ['/api/freezer'],
   });
+  // CONV1 P6 / BEH-6 — the household's own clock, so the freezer can compare a
+  // stored civil date against the household's today rather than against UTC.
+  // `timeZone` is null until the household tells THA where it lives; the DECLARED
+  // default resolves here, at read time, and is never written to the row (CP8).
+  const { data: householdForClock } = useQuery<{ timeZone: string | null }>({
+    queryKey: ['/api/household'],
+  });
+  const householdZone = householdForClock?.timeZone ?? DECLARED_DEFAULT_ZONE;
   const [addToFreezerMealId, setAddToFreezerMealId] = useState<number | null>(null);
+  useEffect(() => {
+    const requestedMealId = Number(new URLSearchParams(window.location.search).get("openFreezer"));
+    if (Number.isInteger(requestedMealId) && requestedMealId > 0) setAddToFreezerMealId(requestedMealId);
+  }, []);
   const [expandedMealId, setExpandedMealId] = useState<number | string | null>(null);
-  const [cardInfoTabs, setCardInfoTabs] = useState<Map<number, 'ingredients' | 'nutrition' | 'intelligence'>>(new Map());
+  /**
+   * COOKBOOK1 — RETIRED: `cardInfoTabs`.
+   *
+   * Per-card Ingredients / Nutrition / "Why Good" tab state, for a tab strip
+   * that no longer exists. `CookbookMealIntelligenceStrip` itself is untouched
+   * and still owned by the planner (weekly-planner-page.tsx) — only the
+   * Cookbook's copy of it came down.
+   */
 
   // Three-dot action sheet state (mobile cookbook cards)
   const [actionSheetMeal, setActionSheetMeal] = useState<Meal | null>(null);
@@ -2574,6 +2682,12 @@ export default function MealsPage() {
   const [freezerPortions, setFreezerPortions] = useState(4);
   const [freezerLabel, setFreezerLabel] = useState("");
   const [freezerNotes, setFreezerNotes] = useState("");
+
+  useEffect(() => {
+    if (addToFreezerMealId == null) return;
+    const target = meals?.find(m => m.id === addToFreezerMealId);
+    setFreezerPortions(Math.max(1, target?.servings ?? 1));
+  }, [addToFreezerMealId, meals]);
 
   const isFromList = useMemo(() => new URLSearchParams(searchStr).get("from") === "list", [searchStr]);
 
@@ -2614,6 +2728,16 @@ export default function MealsPage() {
     if (q) setSearchTerm(q);
   }, [searchStr]);
 
+  // The physical Real Book delegates scanning to this canonical Cookbook owner.
+  // A standalone scan entry must not fabricate planner context or duplicate the
+  // scanner; it opens the existing file input and then removes the one-shot flag.
+  useEffect(() => {
+    const params = new URLSearchParams(searchStr);
+    if (params.get("openScan") !== "1" || params.get("plannerImport") === "1") return;
+    scanFileRef.current?.click();
+    navigate("/cookbook", { replace: true } as any);
+  }, [searchStr, navigate]);
+
   // Repeat-tap nav: open workspace drawer when mobile nav fires tha:open-workspace for this page
   useEffect(() => {
     const handler = (e: Event) => {
@@ -2646,12 +2770,14 @@ export default function MealsPage() {
       setPlannerImportDialogOpen(true);
     }
     // Replace URL to remove params without page reload
-    navigate("/meals", { replace: true } as any);
+    navigate("/cookbook/grid", { replace: true } as any);
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     setVisibleCount(48);
-  }, [searchTerm, categoryFilter, activeGroups, activeAudiences, mealsDietPattern, mealsDietRestrictions, mealsUpfFilter]);
+    // PX1-W3: keyed on the deferred term so the pagination reset lands with the
+    // filtered results it belongs to, not ahead of them.
+  }, [deferredSearchTerm, categoryFilter, activeGroups, activeAudiences, mealsDietPattern, mealsDietRestrictions, mealsUpfFilter]);
 
   // Called when a recipe is created while in planner import context
   const handlePlannerImportMealCreated = useCallback(async (meal: Meal, hasSourceUrl: boolean) => {
@@ -2702,7 +2828,7 @@ export default function MealsPage() {
           drinkType: null,
         });
         queryClient.invalidateQueries({ queryKey: ["/api/planner/full"] });
-        queryClient.invalidateQueries({ queryKey: ["/api/meals"] });
+        invalidateMealLibrary(queryClient);
       }
       toast({
         title: "Linked to planner",
@@ -2724,11 +2850,15 @@ export default function MealsPage() {
 
   const addToFreezerMutation = useMutation({
     mutationFn: async (data: { mealId: number; totalPortions: number; batchLabel?: string; notes?: string }) => {
+      // CONV1 P6 / BEH-6: `frozenDate` is NOT sent. The server stamps the
+      // household's own civil day (HT12 — the device may supply the instant, it
+      // may never decide the day). This line used to be
+      // `new Date().toISOString().split('T')[0]` — the device's UTC day, which
+      // recorded a 20:00 freeze in New York as tomorrow.
       const res = await apiRequest("POST", "/api/freezer", {
         mealId: data.mealId,
         totalPortions: data.totalPortions,
         remainingPortions: data.totalPortions,
-        frozenDate: new Date().toISOString().split('T')[0],
         batchLabel: data.batchLabel || null,
         notes: data.notes || null,
       });
@@ -2772,7 +2902,7 @@ export default function MealsPage() {
       return res.json();
     },
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ['/api/meals'] });
+      invalidateMealLibrary(queryClient);
     },
   });
 
@@ -2782,12 +2912,12 @@ export default function MealsPage() {
       return res.json();
     },
     onSuccess: (data: any) => {
-      queryClient.invalidateQueries({ queryKey: [api.meals.list.path] });
+      invalidateMealLibrary(queryClient);
       const total = data.results?.reduce((sum: number, r: any) => sum + r.imported, 0) || 0;
       toast({ title: "Import complete", description: `Imported ${total} meals from OpenFoodFacts.` });
     },
     onError: () => {
-      toast({ title: "Import failed", description: "Could not import meals from OpenFoodFacts.", variant: "destructive" });
+      toast({ title: "Couldn't import those meals", description: "Try again in a moment.", variant: "destructive" });
     },
   });
 
@@ -3025,7 +3155,7 @@ export default function MealsPage() {
       const savedMeal = await res.json();
       setProductSavedIds(prev => new Set(prev).add(productKey));
       setProductSavedMealMap(prev => new Map(prev).set(productKey, savedMeal.id));
-      queryClient.invalidateQueries({ queryKey: ['/api/meals'] });
+      invalidateMealLibrary(queryClient);
       toast({ title: "Product saved", description: `${product.product_name} added to your meals.` });
     } catch {
       toast({ title: "Save failed", description: "Could not save product. Please try again.", variant: "destructive" });
@@ -3053,7 +3183,7 @@ export default function MealsPage() {
       toast({ title: "Added to basket" });
     },
     onError: () => {
-      toast({ title: "Couldn't add product", description: "Something went wrong - try again", variant: "destructive" });
+      toast({ title: "Couldn't add that product", description: "Try again in a moment.", variant: "destructive" });
     },
   });
 
@@ -3070,7 +3200,7 @@ export default function MealsPage() {
         } else if (res.status === 404) {
           toast({ title: "Not found", description: "This barcode wasn't found in Open Food Facts.", variant: "destructive" });
         } else {
-          toast({ title: "Scan error", description: "Something went wrong during barcode lookup.", variant: "destructive" });
+          toast({ title: "Couldn't read that barcode", description: "Give it another scan in a moment.", variant: "destructive" });
         }
         return;
       }
@@ -3082,7 +3212,7 @@ export default function MealsPage() {
         toast({ title: "Not found", description: "This barcode wasn't found in Open Food Facts.", variant: "destructive" });
       }
     } catch {
-      toast({ title: "Scan error", description: "Something went wrong during barcode lookup.", variant: "destructive" });
+      toast({ title: "Couldn't read that barcode", description: "Give it another scan in a moment.", variant: "destructive" });
     } finally {
       setBarcodeFetching(false);
     }
@@ -3111,7 +3241,7 @@ export default function MealsPage() {
         quantity: barcodeProduct.quantity,
         categoryId: null,
       });
-      queryClient.invalidateQueries({ queryKey: ['/api/meals'] });
+      invalidateMealLibrary(queryClient);
       setActiveGroups(prev => { const n = new Set(prev); n.add("packaged"); return n; });
       toast({ title: "Product saved", description: `${barcodeProduct.product_name} added to your Cookbook.` });
       setBarcodeProductOpen(false);
@@ -3137,7 +3267,7 @@ export default function MealsPage() {
         });
         if (!res.ok) {
           const errData = await res.json().catch(() => ({}));
-          throw new Error(errData?.message || 'Import failed');
+          throw new Error(errData?.message || "We couldn't import this recipe.");
         }
         const imported = await res.json();
         result = await createMeal.mutateAsync({
@@ -3167,7 +3297,7 @@ export default function MealsPage() {
       toast({ title: "Recipe saved", description: recipe.name });
       return result?.id ?? null;
     } catch (err: any) {
-      toast({ title: "Import failed", description: err?.message || "Could not import this recipe.", variant: "destructive" });
+      toast({ title: "Couldn't import this recipe", description: err?.message || "Try again in a moment.", variant: "destructive" });
       return null;
     } finally {
       setWebImportingIds(prev => {
@@ -3190,9 +3320,21 @@ export default function MealsPage() {
     [meals],
   );
 
+  // PX1-W3 (fnd-px-cookbook-search-jank): the lowercased "name + ingredients"
+  // string used by the diet filter was rebuilt for every meal on every
+  // keystroke — a multi-hundred-char allocation × 884 meals. Built once per
+  // library load instead (the scoreCache below is the same pattern).
+  const mealSearchText = useMemo(() => {
+    const map = new Map<number, RecipeFields>();
+    for (const meal of meals ?? []) {
+      map.set(meal.id, { name: meal.name, ingredients: meal.ingredients ?? [] });
+    }
+    return map;
+  }, [meals]);
+
   const filteredMeals = useMemo(() => {
-    const activeSearch = searchTerm.trim().length >= 2;
-    const q = searchTerm.trim();
+    const activeSearch = deferredSearchTerm.trim().length >= 2;
+    const q = deferredSearchTerm.trim();
 
     const filtered = meals?.filter(meal => {
       // Hide planner-import placeholders from cookbook view
@@ -3202,19 +3344,23 @@ export default function MealsPage() {
       // Demo mode: never show drinks
       if (user?.isDemo && (meal.isDrink || meal.mealFormat === "drink")) return false;
       // "Recipes" source: hide user-created meals so only web/system meals show
-      if (activeSearch && searchSource === "recipes" && getMealDisplayCategory(meal) === "user_meals") return false;
+      if (activeSearch && searchSource === "recipes" && shelfForMeal(meal) === "household") return false;
+      // COOKBOOK1 — the wider library is reachable, but never browsed into. A
+      // household meets it when they search for something in it, or when they
+      // have asked for it by name. It is never part of the default shelf.
+      if (shelfForMeal(meal) === "library" && !activeSearch && !libraryOpen) return false;
       // Fuzzy + synonym search
       const matchesSearch = !activeSearch || scoreMealSearch({ name: meal.name, ingredients: meal.ingredients }, q) > 0;
       const matchesCategory = categoryFilter === "all" ||
         (allCategories.find(c => c.name === categoryFilter)?.id === meal.categoryId);
-      const cat = getMealDisplayCategory(meal);
+      const shelf = shelfForMeal(meal);
       let matchesGroup = true;
-      if (cat === "user_meals") matchesGroup = activeGroups.has("cookbook");
+      if (shelf === "household") matchesGroup = activeGroups.has("cookbook");
       // user-imported web recipes are part of the user's cookbook AND show under "Recipes"
-      else if (cat === "from_web") matchesGroup = activeGroups.has("cookbook") || activeGroups.has("recipes");
-      else if (cat === "tha_meals") matchesGroup = activeGroups.has("recipes");
-      else if (cat === "ready_meals") matchesGroup = activeGroups.has("packaged");
-      else if (cat === "drinks") matchesGroup = activeGroups.has("cookbook") || activeGroups.has("recipes");
+      else if (shelf === "web") matchesGroup = activeGroups.has("cookbook") || activeGroups.has("recipes");
+      else if (shelf === "kitchen" || shelf === "library") matchesGroup = activeGroups.has("recipes");
+      else if (shelf === "packaged") matchesGroup = activeGroups.has("packaged");
+      else if (shelf === "drinks") matchesGroup = activeGroups.has("cookbook") || activeGroups.has("recipes");
       const eff = activeAudiences.size === 0 ? new Set(["adult"]) : activeAudiences;
       let matchesAudience = false;
       if (meal.isDrink) {
@@ -3230,7 +3376,7 @@ export default function MealsPage() {
       }
       const effectivePattern = mealsDietPattern.trim() || null;
       const ctx = { dietPattern: effectivePattern, dietRestrictions: mealsDietRestrictions };
-      const mealText = [meal.name, ...(meal.ingredients ?? [])].join(' ').toLowerCase();
+      const mealText = mealSearchText.get(meal.id) ?? { name: meal.name };
       const matchesDiet = !shouldExcludeRecipe(mealText, ctx);
       const matchesUpf = !mealsUpfFilter || meal.isReadyMeal !== true;
       return matchesSearch && matchesCategory && matchesGroup && matchesAudience && matchesDiet && matchesUpf;
@@ -3252,48 +3398,65 @@ export default function MealsPage() {
         const diff = (scoreCache.get(b.id) ?? 0) - (scoreCache.get(a.id) ?? 0);
         if (diff !== 0) return diff;
       }
-      const catA = getMealDisplayCategory(a);
-      const catB = getMealDisplayCategory(b);
-      const idxA = MEAL_CATEGORY_ORDER.indexOf(catA as typeof MEAL_CATEGORY_ORDER[number]);
-      const idxB = MEAL_CATEGORY_ORDER.indexOf(catB as typeof MEAL_CATEGORY_ORDER[number]);
-      const orderA = idxA === -1 ? MEAL_CATEGORY_ORDER.length : idxA;
-      const orderB = idxB === -1 ? MEAL_CATEGORY_ORDER.length : idxB;
-      if (catA === "ready_meals" && catB === "ready_meals") {
+      const shelfA = shelfForMeal(a);
+      const shelfB = shelfForMeal(b);
+      const idxA = SHELF_ORDER.indexOf(shelfA);
+      const idxB = SHELF_ORDER.indexOf(shelfB);
+      const orderA = idxA === -1 ? SHELF_ORDER.length : idxA;
+      const orderB = idxB === -1 ? SHELF_ORDER.length : idxB;
+      if (shelfA === "packaged" && shelfB === "packaged") {
         const ingA = a.ingredients?.length ?? 999;
         const ingB = b.ingredients?.length ?? 999;
         return ingA - ingB || a.name.localeCompare(b.name);
       }
-      const catOrder = orderA - orderB;
-      if (catOrder !== 0) return catOrder;
-      // No active search: within the same category, meals with images come first
-      if (!activeSearch) {
-        const imgA = a.imageUrl ? 0 : 1;
-        const imgB = b.imageUrl ? 0 : 1;
-        if (imgA !== imgB) return imgA - imgB;
-      }
+      const shelfOrder = orderA - orderB;
+      if (shelfOrder !== 0) return shelfOrder;
+      // COOKBOOK1 — RETIRED: the images-first tiebreak.
+      //
+      // It sorted photographed meals above unphotographed ones within each
+      // shelf, which split every shelf into a photographed top and an icon-wall
+      // bottom — the room visibly degrading as you scrolled. That is a room
+      // reorganising itself around its content, which is a page's behaviour and
+      // not a room's (GEA7). A shelf now reads in one order, alphabetically,
+      // whether or not the food has had its picture taken.
       return a.name.localeCompare(b.name);
     });
-  }, [meals, searchTerm, categoryFilter, allCategories, activeGroups, activeAudiences, mealsDietPattern, mealsDietRestrictions, mealsUpfFilter, searchSource, user]);
+  }, [meals, mealSearchText, deferredSearchTerm, categoryFilter, allCategories, activeGroups, activeAudiences, mealsDietPattern, mealsDietRestrictions, mealsUpfFilter, searchSource, user]);
 
   const visibleMeals = useMemo(() => filteredMeals?.slice(0, visibleCount), [filteredMeals, visibleCount]);
 
-  const sectionCounts = useMemo(() => {
-    const counts = new Map<string, number>();
-    filteredMeals?.forEach(m => {
-      const cat = getMealDisplayCategory(m);
-      counts.set(cat, (counts.get(cat) ?? 0) + 1);
-    });
-    return counts;
-  }, [filteredMeals]);
+  /**
+   * COOKBOOK1 — RETIRED: `sectionCounts`.
+   *
+   * It rendered "· 500" beside "Wholefood Suggestions" and a count beside every
+   * other section header. A count above a shelf tells a household nothing they
+   * can use and one thing they cannot un-see: that this was produced in bulk.
+   * EXPREVIEW1 § 6 quotes the header verbatim as the moment the room announces
+   * itself as machine output, and § 8: *"it trades a large number for a small
+   * one, and 500 looks like more product than 20. It is not."*
+   *
+   * A shelf in a family cookbook is not labelled with its inventory.
+   */
+
+  /** How many recipes sit in the wider library behind the current filters. */
+  const libraryCount = useMemo(
+    () => (meals ?? []).filter(m => shelfForMeal(m) === "library").length,
+    [meals],
+  );
 
   const showSectionHeaders = useMemo(() => {
     if (!filteredMeals?.length) return false;
-    const cats = new Set(filteredMeals.map(getMealDisplayCategory));
-    return cats.size > 1;
+    const shelves = new Set(filteredMeals.map(shelfForMeal));
+    return shelves.size > 1;
   }, [filteredMeals]);
 
   const allMealIds = useMemo(() => (visibleMeals || []).map(m => m.id), [visibleMeals]);
   const { data: bulkNutritionData = [] } = useQuery<Nutrition[]>({
+    // PX1-W3 (fnd-px-cookbook-search-refetch): this key derives from the search
+    // term, so it used to mint a new cache entry and POST per keystroke. The
+    // pipeline above now runs on the deferred term (intermediate keystrokes
+    // never reach here), and placeholderData holds the previous nutrition on
+    // screen while the new visible set loads instead of blanking every badge.
     queryKey: ["/api/nutrition/bulk", allMealIds],
     queryFn: async () => {
       if (allMealIds.length === 0) return [];
@@ -3302,6 +3465,7 @@ export default function MealsPage() {
     },
     enabled: allMealIds.length > 0,
     staleTime: 5 * 60 * 1000,
+    placeholderData: (prev) => prev,
   });
   const nutritionMap = useMemo(() => {
     const map = new Map<number, Nutrition>();
@@ -3334,7 +3498,7 @@ export default function MealsPage() {
         onSubmit: () => {},
       }}
       contextBar={
-        <div className="flex items-center gap-1 rounded-lg bg-muted/50 p-1 border border-border/40 overflow-x-auto no-scrollbar" role="tablist">
+        <div className="flex items-center gap-1 rounded-lg bg-muted/50 p-1 border border-border/40 overflow-x-auto scrollbar-hide" role="tablist">
           {([
             { id: "cookbook", label: "My Cookbook", Icon: ChefHat },
             { id: "recipes", label: "Recipes", Icon: Globe },
@@ -3391,7 +3555,11 @@ export default function MealsPage() {
                 aria-label="Cookbook workspace"
                 data-testid="button-cookbook-workspace-menu"
               >
-                <img src={thaAppleLogo} alt="" className="h-[34px] w-[34px] object-contain" aria-hidden="true" />
+                {/* EXP1 — the coloured apple is retired here and NOT replaced
+                    by the stencil: a menu trigger is a tool, and the apple
+                    never carries a second meaning (GEA12). A tool gets a
+                    tool's glyph. */}
+                <MoreVertical className="h-4 w-4 text-muted-foreground" />
               </button>
             </DropdownMenuTrigger>
             <DropdownMenuContent align="end" className="w-52">
@@ -3421,7 +3589,7 @@ export default function MealsPage() {
         </div>
       }
     />
-    <div className="max-w-screen-2xl 3xl:max-w-[1920px] mx-auto px-4 sm:px-6 lg:px-8 overflow-x-clip" data-realm="cookbook">
+    <div className={`${pageContainerClass(true)} overflow-x-clip`} data-realm="cookbook">
       {/* Planner import context banner */}
       {plannerImportCtx && (
         <div className="flex items-center gap-3 rounded-lg border border-primary/20 bg-primary/5 px-3 py-2.5 mb-4">
@@ -3467,6 +3635,9 @@ export default function MealsPage() {
       <div className="flex gap-3 items-start">
       <div className="flex-1 min-w-0">
 
+      {/* UX3 — the ambient strip and the noticed-patterns panel both spoke about
+          the household rather than about the cookbook. The Companion carries them
+          now; this room stays a room of recipes. */}
 
       {user?.isDemo && !searchTerm.trim() && (
         <div className="mb-3 p-3 rounded-lg bg-primary/5 border border-primary/15 flex items-start gap-3" data-testid="demo-cookbook-intro">
@@ -3530,7 +3701,7 @@ export default function MealsPage() {
                 value={webDietPattern || "none"}
                 onValueChange={v => { setMatchMyProfile(false); setWebDietPattern(v === "none" ? "" : v); }}
               >
-                <SelectTrigger className="h-7 text-xs w-[140px]" data-testid="select-web-diet-pattern">
+                <SelectTrigger className="h-7 text-xs w-[140px]" aria-label="Diet pattern" data-testid="select-web-diet-pattern">
                   <SelectValue placeholder="Any pattern" />
                 </SelectTrigger>
                 <SelectContent>
@@ -3573,7 +3744,7 @@ export default function MealsPage() {
 
           {webSearchResults.length > 0 && (
             <div className="space-y-4">
-              <div className="grid grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5 3xl:grid-cols-6 gap-2">
+              <div className="grid grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
                 <AnimatePresence mode="popLayout">
                   {webSearchResults.map((recipe) => {
                     const isImporting = webImportingIds.has(recipe.id);
@@ -3593,7 +3764,7 @@ export default function MealsPage() {
                         exit={{ opacity: 0, scale: 0.95 }}
                         layout
                       >
-                        <Card className="overflow-hidden h-full flex flex-col cursor-pointer" onClick={() => {
+                        <Card className="overflow-hidden h-full flex flex-col cursor-pointer" role="button" tabIndex={0} onKeyDown={(e) => { if (e.target !== e.currentTarget) return; if (e.key === "Enter" || e.key === " ") { if (e.key === " ") e.preventDefault(); e.currentTarget.click(); } }} onClick={() => {
                           const webId = `web-${recipe.id}`;
                           if (expandedMealId === webId) {
                             setExpandedMealId(null);
@@ -3751,7 +3922,7 @@ export default function MealsPage() {
                                   value={String(webImportCategoryMap[recipe.id] ?? guessWebCategory(recipe) ?? "")}
                                   onValueChange={(val) => setWebImportCategoryMap(prev => ({ ...prev, [recipe.id]: Number(val) }))}
                                 >
-                                  <SelectTrigger className="flex-1" data-testid={`select-web-import-category-${recipe.id}`}>
+                                  <SelectTrigger className="flex-1" aria-label="Recipe category" data-testid={`select-web-import-category-${recipe.id}`}>
                                     <SelectValue placeholder="Category" />
                                   </SelectTrigger>
                                   <SelectContent>
@@ -3829,50 +4000,59 @@ export default function MealsPage() {
       )}
 
       {isLoading ? (
-        <div className={viewMode === 'grid' ? "grid grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5 3xl:grid-cols-6 gap-2" : "flex flex-col gap-2"}>
+        <div className={viewMode === 'grid' ? "grid grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4" : "flex flex-col gap-2"}>
           {[1, 2, 3, 4].map(i => (
-            <div key={i} className={`bg-muted animate-pulse rounded-md ${viewMode === 'grid' ? 'h-28' : 'h-16'}`} />
+            <Skeleton key={i} className={viewMode === 'grid' ? 'h-28' : 'h-16'} />
           ))}
         </div>
       ) : (
         <AnimatePresence>
           {viewMode === 'grid' ? (
-            <div className="grid grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5 3xl:grid-cols-6 gap-2">
+            <div className="grid grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
               {visibleMeals?.map((meal, index) => {
-                const cat = getMealDisplayCategory(meal);
-                const prevCat = index > 0 ? getMealDisplayCategory(visibleMeals[index - 1]) : null;
-                const isNewSection = showSectionHeaders && cat !== prevCat;
-                const infoTab = cardInfoTabs.get(meal.id) ?? 'ingredients';
-                const cardNutrition = nutritionMap.get(meal.id);
+                const shelf = shelfForMeal(meal);
+                const prevShelf = index > 0 ? shelfForMeal(visibleMeals[index - 1]) : null;
+                const isNewSection = showSectionHeaders && shelf !== prevShelf;
                 return (
                   <Fragment key={meal.id}>
                     {isNewSection && (
                       <div
-                        className={`col-span-full flex items-center gap-2 ${index > 0 ? "mt-4 pt-4 border-t border-border/50" : ""}`}
-                        data-testid={`section-header-${cat}`}
+                        className={`col-span-full flex items-baseline gap-2 ${index > 0 ? "mt-8 pt-5" : ""}`}
+                        data-testid={`section-header-${shelf}`}
                       >
-                        <span className="text-[10px] uppercase tracking-[0.12em] text-muted-foreground/70">{SECTION_LABELS[cat]}</span>
-                        {cat === "ready_meals" && <span className="text-xs text-muted-foreground/40 italic">Convenience options</span>}
-                        <span className="text-xs text-muted-foreground/35">· {sectionCounts.get(cat) ?? 0}</span>
+                        {/* COOKBOOK1 — a shelf is named, not counted, and not ruled
+                            off. The border-top and the "· N" both came down: air
+                            separates shelves now (GEA11). */}
+                        <span className="title-section text-foreground/80">{SHELF_LABELS[shelf]}</span>
                       </div>
                     )}
                     <motion.div
                       initial={{ opacity: 0, y: 12 }}
                       animate={{ opacity: 1, y: 0 }}
                       exit={{ opacity: 0, y: 12 }}
-                      transition={{ duration: 0.2, delay: index * 0.03 }}
+                      transition={{ duration: 0.2 }}
                     >
                   <Card
                     className="h-full flex flex-col group cursor-pointer overflow-hidden hover-elevate transition-all duration-200"
+                    role="button"
+                    tabIndex={0}
+                    onKeyDown={(e) => { if (e.target !== e.currentTarget) return; if (e.key === "Enter" || e.key === " ") { if (e.key === " ") e.preventDefault(); navigate(`/meals/${meal.id}`); } }}
                     onClick={(e) => {
                       e.stopPropagation();
                       navigate(`/meals/${meal.id}`);
                     }}
                     data-testid={`card-meal-${meal.id}`}
                   >
-                    <div className="relative w-full h-24 sm:h-32 overflow-hidden rounded-t-md">
+                    {/* COOKBOOK1 — the food is the hero.
+                        The image was a 96–128px letterbox carrying a black
+                        name-pill, a serves badge and a frozen badge on top of it.
+                        It is now a 4:3 plate with nothing written across it: the
+                        recipe's name sits beneath the photograph, in the house's
+                        own card type, where a name belongs. EXPREVIEW1 § 8:
+                        "You cannot pick up a card that has no face." */}
+                    <div className="relative w-full aspect-[4/3] overflow-hidden">
                       {meal.isReadyMeal && !meal.imageUrl ? (
-                        <div className="w-full h-full flex flex-col items-center justify-center gap-2 px-4 relative bg-accent/30" data-testid={`placeholder-ready-meal-${meal.id}`}>
+                        <div className="w-full h-full flex items-center justify-center relative bg-accent/30" data-testid={`placeholder-ready-meal-${meal.id}`}>
                           {meal.audience === 'baby' ? (
                             <MealWatermark type="baby" size="lg" className="inset-0 m-auto flex items-center justify-center" />
                           ) : meal.audience === 'child' ? (
@@ -3880,17 +4060,11 @@ export default function MealsPage() {
                           ) : meal.isDrink ? (
                             <MealWatermark type="drink" size="lg" className="inset-0 m-auto flex items-center justify-center" />
                           ) : null}
-                          <UtensilsCrossed className="h-10 w-10 relative z-10 text-muted-foreground/40" />
-                          <span className="text-sm font-semibold text-center leading-tight relative z-10 text-foreground">{meal.name}</span>
-                          <span className="text-[10px] uppercase tracking-[0.12em] relative z-10 text-muted-foreground/70">
-                            {meal.isDrink ? 'Drink' : meal.audience === 'baby' ? 'Baby Meal' : meal.audience === 'child' ? 'Kids Meal' : 'Ready Meal'}
-                          </span>
+                          <AppleStencil className="h-16 w-16 relative z-10 text-primary/20" />
                         </div>
                       ) : meal.mealFormat === "grouped" && !meal.imageUrl ? (
-                        <div className="w-full h-full flex flex-col items-center justify-center bg-primary/5 relative" data-testid={`placeholder-grouped-${meal.id}`}>
-                          <img src={thaAppleLogo} alt="THA" className="h-40 w-40 object-contain" />
-                          <span className="text-sm font-semibold text-center px-3 mt-1 leading-tight text-foreground">{meal.name}</span>
-                          <span className="text-[10px] uppercase tracking-[0.12em] text-muted-foreground/70 mt-0.5">Grouped Meal</span>
+                        <div className="w-full h-full flex items-center justify-center bg-primary/5 relative" data-testid={`placeholder-grouped-${meal.id}`}>
+                          <AppleStencil className="h-20 w-20 text-primary/30" />
                         </div>
                       ) : (
                         <MealImageWidget
@@ -3900,16 +4074,15 @@ export default function MealsPage() {
                           audience={meal.audience}
                           isSystemMeal={!!meal.isSystemMeal}
                           canEdit={false}
+                          showNameInPlaceholder={false}
                           onImageChange={handleMealImageChange}
                         />
                       )}
-                      {!meal.isReadyMeal && meal.imageUrl && (
-                        <div className="absolute bottom-1.5 left-1.5 z-10 flex items-center gap-1.5" data-testid={`name-overlay-meal-${meal.id}`}>
-                          <span className="bg-black/65 backdrop-blur-sm text-white text-xs font-medium px-2 py-1 rounded-md leading-tight inline-block">
-                            {meal.name}
-                          </span>
-                        </div>
-                      )}
+                      {/* The freezer portion count stays: it is a fact about the
+                          household's own freezer, not a property of the recipe,
+                          and it is the one thing that changes what they cook
+                          tonight. The serves badge came down — it is recipe
+                          metadata, and it lives on the recipe. */}
                       {freezerMeals.some(f => f.mealId === meal.id && f.remainingPortions > 0) && (
                         <div className="absolute top-1.5 left-1.5 z-10" data-testid={`badge-frozen-${meal.id}`}>
                           <Badge variant="secondary" className="bg-primary/90 text-white border-0 text-[10px]">
@@ -3918,124 +4091,39 @@ export default function MealsPage() {
                           </Badge>
                         </div>
                       )}
-                      {/* Serves badge — recipe metadata, non-interactive, top-right of image */}
-                      {meal.servings != null && meal.servings >= 1 && (
-                        <div
-                          className="absolute top-1.5 right-1.5 z-10 flex items-center gap-0.5 bg-black/45 backdrop-blur-sm text-white text-[10px] px-1.5 py-0.5 rounded-md leading-none"
-                          data-testid={`badge-serves-${meal.id}`}
-                        >
-                          <UtensilsCrossed className="h-2.5 w-2.5 shrink-0" />
-                          <span>{meal.servings}</span>
-                        </div>
-                      )}
                       {/* Recipe actions: desktop → compact dropdown, mobile → bottom sheet */}
                       <CardActionsMenu
                         meal={meal}
                         onFreezeClick={() => setAddToFreezerMealId(meal.id)}
-                        onDelete={() => deleteMeal.mutate(meal.id)}
+                        onDelete={() => setConfirmDeleteMeal({ id: meal.id, name: meal.name })}
                         onImageChange={handleMealImageChange}
                         onMobileClick={() => setActionSheetMeal(meal)}
                       />
                     </div>
-                    {/* Permanent info strip — ingredients/nutrition/intelligence tabs */}
-                    <div className="border-t border-border/50 px-2 pt-1.5 pb-2" onClick={(e) => e.stopPropagation()}>
-                      <div className="flex justify-center gap-0.5 mb-1">
-                        <button
-                          className={`text-[11px] font-medium px-2 py-0.5 rounded transition-colors ${infoTab === 'ingredients' ? 'text-foreground bg-muted' : 'text-muted-foreground hover:text-foreground'}`}
-                          onClick={() => setCardInfoTabs(prev => new Map(prev).set(meal.id, 'ingredients'))}
-                          data-testid={`tab-strip-ingredients-${meal.id}`}
-                        >
-                          Ingredients
-                        </button>
-                        <button
-                          className={`text-[11px] font-medium px-2 py-0.5 rounded transition-colors ${infoTab === 'nutrition' ? 'text-foreground bg-muted' : 'text-muted-foreground hover:text-foreground'}`}
-                          onClick={() => setCardInfoTabs(prev => new Map(prev).set(meal.id, 'nutrition'))}
-                          data-testid={`tab-strip-nutrition-${meal.id}`}
-                        >
-                          Nutrition
-                        </button>
-                        <button
-                          className={`text-[11px] font-medium px-2 py-0.5 rounded transition-colors ${infoTab === 'intelligence' ? 'text-foreground bg-muted' : 'text-muted-foreground hover:text-foreground'}`}
-                          onClick={() => setCardInfoTabs(prev => new Map(prev).set(meal.id, 'intelligence'))}
-                          data-testid={`tab-strip-intelligence-${meal.id}`}
-                        >
-                          Why Good
-                        </button>
-                      </div>
-                      <div className="min-h-[70px]">
-                        {infoTab === 'ingredients' ? (
-                          meal.ingredients.length > 0 ? (
-                            <>
-                              {/* Desktop: 2-column, 4 rows (8 slots) — 7 names + "+N more" in slot 8 */}
-                              <div className="hidden sm:grid grid-cols-2 gap-x-2 gap-y-0.5" data-testid={`strip-ingredients-desktop-${meal.id}`}>
-                                {meal.ingredients.slice(0, meal.ingredients.length > 8 ? 7 : meal.ingredients.length).map((ing, i) => (
-                                  <span key={i} className="text-[11px] text-foreground truncate leading-4">{parseIngredient(ing).name}</span>
-                                ))}
-                                {meal.ingredients.length > 8 && (
-                                  <span className="text-[11px] text-muted-foreground leading-4">+{meal.ingredients.length - 7} more</span>
-                                )}
-                              </div>
-                              {/* Mobile: single column, 3 names + overflow */}
-                              <div className="sm:hidden space-y-0.5" data-testid={`strip-ingredients-mobile-${meal.id}`}>
-                                {meal.ingredients.slice(0, 3).map((ing, i) => (
-                                  <div key={i} className="text-[11px] text-foreground truncate leading-4">{parseIngredient(ing).name}</div>
-                                ))}
-                                {meal.ingredients.length > 3 && (
-                                  <div className="text-[11px] text-muted-foreground leading-4">+{meal.ingredients.length - 3} more</div>
-                                )}
-                              </div>
-                            </>
-                          ) : (
-                            <p className="text-[11px] text-muted-foreground" data-testid={`strip-no-ingredients-${meal.id}`}>No ingredients listed</p>
-                          )
-                        ) : infoTab === 'nutrition' ? (
-                          cardNutrition && (cardNutrition.calories || cardNutrition.protein || cardNutrition.fat || cardNutrition.carbs) ? (
-                            <>
-                              {/* Desktop: 2-column, consistent height with ingredient view */}
-                              <div className="hidden sm:grid grid-cols-2 gap-x-2 gap-y-0.5" data-testid={`strip-nutrition-desktop-${meal.id}`}>
-                                {cardNutrition.calories && <span className="text-[11px] text-foreground leading-4">{cardNutrition.calories} kcal</span>}
-                                {cardNutrition.protein && <span className="text-[11px] text-foreground leading-4">{cardNutrition.protein} protein</span>}
-                                {cardNutrition.fat && <span className="text-[11px] text-foreground leading-4">{cardNutrition.fat} fat</span>}
-                                {cardNutrition.carbs && <span className="text-[11px] text-foreground leading-4">{cardNutrition.carbs} carbs</span>}
-                              </div>
-                              {/* Mobile: single column */}
-                              <div className="sm:hidden space-y-0.5" data-testid={`strip-nutrition-mobile-${meal.id}`}>
-                                {cardNutrition.calories && <div className="text-[11px] text-foreground leading-4">{cardNutrition.calories} kcal</div>}
-                                {cardNutrition.protein && <div className="text-[11px] text-foreground leading-4">{cardNutrition.protein} protein</div>}
-                                {cardNutrition.fat && <div className="text-[11px] text-foreground leading-4">{cardNutrition.fat} fat</div>}
-                                {cardNutrition.carbs && <div className="text-[11px] text-foreground leading-4">{cardNutrition.carbs} carbs</div>}
-                              </div>
-                            </>
-                          ) : (
-                            <p className="text-[11px] text-muted-foreground" data-testid={`strip-no-nutrition-${meal.id}`}>Nutrition not yet analysed</p>
-                          )
-                        ) : (
-                          <CookbookMealIntelligenceStrip
-                            mealId={meal.id}
-                            active={infoTab === 'intelligence'}
-                          />
-                        )}
-                      </div>
+                    {/* COOKBOOK1 — RETIRED: the in-card tab strip and the
+                        six-icon action bar.
+
+                        The strip put Ingredients / Nutrition / "Why Good" tabs
+                        INSIDE every card, and the footer put six unlabelled icon
+                        buttons beneath them — Qty, Quick List, Freeze, Planner,
+                        Analyse, Basket. EXPREVIEW1 § 6 counted the cost exactly:
+                        "six unlabelled icon buttons... Multiply by twelve and the
+                        room contains seventy-two unlabelled controls."
+
+                        Every one of those six actions already existed in
+                        `CardActionsMenu` on the image above — View recipe, Add to
+                        planner, Add to basket, Analyse, Freeze — so the bar was a
+                        duplicate owner of the card's actions, not a second way to
+                        reach them (GEA18). Removing it costs no capability at all.
+
+                        Ingredients and nutrition belong to the recipe, and the
+                        recipe is one tap away. A shelf shows you the food and its
+                        name; you pick a book up to read it. */}
+                    <div className="px-3 py-2.5">
+                      <span className="title-card text-foreground line-clamp-2" data-testid={`text-meal-name-${meal.id}`}>
+                        {meal.name}
+                      </span>
                     </div>
-                    {/* CardFooter: hidden on mobile — actions accessible via action sheet or meal detail page */}
-                    <CardFooter className="hidden sm:flex py-2 px-3" onClick={(e) => e.stopPropagation()}>
-                      <MealActionBar
-                        mealId={meal.id}
-                        mealName={meal.name}
-                        ingredients={meal.ingredients}
-                        isReadyMeal={!!meal.isReadyMeal}
-                        isDrink={!!meal.isDrink}
-                        audience={meal.audience || "adult"}
-                        isFreezerEligible={!!meal.isFreezerEligible}
-                        onFreezeClick={() => setAddToFreezerMealId(meal.id)}
-                        servings={meal.servings}
-                        sourceUrl={meal.sourceUrl}
-                        mealFormat={meal.mealFormat}
-                        instructions={meal.instructions}
-                        showListButton
-                        onAddToQuickList={handleAddToListFromCookbook}
-                      />
-                    </CardFooter>
                   </Card>
                 </motion.div>
                   </Fragment>
@@ -4045,29 +4133,30 @@ export default function MealsPage() {
           ) : (
             <div className="flex flex-col gap-2">
               {visibleMeals?.map((meal, index) => {
-                const cat = getMealDisplayCategory(meal);
-                const prevCat = index > 0 ? getMealDisplayCategory(visibleMeals[index - 1]) : null;
-                const isNewSection = showSectionHeaders && cat !== prevCat;
+                const shelf = shelfForMeal(meal);
+                const prevShelf = index > 0 ? shelfForMeal(visibleMeals[index - 1]) : null;
+                const isNewSection = showSectionHeaders && shelf !== prevShelf;
                 return (
                   <Fragment key={meal.id}>
                     {isNewSection && (
                       <div
-                        className={`flex items-center gap-2 ${index > 0 ? "mt-4 pt-4 border-t border-border/50" : ""}`}
-                        data-testid={`section-header-list-${cat}`}
+                        className={`flex items-baseline gap-2 ${index > 0 ? "mt-8 pt-5" : ""}`}
+                        data-testid={`section-header-list-${shelf}`}
                       >
-                        <span className="text-[10px] uppercase tracking-[0.12em] text-muted-foreground/70">{SECTION_LABELS[cat]}</span>
-                        {cat === "ready_meals" && <span className="text-xs text-muted-foreground/40 italic">Convenience options</span>}
-                        <span className="text-xs text-muted-foreground/35">· {sectionCounts.get(cat) ?? 0}</span>
+                        <span className="title-section text-foreground/80">{SHELF_LABELS[shelf]}</span>
                       </div>
                     )}
                     <motion.div
                       initial={{ opacity: 0, x: -12 }}
                       animate={{ opacity: 1, x: 0 }}
                       exit={{ opacity: 0, x: -12 }}
-                      transition={{ duration: 0.15, delay: index * 0.02 }}
+                      transition={{ duration: 0.15 }}
                     >
                   <Card
                     className="group cursor-pointer"
+                    role="button"
+                    tabIndex={0}
+                    onKeyDown={(e) => { if (e.target !== e.currentTarget) return; if (e.key === "Enter" || e.key === " ") { if (e.key === " ") e.preventDefault(); navigate(`/meals/${meal.id}`); } }}
                     onClick={() => navigate(`/meals/${meal.id}`)}
                     data-testid={`card-meal-${meal.id}`}
                   >
@@ -4081,7 +4170,7 @@ export default function MealsPage() {
                           ) : meal.isDrink ? (
                             <MealWatermark type="drink" size="sm" className="inset-0 m-auto flex items-center justify-center" />
                           ) : null}
-                          <UtensilsCrossed className="h-6 w-6 relative z-10 text-muted-foreground/40" />
+                          <AppleStencil className="h-12 w-12 relative z-10 text-primary/20" />
                           <span className="text-[10px] uppercase tracking-[0.12em] relative z-10 text-muted-foreground/70">
                             {meal.audience === 'baby' ? 'Baby Meal' : meal.audience === 'child' ? 'Kids Meal' : 'Ready Meal'}
                           </span>
@@ -4092,7 +4181,7 @@ export default function MealsPage() {
                         </div>
                       ) : meal.mealFormat === "grouped" && !meal.imageUrl ? (
                         <div className="w-24 sm:w-28 shrink-0 overflow-hidden rounded-l-md flex flex-col items-center justify-center bg-primary/5" data-testid={`placeholder-grouped-list-${meal.id}`}>
-                          <img src={thaAppleLogo} alt="THA" className="h-24 w-24 object-contain" />
+                          <AppleStencil className="h-20 w-20 text-primary/30" />
                         </div>
                       ) : (
                         <div className="w-24 sm:w-28 shrink-0 overflow-hidden rounded-l-md relative">
@@ -4156,8 +4245,9 @@ export default function MealsPage() {
                             <Button
                               variant="ghost"
                               size="icon"
-                              className="text-muted-foreground invisible group-hover:visible self-end"
-                              onClick={(e) => { e.stopPropagation(); deleteMeal.mutate(meal.id); }}
+                              className="text-muted-foreground hover-reveal group-hover:opacity-100 transition-opacity self-end"
+                              onClick={(e) => { e.stopPropagation(); setConfirmDeleteMeal({ id: meal.id, name: meal.name }); }}
+                              aria-label={`Delete ${meal.name}`}
                               data-testid={`button-delete-meal-${meal.id}`}
                             >
                               <Trash2 className="h-4 w-4" />
@@ -4168,6 +4258,7 @@ export default function MealsPage() {
                         <button
                           className="sm:hidden absolute top-2 right-2 z-10 h-7 w-7 bg-muted/80 rounded-md flex items-center justify-center text-muted-foreground"
                           onClick={(e) => { e.stopPropagation(); setActionSheetMeal(meal); }}
+                          aria-label="Recipe actions"
                           data-testid={`button-card-actions-${meal.id}`}
                         >
                           <MoreVertical className="h-3.5 w-3.5" />
@@ -4204,7 +4295,7 @@ export default function MealsPage() {
               </p>
             </div>
           ) : (
-            <div className="grid grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5 3xl:grid-cols-6 gap-2">
+            <div className="grid grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
               {householdVariants.map(variant => {
                 const originalName = variant.householdSafeFor?.originalMealName ?? null;
                 return (
@@ -4212,7 +4303,7 @@ export default function MealsPage() {
                     {/* Image / placeholder */}
                     <div className="relative w-full h-28 bg-teal-50 dark:bg-teal-950/30 flex flex-col items-center justify-center gap-1">
                       {variant.imageUrl ? (
-                        <img src={variant.imageUrl} alt={variant.name} className="w-full h-full object-cover" />
+                        <img src={variant.imageUrl} alt={variant.name} loading="lazy" decoding="async" className="w-full h-full object-cover" />
                       ) : (
                         <>
                           <Shield className="h-8 w-8 text-teal-400/60" />
@@ -4323,23 +4414,35 @@ export default function MealsPage() {
               </div>
             </Card>
           ) : (
-            <div className="grid grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5 3xl:grid-cols-6 gap-2">
+            <div className="grid grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
               {freezerMeals.map((frozen, index) => {
                 const meal = meals?.find(m => m.id === frozen.mealId);
                 const portionPercent = frozen.totalPortions > 0 ? (frozen.remainingPortions / frozen.totalPortions) * 100 : 0;
-                const isExpired = frozen.expiryDate && new Date(frozen.expiryDate) < new Date();
-                const daysUntilExpiry = frozen.expiryDate ? Math.ceil((new Date(frozen.expiryDate).getTime() - Date.now()) / (1000 * 60 * 60 * 24)) : null;
+                // CONV1 P6 / BEH-6 + SCH-4 — "fix the comparison before the column type;
+                // the comparison is what harms". Both lines below compared a stored civil
+                // date against an instant:
+                //   new Date(frozen.expiryDate) < new Date()
+                // parsed the bare date as UTC MIDNIGHT and compared it to a LOCAL instant,
+                // so the badge flipped at 01:00 BST and a UK household lost the whole final
+                // day; and Math.ceil over epoch-ms turned a 23/25-hour DST day into a whole
+                // day, letting "expires in 1 day" and "expired" both be true at once.
+                // Civil dates have no frame to mix and no hours to lose. Expiry day itself
+                // is NOT expired — the household keeps their last day.
+                const expiryOn = parseCivilDate(frozen.expiryDate);
+                const todayForHousehold = householdToday(new Date(), householdZone);
+                const isExpired = expiryOn !== null && compareCivilDates(expiryOn, todayForHousehold) < 0;
+                const daysUntilExpiry = expiryOn !== null ? civilDaysBetween(todayForHousehold, expiryOn) : null;
                 return (
                   <motion.div
                     key={frozen.id}
                     initial={{ opacity: 0, y: 12 }}
                     animate={{ opacity: 1, y: 0 }}
-                    transition={{ duration: 0.2, delay: index * 0.03 }}
+                    transition={{ duration: 0.2 }}
                   >
                     <Card className={`h-full flex flex-col overflow-hidden ${isExpired ? 'border-red-400/50' : 'border-border'}`} data-testid={`card-freezer-${frozen.id}`}>
                       <div className="relative w-full h-28 overflow-hidden rounded-t-md bg-accent/30">
                         {meal?.imageUrl ? (
-                          <img src={meal.imageUrl} alt={meal.name} className="w-full h-full object-cover opacity-70" />
+                          <img src={meal.imageUrl} alt={meal.name} loading="lazy" decoding="async" className="w-full h-full object-cover opacity-70" />
                         ) : (
                           <div className="w-full h-full flex items-center justify-center">
                             <Snowflake className="h-12 w-12 text-muted-foreground/40" />
@@ -4385,8 +4488,8 @@ export default function MealsPage() {
                           />
                         </div>
                         <p className="text-xs text-muted-foreground">
-                          Frozen {new Date(frozen.frozenDate).toLocaleDateString()}
-                          {frozen.expiryDate && ` · Expires ${new Date(frozen.expiryDate).toLocaleDateString()}`}
+                          Frozen {displayCivilDate(frozen.frozenDate)}
+                          {frozen.expiryDate && ` · Expires ${displayCivilDate(frozen.expiryDate)}`}
                         </p>
                         {frozen.notes && <p className="text-xs text-muted-foreground italic">{frozen.notes}</p>}
                         <NutritionBadges mealId={frozen.mealId} nutrition={nutritionMap.get(frozen.mealId)} />
@@ -4429,6 +4532,7 @@ export default function MealsPage() {
                               variant="ghost"
                               className="text-destructive shrink-0"
                               onClick={() => deleteFreezerMutation.mutate(frozen.id)}
+                              aria-label="Remove from freezer"
                               data-testid={`button-delete-freezer-${frozen.id}`}
                             >
                               <Trash2 className="h-4 w-4" />
@@ -4442,6 +4546,7 @@ export default function MealsPage() {
                               variant="ghost"
                               className="text-destructive"
                               onClick={() => deleteFreezerMutation.mutate(frozen.id)}
+                              aria-label="Remove from freezer"
                               data-testid={`button-delete-freezer-${frozen.id}`}
                             >
                               <Trash2 className="h-4 w-4" />
@@ -4458,6 +4563,10 @@ export default function MealsPage() {
         </div>
       )}
 
+      {/* COOKBOOK1 — "Show more (836 remaining)" is gone.
+          A number that large, attached to a button, is the room telling a
+          household how much machine output is stacked behind the part they can
+          see. The button now says what it does and nothing else. */}
       {!isLoading && filteredMeals && visibleCount < filteredMeals.length && (
         <div className="flex flex-col items-center gap-1 py-6">
           <Button
@@ -4466,24 +4575,79 @@ export default function MealsPage() {
             onClick={() => setVisibleCount(c => c + 48)}
             data-testid="button-load-more-meals"
           >
-            Show more ({filteredMeals.length - visibleCount} remaining)
+            More recipes
           </Button>
         </div>
       )}
 
-      {!isLoading && filteredMeals?.length === 0 && !webSearchResults.length && !webIsSearching && !productResults.length && !productIsSearching && (
-        <div className="text-center py-20">
-          <div className="w-20 h-20 bg-muted rounded-full flex items-center justify-center mx-auto mb-4">
-            <ChefHat className="h-10 w-10 text-muted-foreground" />
-          </div>
-          <h3 className="text-base font-medium mb-2">No meals found</h3>
-          <p className="text-muted-foreground">
-            {searchTerm.trim().length >= 2 
-              ? "No local matches. Web results will appear below if found."
-              : "Try creating a new meal to get started."
-            }
+      {/* COOKBOOK1 — the door to the wider library.
+          Shown only when a household is browsing (not searching — a search
+          already reaches into the library), only when there is a library to
+          open, and only while it is still shut. It states a fact and offers a
+          choice; it does not recommend, and it does not decide (GEA21, GEA23). */}
+      {!isLoading && !mealsError && !libraryOpen && libraryCount > 0 && deferredSearchTerm.trim().length < 2 && (
+        <div className="flex flex-col items-center gap-2 py-8 text-center">
+          <p className="text-sm text-muted-foreground max-w-md">
+            There is a wider library of recipe variations behind the cookbook.
+            Searching already looks inside it.
           </p>
+          <Button
+            variant="ghost"
+            className="realm-banner-btn"
+            onClick={() => setLibraryOpen(true)}
+            data-testid="button-open-wider-library"
+          >
+            Open the wider library
+          </Button>
         </div>
+      )}
+
+      {/* PROD1 — the Cookbook's failed load. It rendered NOTHING before this
+          branch existed: `meals` is undefined on error, so `filteredMeals` is
+          undefined too, and every guard below is written `filteredMeals?.length`
+          — the grid, the "show more" and the empty state all fell through their
+          optional chain together, leaving blank space under the header. */}
+      {!isLoading && mealsError && (
+        <LoadError
+          what="your cookbook"
+          onRetry={() => refetchMeals()}
+          description="Nothing has been lost — your meals are safe. This is a problem at our end."
+          data-testid="error-cookbook"
+        />
+      )}
+
+      {!isLoading && !mealsError && filteredMeals?.length === 0 && !webSearchResults.length && !webIsSearching && !productResults.length && !productIsSearching && (
+        // PROD1 — two different absences, told apart. A search that matched nothing
+        // is `filtered` (the cookbook still has meals); a cookbook with no meals at
+        // all is `empty` — and that one now carries the action it always lacked.
+        // An empty cookbook whose only words were "try creating a new meal", with
+        // no button to do it, was a dead end on a household's very first visit.
+        searchTerm.trim().length >= 2 ? (
+          <EmptyState
+            variant="filtered"
+            icon={ChefHat}
+            title="No meals found"
+            description="No local matches. Web results will appear below if found."
+            data-testid="empty-cookbook-filtered"
+          />
+        ) : (
+          <EmptyState
+            variant="empty"
+            icon={ChefHat}
+            title="Your cookbook is empty"
+            description="Add the meals your household already cooks, and THA will plan, shop and check against them."
+            action={
+              // Reuses the SAME control the header's "Add Recipe" primary CTA already
+              // drives (`CreateMealDialog`'s `externalOpen`) — one way to add a meal,
+              // reached from two places. It does not open a second dialog of its own.
+              <Button variant="default" onClick={() => setCookbookAddRecipeOpen(true)} data-testid="button-empty-create-meal">
+                <Plus className="w-4 h-4 mr-1.5" aria-hidden="true" />
+                Add your first meal
+              </Button>
+            }
+            data-testid="empty-cookbook"
+          />
+        )
       )}
 
       {(productResults.length > 0 || productIsSearching) && searchSource !== "recipes" && (
@@ -4501,7 +4665,7 @@ export default function MealsPage() {
 
           {productResults.length > 0 && (
             <div className="space-y-4">
-              <div className="grid grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5 3xl:grid-cols-6 gap-2">
+              <div className="grid grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
                 <AnimatePresence mode="popLayout">
                   {productResults.map((product) => {
                     const productKey = product.barcode || product.product_name;
@@ -4561,7 +4725,7 @@ export default function MealsPage() {
                               </div>
                               {thaRating != null && (
                                 <div className="mt-2" data-testid={`rating-product-${productKey}`}>
-                                  <ScoreBadge score={thaRating} size={20} />
+                                  <AppleRating rating={thaRating} sizePx={20} showTooltip={false} animate={false} />
                                 </div>
                               )}
                               {product.nutriments?.calories && (
@@ -4579,7 +4743,7 @@ export default function MealsPage() {
                                   value={String(productCategoryMap[productKey] ?? "")}
                                   onValueChange={(val) => setProductCategoryMap(prev => ({ ...prev, [productKey]: Number(val) }))}
                                 >
-                                  <SelectTrigger className="flex-1" data-testid={`select-product-category-${productKey}`}>
+                                  <SelectTrigger className="flex-1" aria-label="Product category" data-testid={`select-product-category-${productKey}`}>
                                     <SelectValue placeholder="Category" />
                                   </SelectTrigger>
                                   <SelectContent>
@@ -4698,7 +4862,7 @@ export default function MealsPage() {
                 value={webDietPattern || "none"}
                 onValueChange={v => { setMatchMyProfile(false); setWebDietPattern(v === "none" ? "" : v); }}
               >
-                <SelectTrigger className="h-7 text-xs w-[140px]" data-testid="select-web-diet-pattern">
+                <SelectTrigger className="h-7 text-xs w-[140px]" aria-label="Diet pattern" data-testid="select-web-diet-pattern">
                   <SelectValue placeholder="Any pattern" />
                 </SelectTrigger>
                 <SelectContent>
@@ -4741,7 +4905,7 @@ export default function MealsPage() {
 
           {webSearchResults.length > 0 && (
             <div className="space-y-4">
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5 3xl:grid-cols-6 gap-4">
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
                 <AnimatePresence mode="popLayout">
                   {webSearchResults.map((recipe) => {
                     const isImporting = webImportingIds.has(recipe.id);
@@ -4761,7 +4925,7 @@ export default function MealsPage() {
                         exit={{ opacity: 0, scale: 0.95 }}
                         layout
                       >
-                        <Card className="overflow-hidden h-full flex flex-col cursor-pointer" onClick={() => {
+                        <Card className="overflow-hidden h-full flex flex-col cursor-pointer" role="button" tabIndex={0} onKeyDown={(e) => { if (e.target !== e.currentTarget) return; if (e.key === "Enter" || e.key === " ") { if (e.key === " ") e.preventDefault(); e.currentTarget.click(); } }} onClick={() => {
                           const webId = `web-${recipe.id}`;
                           if (expandedMealId === webId) {
                             setExpandedMealId(null);
@@ -4919,7 +5083,7 @@ export default function MealsPage() {
                                   value={String(webImportCategoryMap[recipe.id] ?? guessWebCategory(recipe) ?? "")}
                                   onValueChange={(val) => setWebImportCategoryMap(prev => ({ ...prev, [recipe.id]: Number(val) }))}
                                 >
-                                  <SelectTrigger className="flex-1" data-testid={`select-web-import-category-${recipe.id}`}>
+                                  <SelectTrigger className="flex-1" aria-label="Recipe category" data-testid={`select-web-import-category-${recipe.id}`}>
                                     <SelectValue placeholder="Category" />
                                   </SelectTrigger>
                                   <SelectContent>
@@ -5013,18 +5177,19 @@ export default function MealsPage() {
             <div className="space-y-2">
               <label className="text-sm font-medium">Number of Portions</label>
               <div className="flex items-center gap-3">
-                <Button size="icon" variant="outline" onClick={() => setFreezerPortions(Math.max(1, freezerPortions - 1))} data-testid="button-portions-minus">
+                <Button size="icon" variant="outline" aria-label="Decrease portions" onClick={() => setFreezerPortions(Math.max(1, freezerPortions - 1))} data-testid="button-portions-minus">
                   <Minus className="h-4 w-4" />
                 </Button>
                 <span className="text-2xl font-semibold w-12 text-center" data-testid="text-portions-count">{freezerPortions}</span>
-                <Button size="icon" variant="outline" onClick={() => setFreezerPortions(freezerPortions + 1)} data-testid="button-portions-plus">
+                <Button size="icon" variant="outline" aria-label="Increase portions" onClick={() => setFreezerPortions(freezerPortions + 1)} data-testid="button-portions-plus">
                   <Plus className="h-4 w-4" />
                 </Button>
               </div>
             </div>
             <div className="space-y-2">
-              <label className="text-sm font-medium">Batch Label (optional)</label>
+              <label htmlFor="freezer-batch-label" className="text-sm font-medium">Batch Label (optional)</label>
               <Input
+                id="freezer-batch-label"
                 placeholder="e.g. Sunday batch cook"
                 value={freezerLabel}
                 onChange={(e) => setFreezerLabel(e.target.value)}
@@ -5032,8 +5197,9 @@ export default function MealsPage() {
               />
             </div>
             <div className="space-y-2">
-              <label className="text-sm font-medium">Notes (optional)</label>
+              <label htmlFor="freezer-notes" className="text-sm font-medium">Notes (optional)</label>
               <Input
+                id="freezer-notes"
                 placeholder="e.g. Extra spicy version"
                 value={freezerNotes}
                 onChange={(e) => setFreezerNotes(e.target.value)}
@@ -5043,7 +5209,7 @@ export default function MealsPage() {
           </div>
           <DialogFooter>
             <Button variant="outline" onClick={() => setAddToFreezerMealId(null)} data-testid="button-cancel-freeze">Cancel</Button>
-            <Button
+            <Button variant="default"
               className="bg-primary text-primary-foreground"
               disabled={addToFreezerMutation.isPending}
               onClick={() => {
@@ -5098,7 +5264,7 @@ export default function MealsPage() {
               <div>
                 <span className="text-[10px] font-semibold text-muted-foreground/60 uppercase tracking-wider">Category</span>
                 <Select value={categoryFilter} onValueChange={setCategoryFilter}>
-                  <SelectTrigger className="h-8 text-xs w-full mt-1.5" data-testid="select-category-filter">
+                  <SelectTrigger className="h-8 text-xs w-full mt-1.5" aria-label="Filter by category" data-testid="select-category-filter">
                     <SelectValue placeholder="All Categories" />
                   </SelectTrigger>
                   <SelectContent>
@@ -5153,6 +5319,7 @@ export default function MealsPage() {
                     <Switch
                       checked={matchMyProfile}
                       onCheckedChange={setMatchMyProfile}
+                      aria-label="Match my profile"
                       data-testid="toggle-match-profile"
                     />
                     <span className="text-xs font-medium">Match my profile</span>
@@ -5161,7 +5328,7 @@ export default function MealsPage() {
                     value={mealsDietPattern || "none"}
                     onValueChange={v => { setMatchMyProfile(false); const p = v === "none" ? "" : v; setMealsDietPattern(p); setWebDietPattern(p); }}
                   >
-                    <SelectTrigger className="h-7 text-xs w-full" data-testid="select-meals-diet-pattern">
+                    <SelectTrigger className="h-7 text-xs w-full" aria-label="Diet pattern" data-testid="select-meals-diet-pattern">
                       <SelectValue placeholder="Any diet pattern" />
                     </SelectTrigger>
                     <SelectContent>
@@ -5198,6 +5365,10 @@ export default function MealsPage() {
                       className="h-7 text-xs"
                       onClick={() => { setMatchMyProfile(false); setMealsUpfFilter(prev => !prev); }}
                       data-testid="toggle-meals-upf-filter"
+                      /* Trust & Clarity (LHXP3): expand the bare acronym on hover.
+                         "UPF" is explained in Profile (UPFInfoModal) but shown raw
+                         here — an unexplained abbreviation the household may not know. */
+                      title="UPF means ultra-processed food"
                     >
                       <Leaf className={`h-3 w-3 mr-1 ${mealsUpfFilter ? "text-primary" : ""}`} />
                       Hide High-UPF
@@ -5287,7 +5458,7 @@ export default function MealsPage() {
                 >
                   Skip
                 </Button>
-                <Button onClick={handlePlannerLink}>
+                <Button variant="default" onClick={handlePlannerLink}>
                   <CalendarDays className="h-4 w-4 mr-1.5" />
                   {plannerImportCtx.plannerResolve ? "Use this recipe" : "Add to planner"}
                 </Button>
@@ -5321,6 +5492,8 @@ export default function MealsPage() {
                   <img
                     src={barcodeProduct.image_url}
                     alt={barcodeProduct.product_name}
+                    loading="lazy"
+                    decoding="async"
                     className="h-28 w-auto object-contain rounded-md"
                   />
                 </div>
@@ -5341,7 +5514,7 @@ export default function MealsPage() {
                   <Badge variant="outline" className="text-xs">NOVA {barcodeProduct.nova_group}</Badge>
                 )}
                 {barcodeProduct.upfAnalysis?.thaRating && (
-                  <ScoreBadge score={barcodeProduct.upfAnalysis.thaRating} size={20} />
+                  <AppleRating rating={barcodeProduct.upfAnalysis.thaRating} sizePx={20} showTooltip={false} animate={false} />
                 )}
               </div>
               {barcodeProduct.nutriments?.calories && (
@@ -5356,7 +5529,7 @@ export default function MealsPage() {
             <Button variant="outline" onClick={() => { setBarcodeProductOpen(false); setBarcodeProduct(null); }} data-testid="button-barcode-cancel">
               Cancel
             </Button>
-            <Button
+            <Button variant="default"
               onClick={handleSaveBarcodeProduct}
               disabled={barcodeSaving}
               data-testid="button-barcode-save"
@@ -5379,9 +5552,29 @@ export default function MealsPage() {
       onAddToFreezer={(mealId) => setAddToFreezerMealId(mealId)}
       isSystemMeal={!!actionSheetMeal?.isSystemMeal}
       onImageChange={handleMealImageChange}
-      onDelete={actionSheetMeal && !actionSheetMeal.isSystemMeal ? () => { setActionSheetMeal(null); deleteMeal.mutate(actionSheetMeal.id); } : undefined}
+      onDelete={actionSheetMeal && !actionSheetMeal.isSystemMeal ? () => { const m = actionSheetMeal; setActionSheetMeal(null); setConfirmDeleteMeal({ id: m.id, name: m.name }); } : undefined}
       onAddToQuickList={handleAddToListFromCookbook}
     />
+
+    <AlertDialog open={confirmDeleteMeal !== null} onOpenChange={(open) => { if (!open) setConfirmDeleteMeal(null); }}>
+      <AlertDialogContent data-testid="dialog-delete-meal">
+        <AlertDialogHeader>
+          <AlertDialogTitle>Delete {confirmDeleteMeal?.name}?</AlertDialogTitle>
+          <AlertDialogDescription>
+            The recipe and its ingredients will be removed from your cookbook. This can't be undone.
+          </AlertDialogDescription>
+        </AlertDialogHeader>
+        <AlertDialogFooter>
+          <AlertDialogCancel data-testid="button-delete-meal-cancel">Keep it</AlertDialogCancel>
+          <AlertDialogAction
+            onClick={() => { if (confirmDeleteMeal) deleteMeal.mutate(confirmDeleteMeal.id); setConfirmDeleteMeal(null); }}
+            data-testid="button-delete-meal-confirm"
+          >
+            Delete
+          </AlertDialogAction>
+        </AlertDialogFooter>
+      </AlertDialogContent>
+    </AlertDialog>
     </div>
     </>
   );
@@ -5480,6 +5673,7 @@ function VoiceMealDialog({ open, onOpenChange, onTranscript }: {
             </p>
             <Input
               placeholder="e.g. Spaghetti Bolognese"
+              aria-label="Meal name"
               value={transcript}
               onChange={(e) => setTranscript(e.target.value)}
               autoFocus
@@ -5497,6 +5691,7 @@ function VoiceMealDialog({ open, onOpenChange, onTranscript }: {
                     ? "bg-destructive hover:bg-destructive/90 animate-pulse"
                     : "bg-primary hover:bg-primary/90"
                 }`}
+                aria-label={listening ? "Stop listening" : "Start speaking"}
                 data-testid="button-voice-mic"
               >
                 <Mic className="h-7 w-7 text-white" />
@@ -5515,7 +5710,7 @@ function VoiceMealDialog({ open, onOpenChange, onTranscript }: {
         )}
         <DialogFooter>
           <Button variant="outline" onClick={() => handleClose(false)}>Cancel</Button>
-          <Button onClick={handleConfirm} disabled={!transcript.trim()} data-testid="button-voice-confirm">
+          <Button variant="default" onClick={handleConfirm} disabled={!transcript.trim()} data-testid="button-voice-confirm">
             Use this
           </Button>
         </DialogFooter>
@@ -5550,7 +5745,7 @@ function AddMealGatewayDialog({ onScan }: { onScan: () => void }) {
     <>
       <Dialog open={open} onOpenChange={setOpen}>
         <DialogTrigger asChild>
-          <Button title="Add Recipe" className="px-2 sm:px-4 realm-banner-btn" data-testid="button-add-meal">
+          <Button variant="default" title="Add Recipe" className="px-2 sm:px-4 realm-banner-btn" data-testid="button-add-meal">
             <Plus className="h-4 w-4 sm:mr-2" />
             <span className="hidden sm:inline">Add Recipe</span>
           </Button>
@@ -5789,6 +5984,7 @@ function ImportRecipeDialog({ externalOpen, onExternalOpenChange }: { externalOp
                 <Input
                   data-testid="input-import-recipe-url"
                   type="url"
+                  aria-label="Recipe link"
                   placeholder="https://..."
                   value={url}
                   onChange={(e) => { setUrl(e.target.value); setFailureMsg(null); }}
@@ -5796,7 +5992,7 @@ function ImportRecipeDialog({ externalOpen, onExternalOpenChange }: { externalOp
                   disabled={isImporting}
                   className="flex-1"
                 />
-                <Button
+                <Button variant="default"
                   data-testid="button-import-fetch"
                   onClick={handleImportUrl}
                   disabled={isImporting || !url.trim()}
@@ -5815,13 +6011,14 @@ function ImportRecipeDialog({ externalOpen, onExternalOpenChange }: { externalOp
             <TabsContent value="text" className="space-y-3 mt-3">
               <Textarea
                 data-testid="input-import-recipe-text"
+                aria-label="Recipe text"
                 placeholder={"Paste recipe text here - from a TikTok caption, blog, or anywhere else.\n\nE.g.:\nEasy Pasta\nIngredients: 200g pasta, 2 cloves garlic...\nMethod: Boil pasta, fry garlic..."}
                 value={pastedText}
                 onChange={(e) => { setPastedText(e.target.value); setFailureMsg(null); }}
                 disabled={isImporting}
                 className="min-h-[140px] text-sm resize-none"
               />
-              <Button
+              <Button variant="default"
                 data-testid="button-import-text"
                 onClick={handleImportText}
                 disabled={isImporting || !pastedText.trim()}
@@ -5832,7 +6029,7 @@ function ImportRecipeDialog({ externalOpen, onExternalOpenChange }: { externalOp
               </Button>
               {!failureMsg && (
                 <p className="text-xs text-muted-foreground">
-                  AI will extract the title, ingredients, and steps. You review before saving.
+                  The title, ingredients and steps are read off the page. You review them before anything is saved.
                 </p>
               )}
             </TabsContent>
@@ -5900,6 +6097,9 @@ function CreateMealDialog({ externalOpen, onExternalOpenChange, initialName, onS
   const [ingredientSource, setIngredientSource] = useState("");
   const [ingredientDecision, setIngredientDecision] = useState(false);
   const [smartMealResults, setSmartMealResults] = useState<SmartMealResult[] | null>(null);
+  // NUTPLAN1 — what the safety gate withheld, in the household's own words.
+  // A shortened list must never be presented as if it were the whole answer.
+  const [smartMealWithheldNote, setSmartMealWithheldNote] = useState<string | null>(null);
   const [isFindingMeals, setIsFindingMeals] = useState(false);
 
   const isIngredientList = (text: string): boolean => {
@@ -5963,6 +6163,7 @@ function CreateMealDialog({ externalOpen, onExternalOpenChange, initialName, onS
     setIngredientSource("");
     setIngredientDecision(false);
     setSmartMealResults(null);
+    setSmartMealWithheldNote(null);
     setIsFindingMeals(false);
     speechTranscriptRef.current = "";
     // Reset before stopping so onend doesn't falsely trigger "no speech captured"
@@ -6155,8 +6356,12 @@ function CreateMealDialog({ externalOpen, onExternalOpenChange, initialName, onS
         setImportFailureMsg((err as any).message || "Could not find meals.");
         return;
       }
-      const data: SmartMealResult[] = await res.json();
-      setSmartMealResults(data);
+      // NUTPLAN1 — the route now returns `{ meals, withheldForSafety?, withheldNote? }`
+      // because it passes every candidate through the canonical household dietary
+      // safety gate before answering.
+      const data: { meals: SmartMealResult[]; withheldNote?: string } = await res.json();
+      setSmartMealResults(data.meals ?? []);
+      setSmartMealWithheldNote(data.withheldNote ?? null);
     } catch {
       setImportFailureMsg("Could not reach the server. Check your connection and try again.");
     } finally {
@@ -6346,7 +6551,7 @@ function CreateMealDialog({ externalOpen, onExternalOpenChange, initialName, onS
     <Dialog open={open} onOpenChange={handleDialogOpenChange}>
       {externalOpen === undefined && (
         <DialogTrigger asChild>
-          <Button title="Add Recipe" className="px-2 sm:px-4 realm-banner-btn" data-testid="button-add-meal">
+          <Button variant="default" title="Add Recipe" className="px-2 sm:px-4 realm-banner-btn" data-testid="button-add-meal">
             <Plus className="h-4 w-4 sm:mr-2" />
             <span className="hidden sm:inline">Add Recipe</span>
           </Button>
@@ -6370,6 +6575,7 @@ function CreateMealDialog({ externalOpen, onExternalOpenChange, initialName, onS
                 <div className="relative flex-1">
                   <Input
                     placeholder={listening ? "Listening… speak your recipe" : "Paste a URL or recipe text to import…"}
+                    aria-label="Recipe URL or text"
                     value={unifiedInput}
                     onChange={e => { setUnifiedInput(e.target.value); setImportFailureMsg(null); }}
                     onKeyDown={e => { if (e.key === 'Enter') { e.preventDefault(); handleUnifiedSubmit(); } }}
@@ -6385,6 +6591,7 @@ function CreateMealDialog({ externalOpen, onExternalOpenChange, initialName, onS
                       className={`h-7 w-7 ${listening ? 'text-destructive animate-pulse' : 'text-muted-foreground hover:text-foreground'}`}
                       onClick={listening ? stopListening : startListening}
                       title={listening ? "Stop recording" : "Speak recipe"}
+                      aria-label={listening ? "Stop recording" : "Speak recipe"}
                       data-testid="button-mic-input"
                     >
                       <Mic className="h-3.5 w-3.5" />
@@ -6397,6 +6604,7 @@ function CreateMealDialog({ externalOpen, onExternalOpenChange, initialName, onS
                         className="h-7 w-7 text-muted-foreground hover:text-foreground"
                         onClick={() => { handleDialogOpenChange(false); onScan(); }}
                         title="Scan image"
+                        aria-label="Scan image"
                         data-testid="button-camera-input"
                       >
                         <Camera className="h-3.5 w-3.5" />
@@ -6410,6 +6618,7 @@ function CreateMealDialog({ externalOpen, onExternalOpenChange, initialName, onS
                       onClick={handleUnifiedSubmit}
                       disabled={isImporting || !unifiedInput.trim()}
                       title="Import recipe"
+                      aria-label="Import recipe"
                       data-testid="button-unified-import"
                     >
                       {isImporting
@@ -6466,6 +6675,7 @@ function CreateMealDialog({ externalOpen, onExternalOpenChange, initialName, onS
                 </p>
                 <Textarea
                   placeholder={"Paste the full recipe text here - e.g. from the post caption, comments, or the recipe website."}
+                  aria-label="Recipe text"
                   value={pasteHelperText}
                   onChange={e => { setPasteHelperText(e.target.value); setPasteHelperMsg(null); }}
                   className="min-h-[100px] text-sm resize-none"
@@ -6573,6 +6783,16 @@ function CreateMealDialog({ externalOpen, onExternalOpenChange, initialName, onS
                     ? "Meals you can make with these ingredients:"
                     : "No matching meals found. Try creating a new recipe instead."}
                 </p>
+                {/* NUTPLAN1 — say plainly that the list was shortened for safety,
+                    rather than letting a filtered list read as the whole answer. */}
+                {smartMealWithheldNote && (
+                  <p
+                    className="text-xs text-muted-foreground"
+                    data-testid="smart-meal-withheld-note"
+                  >
+                    {smartMealWithheldNote}
+                  </p>
+                )}
                 {smartMealResults.map((r) => (
                   <div
                     key={r.id}
@@ -6640,7 +6860,7 @@ function CreateMealDialog({ externalOpen, onExternalOpenChange, initialName, onS
                             value={selectedCategory ? String(selectedCategory) : ""}
                             onValueChange={(val) => setSelectedCategory(val ? Number(val) : undefined)}
                           >
-                            <SelectTrigger data-testid="select-meal-category">
+                            <SelectTrigger aria-label="Category" data-testid="select-meal-category">
                               <SelectValue placeholder="Select category..." />
                             </SelectTrigger>
                             <SelectContent>
@@ -6666,7 +6886,7 @@ function CreateMealDialog({ externalOpen, onExternalOpenChange, initialName, onS
                               <FormItem>
                                 <FormLabel>Type</FormLabel>
                                 <Select value={field.value ?? "meal"} onValueChange={field.onChange}>
-                                  <SelectTrigger data-testid="select-meal-kind">
+                                  <SelectTrigger aria-label="Type" data-testid="select-meal-kind">
                                     <SelectValue placeholder="Select type..." />
                                   </SelectTrigger>
                                   <SelectContent>
@@ -6763,6 +6983,7 @@ function CreateMealDialog({ externalOpen, onExternalOpenChange, initialName, onS
                       <div className="p-3 border-t border-border space-y-1.5">
                         <Textarea
                           placeholder={"Enter the steps, one per line.\n\nE.g.:\nHeat oil in a pan over medium heat.\nAdd onion and cook for 5 minutes.\nStir in remaining ingredients and simmer."}
+                          aria-label="Method / Instructions"
                           value={instructionsText}
                           onChange={e => setInstructionsText(e.target.value)}
                           className="min-h-[120px] text-sm resize-none"
@@ -6804,6 +7025,8 @@ function CreateMealDialog({ externalOpen, onExternalOpenChange, initialName, onS
                               <img
                                 src={currentImageUrl}
                                 alt="Recipe photo"
+                                loading="lazy"
+                                decoding="async"
                                 className="w-14 h-14 object-cover rounded-md border border-border shrink-0"
                                 onError={(e) => { (e.target as HTMLImageElement).style.display = 'none'; }}
                               />
@@ -6847,7 +7070,7 @@ function CreateMealDialog({ externalOpen, onExternalOpenChange, initialName, onS
             </div>
             <DialogFooter className="pt-3 shrink-0 border-t border-border">
               <Button type="button" variant="outline" onClick={() => handleDialogOpenChange(false)}>Cancel</Button>
-              <Button type="submit" disabled={createMeal.isPending} data-testid="button-submit-meal">
+              <Button variant="default" type="submit" disabled={createMeal.isPending} data-testid="button-submit-meal">
                 {createMeal.isPending ? "Creating..." : "Create Recipe"}
               </Button>
             </DialogFooter>

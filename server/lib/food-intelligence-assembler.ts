@@ -6,7 +6,12 @@
 //
 // Canonical ownership map (Architecture Principle 2):
 //   Food identity / overview / description   → CANONICAL_SEED (WS2A) via buildFoodReport
-//   Nutrients + health benefits + context    → WS0 knowledge bridge via buildFoodReport
+//   Nutrients + context                      → WS0 knowledge bridge via buildFoodReport
+//   Health benefit CLAIMS                    → the Layer-2 evidence gate, reached
+//                                              through getEvidenceBackedFoodReport
+//                                              (KNOW4 — never the raw seed; a claim
+//                                              renders only with a SourceRef and a
+//                                              human reviewedAt sign-off)
 //   Seasonality                              → shared/discovery/seasonal-map
 //   Meals using this food                    → DB `meals` (system Cookbook)
 //   Household planner history                → DB `planner_entries` / `planner_days` / `planner_weeks`
@@ -20,9 +25,11 @@
 import { db } from "../db";
 import { meals, plannerEntries, plannerDays, plannerWeeks } from "@shared/schema";
 import { eq, and } from "drizzle-orm";
+import { parseCivilDate } from "@shared/time/household-time";
 import { resolveCanonicalFood } from "@shared/canonical/resolver";
-import { buildFoodReport, isCanonicalFood } from "@shared/canonical/food-report-adapter";
+import { isCanonicalFood } from "@shared/canonical/food-report-adapter";
 import type { FoodReportKnowledge } from "@shared/canonical/food-report-adapter";
+import { getEvidenceBackedFoodReport } from "./food-report-evidence";
 import {
   seasonForDate,
   SEASON_SEED,
@@ -33,6 +40,15 @@ import type { UKSeason } from "@shared/discovery/types";
 import { buildRuleIndex, matchUpliftRules } from "./uplift-engine";
 import { UPLIFT_RULES } from "./uplift-rules";
 import type { UpliftMatchResult } from "./uplift-types";
+// SURF1A — the knowledge food record and its preparations, read from the domain's
+// one mouth (Rule KC4). Reached over the WS2A identity bridge below.
+import { CANONICAL_SEED } from "@shared/canonical/foods";
+import {
+  getFoodBySlug,
+  getPreparationsForFood,
+  type PreparationView,
+} from "../services/nutrition-knowledge-registry";
+import { getWholeFoodSnapshot, type NutrientSnapshot } from "./usda-whole-food-service";
 
 // ── Lazy rule index (built once per process) ──────────────────────────────────
 
@@ -54,6 +70,19 @@ export interface FoodOverview {
   category: string;
   /** Empty string when no description has been authored. */
   description: string;
+  /**
+   * SURF1A — the practical knowledge the household actually asks for. All three
+   * are read from the WS0 knowledge food record through its one mouth
+   * (`nutrition-knowledge-registry`), reached over the WS2A identity bridge
+   * (`knowledgeFoodSlug`) — the only seam between canonical identity and
+   * knowledge. This assembler re-derives none of them and owns none of them.
+   *
+   * Empty / null when the food has no knowledge binding, or the owner records
+   * nothing: an honest gap, never a fabricated default (Principle 3).
+   */
+  aliases: string[];
+  commonForms: string[];
+  storageGuidance: string | null;
 }
 
 /** Whether this food is at its UK seasonal best right now. Null when not seasonal. */
@@ -115,6 +144,20 @@ export interface FoodNutritionEnhancement {
 }
 
 /**
+ * FOODUI5 — a recommended pairing for THIS food, read from the same reviewed
+ * uplift rules as Simply Better Choices, but in the opposite direction: this
+ * food is the SUGGESTED ingredient (e.g. "turmeric"), not the triggering meal.
+ * `why` is the exact reviewed sentence authored for this ingredient in that
+ * rule — never composed or inferred from the rule's other ingredients, so a
+ * food is never shown "pairing" with something only because they happened to
+ * appear in the same suggestion list (e.g. turmeric + frozen peas).
+ */
+export interface FoodRecommendedPairing {
+  why: string;
+  evidenceTopic?: string;
+}
+
+/**
  * Trust model — how much of this page is grounded in canonical knowledge.
  * Based solely on which sections validated. Never estimated.
  */
@@ -146,6 +189,10 @@ export interface FoodIntelligence {
   food: FoodOverview | null;
   /** Health benefits (WS0). Empty when none. */
   healthBenefits: string[];
+  /** Cautions/triggers (WS0) — the deliberate counterweight to `healthBenefits`:
+   *  foods a cited, human-reviewed source names as able to trigger or cause a
+   *  negative effect for some people. Empty is the honest default. */
+  cautions: string[];
   /** Top nutrients (WS0, max 5). Empty when none. */
   keyNutrients: string[];
   /** Curated context lines (WS2F). Empty when none authored. */
@@ -160,6 +207,27 @@ export interface FoodIntelligence {
   discovery: FoodDiscovery | null;
   /** Simply Better Choices involving this food. Null when no rule matches. */
   nutritionEnhancement: FoodNutritionEnhancement | null;
+  /** FOODUI5 — reviewed pairings where this food is the suggested ingredient. Empty when none. */
+  recommendedPairings: FoodRecommendedPairing[];
+  /**
+   * 2026-10-31 — real per-100g quantities from USDA FoodData Central, for the
+   * ~80 foods on the curated SLUG_TO_FDC_ID allowlist. Null when this food
+   * isn't on that allowlist or USDA returned nothing — an honest gap, never
+   * estimated. Independent of `keyNutrients` (editorial names, no amounts) —
+   * the two are never blended into one figure.
+   */
+  usdaSnapshot: NutrientSnapshot | null;
+  /**
+   * SURF1A — how people prepare this food, and (only where the Layer-2 evidence
+   * gate signed it off) what that changes. Read verbatim from the preparation
+   * domain's one mouth, `getPreparationsForFood` — this assembler never composes
+   * a sentence about a preparation and never softens the three-state contract.
+   *
+   * Empty when the food has no knowledge binding or the owner links no
+   * preparation. Existence is unconditional (Rule KC6): a preparation with no
+   * reviewed effect is still returned, in the "unreviewed" state.
+   */
+  preparations: PreparationView[];
   trust: FoodIntelligenceTrust;
   metadata: FoodIntelligenceMetadata;
 }
@@ -229,6 +297,16 @@ export interface HouseholdPlannerFoods {
   mealEntryCount: number;
   /** Distinct meal ids the household has planned. */
   distinctMealIds: number[];
+  /**
+   * NUTUI3 — true only when a `yearFilter` was requested AND at least one of
+   * the household's planner weeks has no `weekStartDate` (HT7: never
+   * back-filled, true for most households today). Those weeks are excluded
+   * from every figure above rather than guessed into or out of the target
+   * year, so this flag is what tells a caller the figures are a lower bound,
+   * not a wrong total — the honest-absence signal HT6 requires made visible
+   * to the one layer that can act on it.
+   */
+  yearFilterIncomplete: boolean;
 }
 
 /**
@@ -240,9 +318,23 @@ export interface HouseholdPlannerFoods {
  *
  * Single canonical read of household planner history. The Nutrition Centre
  * reuses this; it does not re-derive any of these figures elsewhere.
+ *
+ * `options.yearFilter`, when given, restricts every figure to planner weeks
+ * whose `weekStartDate` (Domain 14, HT7) falls in that calendar year. A week
+ * with no `weekStartDate` cannot be placed in or out of the target year, so
+ * it is excluded either way — never guessed — and `yearFilterIncomplete`
+ * reports that the result may be a lower bound. Omitting `yearFilter`
+ * reproduces exactly today's all-time behaviour for every existing caller.
+ *
+ * `options.weekNumberFilter` (FOODUI6), when given, restricts every figure to
+ * the one planner week with that `weekNumber` — the same identifier the
+ * Planner and the Food page's "Foods this week" tab already use to mean
+ * "this week" (it is always present; unlike `weekStartDate` there is no
+ * HT7 back-fill gap, so this filter never needs an `incomplete` flag).
  */
 export async function fetchHouseholdPlannerFoods(
-  householdId: number
+  householdId: number,
+  options?: { yearFilter?: number; weekNumberFilter?: number },
 ): Promise<HouseholdPlannerFoods> {
   const rows = await db
     .select({
@@ -250,6 +342,7 @@ export async function fetchHouseholdPlannerFoods(
       mealName: meals.name,
       ingredients: meals.ingredients,
       weekNumber: plannerWeeks.weekNumber,
+      weekStartDate: plannerWeeks.weekStartDate,
     })
     .from(plannerEntries)
     .innerJoin(plannerDays, eq(plannerEntries.dayId, plannerDays.id))
@@ -262,7 +355,25 @@ export async function fetchHouseholdPlannerFoods(
   // Per-slug accumulation so we can build history for ANY requested food.
   const bySlug = new Map<string, PlannerFoodAcc>();
 
+  const yearFilter = options?.yearFilter;
+  const weekNumberFilter = options?.weekNumberFilter;
+  let yearFilterIncomplete = false;
+  let mealEntryCount = 0;
+
   for (const row of rows) {
+    if (weekNumberFilter !== undefined && row.weekNumber !== weekNumberFilter) continue;
+    if (yearFilter !== undefined) {
+      const civil = parseCivilDate(row.weekStartDate);
+      if (civil === null) {
+        // Unanchored week (HT7): its year is genuinely unknown. Excluded from
+        // the target-year figures, never guessed in or out.
+        yearFilterIncomplete = true;
+        continue;
+      }
+      if (civil.year !== yearFilter) continue;
+    }
+
+    mealEntryCount += 1;
     distinctMeals.add(row.mealId);
     // One distinct canonical slug per planner entry, even if several
     // ingredients resolve to the same food.
@@ -298,8 +409,9 @@ export async function fetchHouseholdPlannerFoods(
   return {
     enjoys: Array.from(enjoys),
     bySlug,
-    mealEntryCount: rows.length,
+    mealEntryCount,
     distinctMealIds: Array.from(distinctMeals),
+    yearFilterIncomplete,
   };
 }
 
@@ -345,6 +457,36 @@ function assembleNutritionEnhancement(
   return { matches };
 }
 
+const MAX_PAIRINGS = 4;
+
+function normalisePairingToken(value: string): string {
+  return value.toLowerCase().trim();
+}
+
+/**
+ * FOODUI5 — reviewed rules where `foodName` itself is a suggested ingredient
+ * (e.g. "turmeric" inside the mac-cheese-turmeric-pepper rule). Each entry's
+ * own `why` already reads correctly on its own (it was authored per-ingredient,
+ * e.g. turmeric's why names black pepper by name) — nothing here composes new
+ * text or infers a partner from sibling suggestions in the same rule.
+ */
+function assembleRecommendedPairings(foodName: string): FoodRecommendedPairing[] {
+  const token = normalisePairingToken(foodName);
+  const out: FoodRecommendedPairing[] = [];
+  const seen = new Set<string>();
+  for (const rule of UPLIFT_RULES) {
+    if (!rule.reviewedAt) continue;
+    for (const s of rule.suggestions) {
+      if (normalisePairingToken(s.ingredient) !== token) continue;
+      if (seen.has(s.why)) continue;
+      seen.add(s.why);
+      out.push({ why: s.why, evidenceTopic: s.evidenceTopic });
+      if (out.length >= MAX_PAIRINGS) return out;
+    }
+  }
+  return out;
+}
+
 // ── Public API ────────────────────────────────────────────────────────────────
 
 /**
@@ -365,7 +507,8 @@ export async function getFoodIntelligence(
   const now = new Date();
   const sources: string[] = [];
 
-  const report = buildFoodReport(foodSlug);
+  // Benefit claims come from the evidence gate, never the raw seed (KNOW4).
+  const report = await getEvidenceBackedFoodReport(foodSlug);
 
   // Unknown / non-canonical slug → safe empty model.
   if (!report) {
@@ -373,6 +516,7 @@ export async function getFoodIntelligence(
       slug: foodSlug,
       food: null,
       healthBenefits: [],
+      cautions: [],
       keyNutrients: [],
       nutritionContext: [],
       seasonality: null,
@@ -380,6 +524,9 @@ export async function getFoodIntelligence(
       household: null,
       discovery: null,
       nutritionEnhancement: null,
+      recommendedPairings: [],
+      preparations: [],
+      usdaSnapshot: null,
       trust: { isCanonical: false, populatedSections: 0 },
       metadata: { assembledAt: now.toISOString(), sources },
     };
@@ -387,17 +534,36 @@ export async function getFoodIntelligence(
 
   sources.push("canonical_food");
 
+  // SURF1A — the WS2A identity bridge (`knowledgeFoodSlug`) is the only seam
+  // between canonical identity and WS0 knowledge. A canonical food with no
+  // knowledge binding simply has no knowledge record: empty, not fabricated.
+  const knowledgeSlug =
+    CANONICAL_SEED.find((e) => e.food.slug === foodSlug)?.food.knowledgeFoodSlug ?? null;
+
+  const [knowledgeFood, preparations] = await Promise.all([
+    knowledgeSlug ? getFoodBySlug(knowledgeSlug) : Promise.resolve(undefined),
+    knowledgeSlug ? getPreparationsForFood(knowledgeSlug) : Promise.resolve([]),
+  ]);
+
+  // FNDFIX13 (2026-11-03) — these three were awaited one at a time even
+  // though none depends on another's result (finding 2a, 2026-11-03 backend
+  // perf audit): `mealRefs` and `usdaSnapshot` don't use `planner`'s output
+  // at all, and `planner`'s only consumers (`buildHouseholdForSlug`,
+  // `discover` below) are pure/synchronous. Folded into one Promise.all,
+  // same pattern already used for knowledgeFood/preparations above.
+  const [plannerFoods, mealRefs, usdaSnapshot] = await Promise.all([
+    householdId != null ? fetchHouseholdPlannerFoods(householdId) : Promise.resolve(null),
+    assembleMeals(foodSlug),
+    getWholeFoodSnapshot(foodSlug),
+  ]);
+
   // Household planner foods (drives both household history + discovery enjoys).
   let household: FoodHouseholdContext | null = null;
   let enjoys: string[] = [];
-  if (householdId != null) {
-    const planner = await fetchHouseholdPlannerFoods(householdId);
-    enjoys = planner.enjoys;
-    household = buildHouseholdForSlug(householdId, foodSlug, planner.bySlug);
+  if (householdId != null && plannerFoods) {
+    enjoys = plannerFoods.enjoys;
+    household = buildHouseholdForSlug(householdId, foodSlug, plannerFoods.bySlug);
   }
-
-  // Cookbook meals containing this food.
-  const mealRefs = await assembleMeals(foodSlug);
 
   // Pure sections.
   const seasonality = assembleSeasonality(
@@ -426,25 +592,39 @@ export async function getFoodIntelligence(
         }
       : null;
   const nutritionEnhancement = assembleNutritionEnhancement(report);
+  const recommendedPairings = assembleRecommendedPairings(report.overview.name);
+  // 2026-10-31 — same allowlist-keyed fetch comparison-engine.ts's own
+  // resolveSubject() already uses; getWholeFoodSnapshot returns null outright
+  // for any slug not on the curated list, so this is a no-op for foods
+  // without USDA data rather than an error. (usdaSnapshot is now fetched
+  // above, in parallel with mealRefs/plannerFoods — FNDFIX13.)
 
   if (report.healthBenefits.length > 0) sources.push("health_benefits");
+  if (report.cautions.length > 0) sources.push("cautions");
   if (report.keyNutrients.length > 0) sources.push("nutrients");
   if (report.nutritionContext.length > 0) sources.push("nutrition_context");
   if (seasonality) sources.push("seasonality");
   if (mealRefs.length > 0) sources.push("meals");
   if (household) sources.push("household");
   if (discovery) sources.push("discovery");
-  if (nutritionEnhancement) sources.push("nutrition_enhancement");
+  if (nutritionEnhancement || recommendedPairings.length > 0) sources.push("nutrition_enhancement");
+  if (knowledgeFood) sources.push("knowledge_foods");
+  if (preparations.length > 0) sources.push("knowledge_preparations");
+
+  const storageGuidance = knowledgeFood?.storageGuidance ?? null;
 
   const populatedSections =
     (report.healthBenefits.length > 0 ? 1 : 0) +
+    (report.cautions.length > 0 ? 1 : 0) +
     (report.keyNutrients.length > 0 ? 1 : 0) +
     (report.nutritionContext.length > 0 ? 1 : 0) +
     (seasonality ? 1 : 0) +
     (mealRefs.length > 0 ? 1 : 0) +
     (household ? 1 : 0) +
     (discovery ? 1 : 0) +
-    (nutritionEnhancement ? 1 : 0);
+    (nutritionEnhancement || recommendedPairings.length > 0 ? 1 : 0) +
+    (preparations.length > 0 ? 1 : 0) +
+    (storageGuidance ? 1 : 0);
 
   return {
     slug: foodSlug,
@@ -452,8 +632,12 @@ export async function getFoodIntelligence(
       name: report.overview.name,
       category: report.overview.category,
       description: report.overview.description,
+      aliases: knowledgeFood?.aliases ?? [],
+      commonForms: knowledgeFood?.commonForms ?? [],
+      storageGuidance,
     },
     healthBenefits: report.healthBenefits,
+    cautions: report.cautions,
     keyNutrients: report.keyNutrients,
     nutritionContext: report.nutritionContext,
     seasonality,
@@ -461,6 +645,9 @@ export async function getFoodIntelligence(
     household,
     discovery,
     nutritionEnhancement,
+    recommendedPairings,
+    preparations,
+    usdaSnapshot,
     trust: { isCanonical: true, populatedSections },
     metadata: { assembledAt: now.toISOString(), sources },
   };

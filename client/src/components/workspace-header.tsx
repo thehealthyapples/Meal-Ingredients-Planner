@@ -1,26 +1,34 @@
-import { type ReactNode, createContext, useContext, useLayoutEffect, useState } from "react";
+import { type ReactNode, type HTMLAttributes, createContext, useContext, useLayoutEffect, useState } from "react";
 import { createPortal } from "react-dom";
-import { Link, useLocation } from "wouter";
-import { useQuery } from "@tanstack/react-query";
-import { useUser } from "@/hooks/use-user";
-import {
-  DropdownMenu, DropdownMenuContent, DropdownMenuItem,
-  DropdownMenuSeparator, DropdownMenuTrigger,
-} from "@/components/ui/dropdown-menu";
-import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import {
-  ShoppingCart, Search, Heart, User, ShieldCheck, Star, Sliders, LogOut,
-} from "lucide-react";
-import { api } from "@shared/routes";
-import thaAppleSrc from "@/assets/icons/tha-apple.png";
+import { useLocation } from "wouter";
+import { Search, ArrowLeft } from "lucide-react";
+import { useRegisterPageHeader } from "@/components/layout/shell-slots";
+import { Button } from "@/components/ui/button";
+import { cn } from "@/lib/utils";
 import { useAppRealm } from "@/components/nav-bar";
 
 /**
- * Portal slot provided by ProtectedRoute in App.tsx.
- * When set, WorkspaceHeader portals its content above the sidebar/main flex row
- * so the brand banner spans the full viewport width.
+ * Portal slot provided by AppShell. When set, WorkspaceHeader portals its
+ * content into the shell's sticky header zone inside the room's scroll flow.
  */
 export const WorkspaceHeaderSlotContext = createContext<HTMLElement | null>(null);
+
+/**
+ * EXP1 — the chrome state the SHELL owns and every header reads.
+ *
+ * `stuck` — the household has scrolled the threshold away; the pill compresses
+ * to a single strip and takes the room's name for orientation.
+ * `roomIdentity` — the room's name and purpose are already on screen at rest
+ * (the shell's threshold band, or Home's own welcome), so the pill does not
+ * repeat them until it is stuck.
+ *
+ * One provider (the shell), many readers — never the other way around. A page
+ * cannot declare itself stuck, for the same reason it cannot pick its exposure.
+ */
+export const WorkspaceChromeContext = createContext<{ stuck: boolean; roomIdentity: boolean }>({
+  stuck: false,
+  roomIdentity: false,
+});
 
 export type PageRealm =
   | "cookbook"
@@ -32,7 +40,11 @@ export type PageRealm =
   | "list"
   | "home"
   | "nutrition"
-  | "shopping";
+  | "shopping"
+  // COMM2 — the Orchard, the room that looks outward. One realm, not four:
+  // the Orchard overview, Neighbourhoods, the Village and the High Street are
+  // the experience INSIDE this room, never separate realms or destinations.
+  | "orchard";
 
 interface WorkspaceSearchConfig {
   placeholder: string;
@@ -41,127 +53,121 @@ interface WorkspaceSearchConfig {
   onSubmit: () => void;
 }
 
+/**
+ * The canonical Back slot (PX1-W4.5, fnd-px-back-three-mechanisms).
+ *
+ * Back in THA is HIERARCHY, not history (EXP §8): it always leads to the page's
+ * one parent, never to wherever the browser happens to have been.
+ */
+interface WorkspaceBackConfig {
+  /** The hierarchy parent — where Back always leads. */
+  href: string;
+  /** Visible label; defaults to "Back". Name the parent where it helps: "Cookbook". */
+  label?: string;
+  /**
+   * Intercept before leaving (e.g. an unsaved-changes guard). Call `proceed`
+   * to complete the navigation; don't call it to stay.
+   */
+  beforeNavigate?: (proceed: () => void) => void;
+}
+
 interface WorkspaceHeaderProps {
   title: string;
+  /** Optional room purpose, shown with the title when a page owns its threshold. */
+  description?: string;
   realm: PageRealm;
-  /** Contextual search — renders in center on desktop, below the bar on mobile. */
+  /** The room's one search — rendered in the pill. There is no second search. */
   search?: WorkspaceSearchConfig;
   /**
-   * Override center column with arbitrary content (e.g. Analyser's search+barcode).
-   * Takes precedence over `search` when both are provided.
+   * Override the search column with arbitrary content (e.g. Analyser's
+   * search+barcode). Takes precedence over `search` when both are provided.
    */
   centerContent?: ReactNode;
-  /** Page-specific actions rendered LEFT of basket and profile in the right column. */
+  /** Page-specific actions rendered at the right end of the pill. */
   actions?: ReactNode;
-  /** Sticky strip below the 56px header: tabs, week nav, filters, mode switchers. */
+  /** The room's workspace sections: tabs, week nav, filters, mode switchers. */
   contextBar?: ReactNode;
   /** Prevent mobile search collapse while a popover is open. */
   collapseDisabled?: boolean;
+  /** Back to the hierarchy parent. Only subpages carry this; realms in the nav do not. */
+  back?: WorkspaceBackConfig;
   wide?: boolean;
   titleTestId?: string;
   className?: string;
+  /** Render in the page's own surface while still registering as its header. */
+  inline?: boolean;
+  /**
+   * NAV1 — who is rendering this header.
+   *
+   * `"page"` (the default, and every existing call site) is a room drawing its
+   * own header: it registers its presence with the shell and portals into the
+   * shell's slot.
+   *
+   * `"shell"` is the application shell drawing the DEFAULT header for a page
+   * that did not draw one. It deliberately does not register — a header that
+   * registered its own presence would cancel the very fallback it is — and it
+   * renders in place rather than portalling.
+   */
+  role?: "page" | "shell";
 }
 
-/* ── Profile / Apple Menu dropdown ──────────────────────────────────────────── */
-function ProfileMenu({
-  isAdmin,
-  logout,
-}: {
-  isAdmin: boolean;
-  logout: () => void;
-}) {
-  return (
-    <DropdownMenu>
-      <DropdownMenuTrigger asChild>
-        <button
-          className="flex items-center justify-center h-9 w-9 rounded-lg transition-colors text-muted-foreground hover:bg-black/5 dark:hover:bg-white/5 hover:text-foreground"
-          aria-label="Menu"
-          data-testid="button-workspace-profile-menu"
-        >
-          <img src={thaAppleSrc} alt="Menu" className="h-[38px] w-[38px] object-contain" />
-        </button>
-      </DropdownMenuTrigger>
-      <DropdownMenuContent align="end" className="w-48">
-        <DropdownMenuItem asChild>
-          <Link href="/profile" className="flex items-center gap-2 cursor-pointer" data-testid="workspace-menu-profile">
-            <User className="h-4 w-4" />
-            Profile
-          </Link>
-        </DropdownMenuItem>
-        <DropdownMenuItem asChild>
-          <Link href="/partners" className="flex items-center gap-2 cursor-pointer" data-testid="workspace-menu-partners">
-            <Heart className="h-4 w-4" />
-            Partners
-          </Link>
-        </DropdownMenuItem>
-        {isAdmin && (
-          <>
-            <DropdownMenuSeparator />
-            <DropdownMenuItem asChild>
-              <Link href="/admin/users" className="flex items-center gap-2 cursor-pointer" data-testid="workspace-menu-admin-users">
-                <ShieldCheck className="h-4 w-4" />
-                Users
-              </Link>
-            </DropdownMenuItem>
-            <DropdownMenuItem asChild>
-              <Link href="/admin/ingredient-products" className="flex items-center gap-2 cursor-pointer" data-testid="workspace-menu-admin-picks">
-                <Star className="h-4 w-4" />
-                Picks
-              </Link>
-            </DropdownMenuItem>
-            <DropdownMenuItem asChild>
-              <Link href="/admin/recipe-sources" className="flex items-center gap-2 cursor-pointer" data-testid="workspace-menu-admin-sources">
-                <Sliders className="h-4 w-4" />
-                Recipe Sources
-              </Link>
-            </DropdownMenuItem>
-          </>
-        )}
-        <DropdownMenuSeparator />
-        <DropdownMenuItem
-          onClick={logout}
-          className="text-muted-foreground hover:text-destructive focus:text-destructive cursor-pointer"
-          data-testid="workspace-menu-logout"
-        >
-          <LogOut className="h-4 w-4 mr-2" />
-          Log out
-        </DropdownMenuItem>
-      </DropdownMenuContent>
-    </DropdownMenu>
-  );
-}
-
-/* ── WorkspaceHeader ─────────────────────────────────────────────────────────── */
+/* ── WorkspaceHeader ─────────────────────────────────────────────────────────
+ *
+ * EXP1 — REBUILT AS THE NORTH STAR'S PILL. The permanent white bar above every
+ * room is retired, and with it the top-right utility cluster it carried:
+ *
+ *   • the brand-mark apple (a second apple placement; the Companion door is
+ *     the page's one branded element now — UI §10, one apple)
+ *   • the Companion leaf (a second Companion door; the embossed apple button
+ *     is the only entry point)
+ *   • the basket glyph (its count lives on the navigation's Shopping entry —
+ *     global actions belong to the navigation, not floating above the room)
+ *   • the profile menu (Household is a room on the shelf; Admin has its own
+ *     admin-only entry; Log out lives in the Household room's Account section)
+ *
+ * What remains is the WORKSPACE's own furniture: the room's one search, its
+ * sections, its actions, its Back — in one floating pill at the threshold's
+ * fade boundary, compressing to one quiet strip when the household scrolls.
+ * The public contract (props) is unchanged: not one room changed its call.
+ */
 export function WorkspaceHeader({
   title,
+  description,
   realm,
   search,
   centerContent,
   actions,
   contextBar,
+  back,
   wide = false,
   titleTestId,
   className,
+  inline = false,
+  role = "page",
 }: WorkspaceHeaderProps) {
-  const { user, logout } = useUser();
-  const [location] = useLocation();
+  const [, navigate] = useLocation();
   const [mobileSearchOpen, setMobileSearchOpen] = useState(false);
   const { setRealm } = useAppRealm();
+  const { stuck, roomIdentity } = useContext(WorkspaceChromeContext);
   useLayoutEffect(() => { setRealm(realm); }, [realm, setRealm]);
+  // NAV1 — tells the shell a page has drawn its own header, so the shell's
+  // default one stands down. Only a page registers; the shell's own does not.
+  useRegisterPageHeader(role === "page");
 
-  const { data: shoppingListItems = [] } = useQuery<any[]>({
-    queryKey: [api.shoppingList.list.path],
-    enabled: !!user,
-  });
-  const itemCount = shoppingListItems.length;
-  const isAdmin = (user as any)?.role === "admin";
-  const maxW = wide ? "max-w-screen-2xl 3xl:max-w-[1920px]" : "max-w-screen-xl 2xl:max-w-screen-2xl 3xl:max-w-[1920px]";
+  const maxW = wide ? WIDE_MAXW : NARROW_MAXW;
 
-  const isBasketActive = location === "/shopping-workspace" || location === "/basket" || location === "/analyse-basket";
+  // The room's name is on screen at rest (threshold band / Home's welcome), so
+  // the pill holds it silently until the scroll takes the threshold away.
+  const showTitle = inline || stuck || !roomIdentity;
 
-  /* ── Inline search input (desktop center / mobile panel) ── */
+  // A room whose pill would be empty at rest draws nothing at rest — the
+  // interface is quieter where the product needs nothing. The sticky zone
+  // still exists, so the compressed strip appears the moment it is needed.
+  const restEmpty = roomIdentity && !search && !centerContent && !contextBar && !actions && !back;
+
+  /* ── Inline search input (the room's one search) ── */
   const searchInput = search ? (
-    <div className="relative w-full max-w-xs sm:max-w-[280px]">
+    <div className="relative w-full max-w-xs sm:max-w-[300px]">
       <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-muted-foreground pointer-events-none" />
       <input
         type="text"
@@ -179,271 +185,177 @@ export function WorkspaceHeader({
 
   const headerSlot = useContext(WorkspaceHeaderSlotContext);
 
-  /* ── Basket icon (shared between single-row and two-row desktop layouts) ── */
-  const basketIcon = (
-    <Tooltip>
-      <TooltipTrigger asChild>
-        <Link
-          href="/shopping-workspace"
-          className={`relative flex items-center justify-center h-9 w-9 rounded-lg transition-colors ${
-            isBasketActive
-              ? "bg-[hsl(190,30%,86%)] text-[hsl(190,42%,20%)] dark:bg-[hsl(190,18%,17%)] dark:text-[hsl(190,32%,72%)]"
-              : "text-[hsl(190,38%,44%)] hover:bg-[hsl(190,22%,92%)] hover:text-[hsl(190,42%,28%)] dark:text-[hsl(190,28%,58%)] dark:hover:bg-[hsl(190,12%,18%)] dark:hover:text-[hsl(190,28%,68%)]"
-          }`}
-          aria-label="Shopping"
-          data-testid="button-workspace-basket"
-        >
-          <ShoppingCart className="h-4.5 w-4.5" style={{ width: "18px", height: "18px" }} />
-          {itemCount > 0 && (
-            <span className="absolute top-1 right-1 bg-primary text-primary-foreground text-[9px] font-semibold rounded-full min-w-[14px] h-[14px] flex items-center justify-center px-0.5 leading-none pointer-events-none">
-              {itemCount > 99 ? "99+" : itemCount}
-            </span>
-          )}
-        </Link>
-      </TooltipTrigger>
-      <TooltipContent>Shopping{itemCount > 0 ? ` (${itemCount})` : ""}</TooltipContent>
-    </Tooltip>
-  );
+  /* ── Back to the hierarchy parent ── */
+  const backButton = back ? (
+    <Button
+      variant="ghost"
+      size="sm"
+      className="shrink-0"
+      onClick={() => {
+        const go = () => navigate(back.href);
+        if (back.beforeNavigate) back.beforeNavigate(go);
+        else go();
+      }}
+      data-testid="button-workspace-back"
+    >
+      <ArrowLeft className="h-4 w-4 mr-1" aria-hidden="true" />
+      {back.label ?? "Back"}
+    </Button>
+  ) : null;
 
   const headerContent = (
     <div
-      className={`page-sticky-header${className ? ` ${className}` : ""}`}
+      className={cn("page-sticky-header", inline && "workspace-header--inline", className)}
       data-realm={realm}
+      data-stuck={stuck || undefined}
       data-testid="workspace-header"
     >
-      {/*
-       * Unified platform banner — ONE component, ONE border-b.
-       *
-       * When contextBar is present the grid is 2D:
-       *   Col 1 (auto)  — THA Long Logo, spans rows 1–2
-       *   Col 2 (auto)  — Row 1: page title  |  Row 2: workspace navigation (spans to end)
-       *   Col 3 (1fr)   — Row 1: search / center content
-       *   Col 4 (auto)  — Row 1: actions + basket + profile
-       *
-       * When contextBar is absent, a simple single-row grid is used (Col 1 contains
-       * logo + divider as a flex row; logo stays at compact size).
-       */}
-      <header className="realm-header-bg border-b realm-header-border w-full">
-        <div className={`${maxW} mx-auto px-3 sm:px-6 lg:px-8`}>
-
-          {contextBar ? (
-            /* ── Desktop: unified two-row banner ── */
-            <div
-              className="hidden md:grid gap-x-3"
-              style={{ gridTemplateColumns: "auto auto 1fr auto", gridTemplateRows: "48px auto" }}
-            >
-              {/* Logo — spans both rows; divider self-stretches to full banner height */}
-              <div
-                className="flex items-center gap-3 shrink-0"
-                style={{ gridRow: "1 / 3", gridColumn: "1" }}
-              >
-                <Link href="/dashboard" aria-label="Dashboard" className="flex-shrink-0">
-                  <img
-                    src="/logo-long.png"
-                    alt="The Healthy Apples"
-                    style={{ height: "68px" }}
-                    className="w-auto object-contain opacity-90 hover:opacity-100 transition-opacity"
-                  />
-                </Link>
-                <div className="w-px realm-header-border border-l self-stretch flex-shrink-0" />
-              </div>
-
-              {/* Row 1, Col 2: Page title */}
-              <div
-                className="flex items-center min-w-0 shrink-0"
-                style={{ gridRow: "1", gridColumn: "2" }}
-              >
-                <h1
-                  className="realm-title text-[17px] font-semibold tracking-tight leading-none truncate"
-                  data-testid={titleTestId}
-                >
-                  {title}
-                </h1>
-              </div>
-
-              {/* Row 1, Col 3: Center — search or custom content */}
-              <div
-                className="flex justify-center items-center px-3"
-                style={{ gridRow: "1", gridColumn: "3" }}
-              >
-                {centerContent ?? searchInput}
-              </div>
-
-              {/* Row 1, Col 4: Right — actions + basket + profile */}
-              <div
-                className="flex items-center gap-1 shrink-0"
-                style={{ gridRow: "1", gridColumn: "4" }}
-              >
-                {actions && (
-                  <div className="flex items-center gap-1 mr-1">
-                    {actions}
-                  </div>
-                )}
-                {basketIcon}
-                <ProfileMenu isAdmin={isAdmin} logout={logout} />
-              </div>
-
-              {/* Row 2, Cols 2–4: Workspace navigation — left edge aligns with page title */}
-              <div
-                className="flex items-center min-h-[40px]"
-                style={{ gridRow: "2", gridColumn: "2 / -1" }}
-              >
-                {contextBar}
-              </div>
-            </div>
+      <header
+        className={cn(
+          "w-full transition-[background-color,box-shadow] duration-200",
+          stuck ? "shell-header" : "bg-transparent",
+        )}
+      >
+        <div className={`${maxW} mx-auto px-3 sm:px-6 lg:px-8 ws-door-gutter`}>
+          {restEmpty && !stuck ? (
+            // Nothing at rest — but keep the h1 for the document's structure,
+            // silently. The room's visible name is the threshold's.
+            <h1 className="sr-only" data-testid={titleTestId}>{title}</h1>
           ) : (
-            /* ── Desktop: single-row header (no workspace navigation) ── */
-            <div
-              className="hidden md:grid items-center h-12 gap-x-3"
-              style={{ gridTemplateColumns: "auto auto 1fr auto" }}
-            >
-              {/* Col 1: Brand — logo + divider */}
-              <div className="flex items-center gap-3 shrink-0">
-                <Link href="/dashboard" aria-label="Dashboard" className="flex-shrink-0">
-                  <img
-                    src="/logo-long.png"
-                    alt="The Healthy Apples"
-                    className="max-h-6 h-auto w-auto object-contain opacity-90 hover:opacity-100 transition-opacity"
-                  />
-                </Link>
-                <div className="h-4 w-px realm-header-border border-l flex-shrink-0" />
-              </div>
+            <div className={cn(!stuck && "my-2 workspace-pill px-3 sm:px-4")}>
+              {/* Row 1 — back · title · search · actions */}
+              <div className="workspace-header-primary-row flex items-center gap-x-2 sm:gap-x-3 min-h-[48px] py-1">
+                {backButton}
+                <div className={cn("min-w-0", description && "flex flex-col justify-center gap-1")}>
+                  <h1
+                    className={cn(
+                      "realm-title text-[17px] font-semibold tracking-tight leading-none truncate",
+                      showTitle ? "shrink-0 max-w-[190px] sm:max-w-none" : "sr-only",
+                    )}
+                    data-testid={titleTestId}
+                  >
+                    {title}
+                  </h1>
+                  {description && <p className="text-xs leading-tight text-muted-foreground truncate">{description}</p>}
+                </div>
 
-              {/* Col 2: Page title */}
-              <div className="flex items-center min-w-0 shrink-0">
-                <h1
-                  className="realm-title text-[17px] font-semibold tracking-tight leading-none truncate"
-                  data-testid={titleTestId}
-                >
-                  {title}
-                </h1>
-              </div>
-
-              {/* Col 3: Center */}
-              <div className="flex justify-center px-3">
-                {centerContent ?? searchInput}
-              </div>
-
-              {/* Col 4: Right */}
-              <div className="flex items-center gap-1 shrink-0">
-                {actions && (
-                  <div className="flex items-center gap-1 mr-1">
-                    {actions}
-                  </div>
+                {/* The room's one search — inline from sm up, behind its glyph below */}
+                {centerContent ? (
+                  <div className="hidden sm:flex flex-1 min-w-0 justify-start items-center">{centerContent}</div>
+                ) : searchInput ? (
+                  <div className="workspace-header-search-slot hidden sm:flex flex-1 min-w-0 items-center">{searchInput}</div>
+                ) : (
+                  <div className="flex-1 min-w-0" />
                 )}
-                {basketIcon}
-                <ProfileMenu isAdmin={isAdmin} logout={logout} />
+
+                <div className="workspace-header-actions flex items-center gap-1 shrink-0 ml-auto">
+                  {(search || centerContent) && (
+                    <button
+                      className="sm:hidden flex items-center justify-center h-9 w-9 rounded-lg text-muted-foreground hover:bg-accent transition-colors"
+                      onClick={() => setMobileSearchOpen((v) => !v)}
+                      aria-label="Search"
+                      data-testid="button-workspace-mobile-search"
+                    >
+                      <Search className="h-4 w-4" />
+                    </button>
+                  )}
+                  {actions && <div className="flex items-center gap-1">{actions}</div>}
+                </div>
               </div>
+
+              {/* Mobile search panel (expanded) */}
+              {(search || centerContent) && mobileSearchOpen && (
+                <div className="sm:hidden pb-2.5 flex items-center gap-2">
+                  {centerContent ? (
+                    <div className="flex-1 min-w-0">{centerContent}</div>
+                  ) : (
+                    <div className="relative flex-1">
+                      <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-muted-foreground pointer-events-none" />
+                      <input
+                        type="text"
+                        placeholder={search!.placeholder}
+                        value={search!.value}
+                        onChange={(e) => search!.onChange(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") { search!.onSubmit(); setMobileSearchOpen(false); }
+                          if (e.key === "Escape") setMobileSearchOpen(false);
+                        }}
+                        autoFocus
+                        className="w-full h-8 pl-8 pr-3 rounded-lg border border-border/50 bg-background/50 text-sm placeholder:text-muted-foreground/60 focus:outline-none focus:ring-1 focus:ring-primary/30"
+                        data-testid="input-workspace-search-mobile"
+                      />
+                    </div>
+                  )}
+                  <button
+                    className="text-muted-foreground hover:text-foreground text-sm shrink-0 px-1"
+                    onClick={() => setMobileSearchOpen(false)}
+                  >
+                    Cancel
+                  </button>
+                </div>
+              )}
+
+              {/* Row 2 — the room's workspace sections */}
+              {contextBar && (
+                <div className="workspace-header-context-row flex items-center min-h-[40px] pb-1.5 overflow-x-auto scrollbar-hide">
+                  {contextBar}
+                </div>
+              )}
             </div>
           )}
-
-          {/* ── Mobile layout (unchanged for both contextBar variants) ── */}
-          <div className="md:hidden">
-            {/* Row 1: title | basket + search toggle + profile */}
-            <div className="flex items-center justify-between h-14">
-              <div className="flex items-center gap-2 min-w-0">
-                <Link href="/dashboard" aria-label="Dashboard" className="flex-shrink-0">
-                  <img
-                    src="/logo-long.png"
-                    alt="The Healthy Apples"
-                    className="h-auto max-h-[28px] w-auto max-w-[120px] object-contain opacity-90"
-                  />
-                </Link>
-                <h1
-                  className="realm-title text-[16px] font-semibold tracking-tight leading-none truncate max-w-[160px]"
-                  data-testid={titleTestId}
-                >
-                  {title}
-                </h1>
-              </div>
-
-              <div className="flex items-center gap-0.5 shrink-0">
-                {actions && (
-                  <div className="flex items-center gap-0.5 mr-0.5">
-                    {actions}
-                  </div>
-                )}
-
-                {search && (
-                  <button
-                    className="flex items-center justify-center h-9 w-9 rounded-lg text-muted-foreground hover:bg-black/5 dark:hover:bg-white/5 transition-colors"
-                    onClick={() => setMobileSearchOpen((v) => !v)}
-                    aria-label="Search"
-                    data-testid="button-workspace-mobile-search"
-                  >
-                    <Search className="h-4 w-4" />
-                  </button>
-                )}
-
-                <Link
-                  href="/shopping-workspace"
-                  className={`relative flex items-center justify-center h-9 w-9 rounded-lg transition-colors ${
-                    isBasketActive
-                      ? "bg-[hsl(190,28%,86%)] text-[hsl(190,42%,20%)] dark:bg-[hsl(190,18%,19%)] dark:text-[hsl(190,32%,72%)]"
-                      : "text-[hsl(190,38%,44%)] hover:bg-[hsl(190,22%,92%)] dark:text-[hsl(190,28%,58%)] dark:hover:bg-[hsl(190,12%,20%)]"
-                  }`}
-                  aria-label="Shopping"
-                  data-testid="button-workspace-basket"
-                >
-                  <ShoppingCart className="h-4 w-4" />
-                  {itemCount > 0 && (
-                    <span className="absolute top-1 right-1 bg-primary text-primary-foreground text-[9px] font-semibold rounded-full min-w-[14px] h-[14px] flex items-center justify-center px-0.5 leading-none pointer-events-none">
-                      {itemCount > 99 ? "99+" : itemCount}
-                    </span>
-                  )}
-                </Link>
-
-                <ProfileMenu isAdmin={isAdmin} logout={logout} />
-              </div>
-            </div>
-
-            {/* Search panel (expanded) */}
-            {search && mobileSearchOpen && (
-              <div className="pb-2.5 flex items-center gap-2">
-                <div className="relative flex-1">
-                  <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-muted-foreground pointer-events-none" />
-                  <input
-                    type="text"
-                    placeholder={search.placeholder}
-                    value={search.value}
-                    onChange={(e) => search.onChange(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter") { search.onSubmit(); setMobileSearchOpen(false); }
-                      if (e.key === "Escape") setMobileSearchOpen(false);
-                    }}
-                    autoFocus
-                    className="w-full h-8 pl-8 pr-3 rounded-lg border border-border/50 bg-background/50 text-sm placeholder:text-muted-foreground/60 focus:outline-none focus:ring-1 focus:ring-primary/30"
-                    data-testid="input-workspace-search-mobile"
-                  />
-                </div>
-                <button
-                  className="text-muted-foreground hover:text-foreground text-sm shrink-0 px-1"
-                  onClick={() => setMobileSearchOpen(false)}
-                >
-                  Cancel
-                </button>
-              </div>
-            )}
-
-            {/* centerContent on mobile */}
-            {centerContent && (
-              <div className="pb-2.5">
-                {centerContent}
-              </div>
-            )}
-
-            {/* Workspace navigation on mobile */}
-            {contextBar && (
-              <div className="flex items-center min-h-[36px] pb-2">
-                {contextBar}
-              </div>
-            )}
-          </div>
-
         </div>
       </header>
     </div>
   );
 
-  return headerSlot ? createPortal(headerContent, headerSlot) : headerContent;
+  // A page's header portals up into the shell's sticky zone so the strip spans
+  // the room's full width. The shell's own default header is ALREADY rendered
+  // in that position, so it renders in place.
+  return headerSlot && role === "page" && !inline
+    ? createPortal(headerContent, headerSlot)
+    : headerContent;
+}
+
+/* ── PageContainer ───────────────────────────────────────────────────────────── */
+
+/**
+ * The canonical page content column (PX1-W4.5, fnd-px-page-shell-hand-rolled).
+ *
+ * Before this existed, the container string was copy-pasted 17 times and the top
+ * padding diverged seven ways (48px on Home → none at all on the Cookbook), so the
+ * gap between the banner and the first card changed on every page. One owner, one
+ * rhythm: it reads the SAME `wide` flag as `WorkspaceHeader`, so a page's content
+ * column can no longer disagree with its own banner about how wide the page is.
+ *
+ * `pageContainerClass` is exported for the two surfaces whose container is chosen
+ * conditionally (Shop mode's fullscreen escape) and cannot mount a component —
+ * the string still has exactly one owner.
+ */
+/*
+ * UX3 — THE ROOM STOPS GETTING WIDER.
+ *
+ * These two strings used to end `3xl:max-w-[1920px]`, so on a large monitor the
+ * content column grew to 1920 pixels and on an ultrawide it stayed there — the
+ * house's answer to more space was simply more width. UIA § 6 says the opposite,
+ * in terms: *"Content never stretches to fill whatever width exists; the column
+ * serves reading, not the viewport."* A 1920-pixel measure does not serve reading
+ * by any standard; it is a wall of text with the margins removed.
+ *
+ * The 1920 rung is retired. The column now settles at a calm reading width and
+ * everything beyond it becomes MARGIN — which is not empty space, it is the air
+ * that makes a large room feel composed instead of stretched.
+ */
+const WIDE_MAXW = "max-w-screen-2xl";
+const NARROW_MAXW = "max-w-screen-xl 2xl:max-w-screen-2xl";
+
+export function pageContainerClass(wide = false): string {
+  return `${wide ? WIDE_MAXW : NARROW_MAXW} mx-auto w-full px-4 sm:px-6 lg:px-8 3xl:px-12 pt-4 sm:pt-6`;
+}
+
+interface PageContainerProps extends HTMLAttributes<HTMLDivElement> {
+  wide?: boolean;
+}
+
+export function PageContainer({ wide = false, className, ...rest }: PageContainerProps) {
+  return <div className={cn(pageContainerClass(wide), className)} {...rest} />;
 }

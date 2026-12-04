@@ -16,8 +16,10 @@ import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { ChevronDown, ChevronUp, Check, X, Loader2, Leaf } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { apiRequest } from "@/lib/queryClient";
+import { useTrackedMutation } from "@/hooks/use-tracked-mutation";
 import type { MealUpliftApplication, Meal } from "@shared/schema";
 import { normaliseForReuse, getReuseLabel } from "@/lib/ingredient-reuse";
+import { invalidateMealLibrary } from "@/hooks/use-meals";
 
 // ─── WS0 knowledge type (mirrors server IngredientKnowledgeSummary) ──────────
 
@@ -177,26 +179,17 @@ export function MealUpliftPanel({
   // Active (non-removed) applications
   const activeApplications = applications.filter((a) => a.status !== "removed");
 
-  // PROOF STEP 7 — log activeApplications whenever they change
-  React.useEffect(() => {
-    console.log("[BOOST-PROOF] STEP7 activeApplications changed:", {
-      effectiveMealId,
-      open,
-      applicationsCount: applications.length,
-      activeCount: activeApplications.length,
-      activeIngredients: activeApplications.map(a => a.ingredient),
-    });
-  }, [activeApplications.length, effectiveMealId, open]);
-
-  // Accept a single suggestion
-  const acceptMutation = useMutation({
+  // Accept a single suggestion.
+  //
+  // PX1-W0 (fnd-px-silent-mutations): this had no `onError` at all. A boost that
+  // failed to apply left the household looking at an unchanged recipe with no word
+  // that anything had gone wrong — and the ONLY record of the failure was a
+  // `[BOOST-PROOF]` console trace, which is observability for us, not an answer for
+  // them. W0 gave the flow the failure surface those logs were standing in for;
+  // PX1-W4b (fnd-px-debug-logs-shipped) now retires the eleven logs themselves, which
+  // shipped to production and traced a household's recipe to their browser console.
+  const acceptMutation = useTrackedMutation({
     mutationFn: async (suggestion: FlatSuggestion) => {
-      // PROOF STEP 1 — request payload
-      console.log("[BOOST-PROOF] STEP1 request:", {
-        mealId: effectiveMealId,
-        plannerEntryId,
-        ingredient: suggestion.ingredient,
-      });
       const res = await apiRequest("POST", "/api/uplift/accept", {
         mealId: effectiveMealId,
         plannerEntryId,
@@ -223,13 +216,6 @@ export function MealUpliftPanel({
       }>;
     },
     onSuccess: (data, suggestion) => {
-      // PROOF STEP 2 — server response
-      console.log("[BOOST-PROOF] STEP2 response:", {
-        mealId: data.mealId,
-        forkedFromMealId: data.forkedFromMealId,
-        added: data.added,
-        effectiveMealIdBeforeUpdate: effectiveMealId,
-      });
 
       // Handle system meal fork — update effective mealId
       if (data.forkedFromMealId && data.mealId !== effectiveMealId) {
@@ -248,12 +234,10 @@ export function MealUpliftPanel({
       if (data.forkedFromMealId) {
         qc.setQueryData<Meal[]>(["/api/meals"], (prev) => {
           if (!prev) {
-            console.log("[BOOST-PROOF] STEP3 setQueryData: prev is null/undefined — fork NOT added");
             return prev;
           }
           const forkExists = prev.some((m) => m.id === data.mealId);
           if (forkExists) {
-            console.log("[BOOST-PROOF] STEP3 setQueryData: fork already exists, updating ingredients");
             return prev.map((m) => {
               if (m.id !== data.mealId) return m;
               const existing = m.ingredients ?? [];
@@ -268,10 +252,8 @@ export function MealUpliftPanel({
           }
           const original = prev.find((m) => m.id === data.forkedFromMealId!);
           if (!original) {
-            console.log("[BOOST-PROOF] STEP3 setQueryData: original meal NOT found in meals cache — fork NOT added. forkedFromMealId:", data.forkedFromMealId, "meals count:", prev.length, "meal ids:", prev.slice(0, 10).map(m => m.id));
             return prev;
           }
-          console.log("[BOOST-PROOF] STEP3 setQueryData: adding fork to meals cache. forkId:", data.mealId, "originalId:", data.forkedFromMealId, "added:", data.added);
           return [
             ...prev,
             {
@@ -282,18 +264,7 @@ export function MealUpliftPanel({
             },
           ];
         });
-      } else {
-        console.log("[BOOST-PROOF] STEP3 setQueryData: skipped (no fork — user meal update, async refetch will carry ingredient)");
       }
-
-      // PROOF STEP 3 — meals cache after setQueryData
-      const mealsAfter = qc.getQueryData<Meal[]>(["/api/meals"]);
-      const forkInCache = mealsAfter?.find(m => m.id === data.mealId);
-      console.log("[BOOST-PROOF] STEP3 meals cache AFTER setQueryData:", {
-        forkId: data.mealId,
-        forkFoundInCache: !!forkInCache,
-        forkIngredients: forkInCache?.ingredients ?? "NOT IN CACHE",
-      });
 
       // Immediately seed the applications cache from the POST response so
       // provenance renders without waiting for the GET round-trip. Only
@@ -315,7 +286,7 @@ export function MealUpliftPanel({
       }
 
       // Refresh meals + provenance
-      qc.invalidateQueries({ queryKey: ["/api/meals"] });
+      invalidateMealLibrary(qc);
       qc.invalidateQueries({
         queryKey: ["/api/meals", data.mealId, "uplift-applications"],
       });
@@ -325,10 +296,18 @@ export function MealUpliftPanel({
       }
       onUpliftAccepted?.(data.mealId);
     },
+    feedback: {
+      // No success title: the ingredient appears in the recipe and the boost moves to
+      // "applied" — the panel is its own confirmation.
+      failure: "Couldn't apply that boost",
+      failureDescription: "Your recipe is unchanged. Please try again.",
+    },
   });
 
-  // Remove an accepted application
-  const removeMutation = useMutation({
+  // Remove an accepted application.
+  // PX1-W0 (fnd-px-silent-mutations): likewise had no failure path — the boost simply
+  // stayed on the recipe, and THA said nothing about why.
+  const removeMutation = useTrackedMutation({
     mutationFn: async (applicationId: number) => {
       const res = await apiRequest(
         "DELETE",
@@ -341,12 +320,17 @@ export function MealUpliftPanel({
       qc.invalidateQueries({
         queryKey: ["/api/meals", effectiveMealId, "uplift-applications"],
       });
-      qc.invalidateQueries({ queryKey: ["/api/meals"] });
+      invalidateMealLibrary(qc);
       // Immediately reflect ingredient removal in shopping list
       for (const key of SHOPPING_LIST_KEYS) {
         qc.invalidateQueries({ queryKey: key });
       }
       onUpliftRemoved?.(effectiveMealId);
+    },
+    feedback: {
+      // No success title: the boost visibly leaves the recipe.
+      failure: "Couldn't remove that boost",
+      failureDescription: "It's still applied to your recipe. Please try again.",
     },
   });
 

@@ -10,7 +10,7 @@
 // Seasonality) and render it with one consistent visual language, tone and set
 // of trust rules.
 //
-// See docs/investigations/WX2_5_INTELLIGENCE_EXPERIENCE_SYSTEM_IMPLEMENTATION.md
+// See docs/investigations/ux/WX2_5_INTELLIGENCE_EXPERIENCE_SYSTEM_IMPLEMENTATION.md
 
 // Visual tokens — the single source of truth for the system's look.
 export * from "./intelligence-tokens";
@@ -26,11 +26,30 @@ export {
 } from "./IntelligenceCard";
 
 // Specific, trust-enforcing cards.
-export { CelebrationCard } from "./CelebrationCard";
-export { OpportunityCard } from "./OpportunityCard";
+//
+// UX3 — the coaching cards (Celebration, Opportunity, SimplyBetterChoice) no
+// longer live here. Encouragement, advice and recommendation reach the household
+// through the Companion, in one voice; the rooms keep only what is theirs.
 export { SeasonalCard } from "./SeasonalCard";
 export { HouseholdInsightCard } from "./HouseholdInsightCard";
-export { SimplyBetterChoiceCard } from "./SimplyBetterChoiceCard";
 
 // WX5 — Connected Food Panel (Food Page relationship web).
 export { ConnectedFoodPanel } from "./ConnectedFoodPanel";
+
+// NUTUI-EXPAND1 — the shared in-place "what's this food like?" panel, used
+// wherever a food is already on screen and would otherwise require leaving the
+// page to learn more about it.
+export { FoodQuickLook } from "./FoodQuickLook";
+
+// SURF1A — the ONE client owner of preparation knowledge's presentation. Every
+// surface that shows a preparation renders it through this, so WS5A's three-state
+// trust rule ("we know it doesn't matter" ≠ "nobody knows yet") is turned into
+// pixels in exactly one place.
+export {
+  FoodPreparationList,
+  hasPreparationMethods,
+  type FoodPreparation,
+  type PreparationSourceRef,
+} from "./FoodPreparationList";
+
+export { LearningSignalCard } from "./LearningSignalCard";

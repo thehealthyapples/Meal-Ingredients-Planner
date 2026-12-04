@@ -1,10 +1,13 @@
 import { useState, useMemo, useEffect } from "react";
-import { useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useLocation } from "wouter";
 import { Input } from "@/components/ui/input";
 import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import AppleRating from "@/components/AppleRating";
 import {
   Search, Loader2, ChefHat, UtensilsCrossed,
-  Baby, PersonStanding, Wine, Package, Store, Microscope, Globe, Snowflake,
+  Baby, PersonStanding, Wine, Package, Store, Microscope, Globe, Snowflake, History,
 } from "lucide-react";
 import { useToast } from "@/hooks/use-toast";
 import type { Meal, FreezerMeal } from "@shared/schema";
@@ -12,19 +15,13 @@ import { scoreMealSearch } from "@shared/food-synonyms";
 import { usePlannerMealSearch, type WebSearchRecipe } from "@/hooks/use-planner-meal-search";
 import { MealPreviewBubble, MealPreviewInline, useMealPreview } from "@/components/MealPreviewBubble";
 import { DraggableSearchResultRow } from "@/components/PlannerDragDrop";
+import { LearningSignalBanner } from "@/components/LearningSignalBanner";
+import { useLearningSignals } from "@/hooks/use-learning-signals";
 
-function useIsMobile() {
-  const [isMobile, setIsMobile] = useState(
-    () => typeof window !== "undefined" ? window.innerWidth < 768 : false,
-  );
-  useEffect(() => {
-    const mq = window.matchMedia("(max-width: 767px)");
-    const handler = (e: MediaQueryListEvent) => setIsMobile(e.matches);
-    mq.addEventListener("change", handler);
-    return () => mq.removeEventListener("change", handler);
-  }, []);
-  return isMobile;
-}
+// PX1-W2 (fnd-px-breakpoint-six-truths): the local useIsMobile copy is retired;
+// breakpoint truth has one owner.
+import { useIsMobile } from "@/hooks/use-adaptive-density";
+import { invalidateMealLibrary } from "@/hooks/use-meals";
 
 export interface EntryTarget {
   dayId: number;
@@ -46,6 +43,21 @@ export interface PlannerProductResult {
 }
 
 export type PlannerSourceKey = "web" | "cookbook" | "freezer" | "packaged";
+
+/** RM4 — one previously added ready meal (an existing `meals` identity) served by
+ *  GET /api/planner/ready-meal-library, with read-time planning stats. */
+export interface ReadyMealLibraryItem {
+  id: number;
+  name: string;
+  brand: string | null;
+  imageUrl: string | null;
+  barcode: string | null;
+  isDrink: boolean;
+  audience: string;
+  appleScore: number | null;
+  timesPlanned: number;
+  lastPlannedEntryId: number | null;
+}
 
 const MEAL_SLOT_LABELS: Record<string, string> = {
   breakfast: "Breakfast",
@@ -87,7 +99,12 @@ export function PlannerMealPickerPanel({
   const { toast } = useToast();
   const qc = useQueryClient();
   const isMobile = useIsMobile();
+  const [, navigate] = useLocation();
   const [mealSearch, setMealSearch] = useState("");
+
+  // Query learning signals — show top signal for meals domain
+  const { data: signalsData, isDeciding, confirm, decline } = useLearningSignals();
+  const [dismissedSignalIds, setDismissedSignalIds] = useState<Set<number>>(new Set());
   const [activeSources, setActiveSources] = useState<Set<PlannerSourceKey>>(
     () => new Set<PlannerSourceKey>(["web", "cookbook", "freezer"]),
   );
@@ -146,6 +163,28 @@ export function PlannerMealPickerPanel({
     () => new Set(freezerMeals.filter(f => f.remainingPortions > 0).map(f => f.mealId)),
     [freezerMeals],
   );
+
+  // RM4 — the member's previously added ready meals, ordered most-recently-planned
+  // then most-frequently-used by the server. Fetched only while Packaged is active.
+  const { data: readyMealLibrary = [] } = useQuery<ReadyMealLibraryItem[]>({
+    queryKey: ["/api/planner/ready-meal-library"],
+    enabled: activeSources.has("packaged"),
+  });
+
+  const libraryItems = useMemo(() => {
+    let items = readyMealLibrary;
+    if (target) {
+      if (target.isDrink) {
+        items = items.filter(i => i.isDrink);
+      } else {
+        items = items.filter(i => !i.isDrink);
+        if (target.audience === "baby") items = items.filter(i => i.audience === "baby");
+        else if (target.audience === "child") items = items.filter(i => i.audience === "child");
+        else items = items.filter(i => i.audience !== "baby" && i.audience !== "child");
+      }
+    }
+    return items.slice(0, 8);
+  }, [readyMealLibrary, target]);
 
   const filteredMeals = useMemo(() => {
     const hasCookbook = activeSources.has("cookbook");
@@ -259,7 +298,7 @@ export function PlannerMealPickerPanel({
       });
       if (!res.ok) throw new Error("Failed to save recipe");
       const meal = await res.json();
-      qc.invalidateQueries({ queryKey: ["/api/meals"] });
+      invalidateMealLibrary(qc);
       // Phase 4: track ownership transition — row becomes draggable after this
       setImportedWebRecipes(prev => new Map(prev).set(recipe.id, meal.id));
       toast({ title: "Saved to My Cookbook", description: recipe.name });
@@ -313,12 +352,40 @@ export function PlannerMealPickerPanel({
         <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
         <Input
           placeholder="Search meals..."
+          aria-label="Search meals"
           value={mealSearch}
           onChange={e => setMealSearch(e.target.value)}
           className="pl-9 h-8 text-sm"
           data-testid="input-meal-search"
         />
       </div>
+
+      {/* Learning Signal Banner */}
+      {signalsData?.signals && signalsData.signals.length > 0 && (
+        (() => {
+          const topSignal = signalsData.signals[0];
+          const isTopSignalDismissed = topSignal && dismissedSignalIds.has(topSignal.id);
+
+          return !isTopSignalDismissed ? (
+            <LearningSignalBanner
+              signal={topSignal}
+              onConfirm={(s) => {
+                confirm(s);
+                setDismissedSignalIds(prev => new Set([...prev, s.id]));
+              }}
+              onDecline={(s) => {
+                decline(s);
+                setDismissedSignalIds(prev => new Set([...prev, s.id]));
+              }}
+              onSkip={() => {
+                setDismissedSignalIds(prev => new Set([...prev, topSignal.id]));
+              }}
+              onViewAll={() => navigate("/settings?tab=learning-signals")}
+              isLoading={isDeciding}
+            />
+          ) : null;
+        })()
+      )}
 
       {/* Meals list */}
       <div className="overflow-y-auto space-y-0.5" data-testid="list-meal-picker">
@@ -363,7 +430,7 @@ export function PlannerMealPickerPanel({
                         <UtensilsCrossed className="h-4 w-4 text-green-500/40" />
                       </div>
                     ) : meal.imageUrl ? (
-                      <img src={meal.imageUrl} alt={meal.name} className="h-9 w-9 rounded-md object-cover flex-shrink-0" />
+                      <img src={meal.imageUrl} alt={meal.name} loading="lazy" decoding="async" className="h-9 w-9 rounded-md object-cover flex-shrink-0" />
                     ) : (
                       <div className="h-9 w-9 rounded-md bg-muted flex items-center justify-center flex-shrink-0">
                         <ChefHat className="h-4 w-4 text-muted-foreground" />
@@ -468,7 +535,7 @@ export function PlannerMealPickerPanel({
                         data-testid={`button-select-web-${recipe.id}`}
                       >
                         {recipe.image ? (
-                          <img src={recipe.image} alt={recipe.name} className="h-9 w-9 rounded-md object-cover flex-shrink-0" />
+                          <img src={recipe.image} alt={recipe.name} loading="lazy" decoding="async" className="h-9 w-9 rounded-md object-cover flex-shrink-0" />
                         ) : (
                           <div className="h-9 w-9 rounded-md bg-muted flex items-center justify-center flex-shrink-0">
                             <ChefHat className="h-4 w-4 text-muted-foreground" />
@@ -528,7 +595,7 @@ export function PlannerMealPickerPanel({
                     data-testid={`button-select-web-${recipe.id}`}
                   >
                     {recipe.image ? (
-                      <img src={recipe.image} alt={recipe.name} className="h-9 w-9 rounded-md object-cover flex-shrink-0" />
+                      <img src={recipe.image} alt={recipe.name} loading="lazy" decoding="async" className="h-9 w-9 rounded-md object-cover flex-shrink-0" />
                     ) : (
                       <div className="h-9 w-9 rounded-md bg-muted flex items-center justify-center flex-shrink-0">
                         <Globe className="h-4 w-4 text-muted-foreground/40" />
@@ -586,6 +653,60 @@ export function PlannerMealPickerPanel({
         )}
       </div>
 
+      {/* RM4 — Previously Added Ready Meals: one-tap reuse of the member's existing
+          canonical meal identities. Shown while the Packaged chip is active and no
+          search is narrowing the list (search already surfaces these meals above). */}
+      {activeSources.has("packaged") && !mealSearch.trim() && libraryItems.length > 0 && (
+        <div className="border-t border-border/40 pt-2 space-y-1" data-testid="section-ready-meal-library">
+          <p className="text-[11px] font-medium text-muted-foreground flex items-center gap-1">
+            <History className="h-3 w-3" />
+            Previously Added Ready Meals
+          </p>
+          {libraryItems.map(item => (
+            <DraggableSearchResultRow key={item.id} mealId={item.id} mealName={item.name} sourceOrigin="packaged">
+              <Button
+                variant="ghost"
+                onClick={() => {
+                  if (!target) {
+                    toast({ title: "Select a meal slot", description: "Click a slot in the planner to add this ready meal." });
+                    return;
+                  }
+                  onSelect(item.id);
+                }}
+                disabled={addingEntry}
+                className="w-full h-auto justify-start gap-3 p-2"
+                data-testid={`button-ready-meal-library-${item.id}`}
+              >
+                {item.imageUrl ? (
+                  <img src={item.imageUrl} alt={item.name} loading="lazy" decoding="async" className="h-9 w-9 rounded-md object-cover flex-shrink-0" />
+                ) : (
+                  <div className="h-9 w-9 rounded-md bg-green-500/10 flex items-center justify-center flex-shrink-0">
+                    <UtensilsCrossed className="h-4 w-4 text-green-500/40" />
+                  </div>
+                )}
+                <div className="flex-1 min-w-0 text-left">
+                  <p className="text-sm font-medium truncate">{item.name}</p>
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    {item.brand && !item.name.includes(item.brand) && (
+                      <span className="text-[10px] text-muted-foreground/70 truncate">{item.brand}</span>
+                    )}
+                    <Badge variant="outline" className="text-[10px] px-1">Ready Meal</Badge>
+                    {item.timesPlanned > 0 && (
+                      <span className="text-[10px] text-muted-foreground/60">
+                        Planned {item.timesPlanned} time{item.timesPlanned !== 1 ? "s" : ""}
+                      </span>
+                    )}
+                  </div>
+                </div>
+                {item.appleScore !== null && (
+                  <AppleRating rating={item.appleScore} sizePx={22} showTooltip={false} animate={false} />
+                )}
+              </Button>
+            </DraggableSearchResultRow>
+          ))}
+        </div>
+      )}
+
       {/* Shop-bought product search — only when Packaged chip is active */}
       {activeSources.has("packaged") && (
         <div className="border-t border-border/40 pt-2 space-y-2" data-testid="section-product-search">
@@ -598,6 +719,7 @@ export function PlannerMealPickerPanel({
               <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
               <Input
                 placeholder="e.g. oven chips, granola…"
+                aria-label="Search shop-bought products"
                 value={productQuery}
                 onChange={e => setProductQuery(e.target.value)}
                 onKeyDown={e => e.key === "Enter" && searchProducts()}
@@ -609,6 +731,7 @@ export function PlannerMealPickerPanel({
               className="h-8 w-8 shrink-0 flex items-center justify-center rounded-md bg-primary text-primary-foreground disabled:opacity-50"
               onClick={searchProducts}
               disabled={productSearching || !productQuery.trim()}
+              aria-label="Search products"
               data-testid="button-product-search"
             >
               {productSearching ? <Loader2 className="h-4 w-4 animate-spin" /> : <Search className="h-4 w-4" />}
@@ -668,7 +791,7 @@ export function PlannerMealPickerPanel({
                     data-testid={`button-select-product-${i}`}
                   >
                     {product.image_url ? (
-                      <img src={product.image_url} alt={displayName} className="h-9 w-9 rounded-md object-cover flex-shrink-0" />
+                      <img src={product.image_url} alt={displayName} loading="lazy" decoding="async" className="h-9 w-9 rounded-md object-cover flex-shrink-0" />
                     ) : (
                       <div className="h-9 w-9 rounded-md bg-muted flex items-center justify-center flex-shrink-0">
                         <Package className="h-4 w-4 text-muted-foreground/40" />
@@ -687,7 +810,7 @@ export function PlannerMealPickerPanel({
                   </button>
                   <a
                     href={analyserUrl}
-                    className="shrink-0 p-1.5 rounded text-muted-foreground hover:text-primary hover:bg-primary/10 transition-colors opacity-0 group-hover:opacity-100"
+                    className="shrink-0 p-1.5 rounded text-muted-foreground hover:text-primary hover:bg-primary/10 transition-colors hover-reveal group-hover:opacity-100"
                     title="Analyse in Analyser"
                     data-testid={`link-analyse-product-${i}`}
                   >

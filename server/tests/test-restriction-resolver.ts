@@ -1,13 +1,13 @@
 /**
  * test-restriction-resolver.ts
  * ============================
- * Tests for the Phase 3 canonical restriction library and resolver.
+ * Tests for the canonical restriction library and resolver (Phase 5).
  *
  * Run with:  npm run test:restriction-resolver
  *
  * Tests cover:
  * - Library integrity (all definitions have required fields)
- * - Exact alias matching for all Phase 3 restrictions
+ * - Exact alias matching for all canonical restrictions
  * - Case-insensitive matching
  * - Hyphen / underscore normalisation
  * - Derived ingredient matching
@@ -36,6 +36,7 @@ import {
 } from '../../shared/restrictions/restriction-library.js';
 
 import type { RestrictionDefinition } from '../../shared/restrictions/restriction-types.js';
+import { shouldExcludeRecipe } from '../../shared/dietRules.js';
 
 // ─── Test infrastructure ──────────────────────────────────────────────────────
 
@@ -88,7 +89,7 @@ const coconutDef   = RESTRICTION_DEFINITIONS.find(d => d.id === 'coconut')!;
 section('1. Library integrity');
 
 assert(typeof RESTRICTION_LIBRARY_VERSION === 'string', 'Library version is a string');
-assert(RESTRICTION_LIBRARY_VERSION.startsWith('3.'), 'Library version is Phase 3');
+assert(RESTRICTION_LIBRARY_VERSION.startsWith('5.'), 'Library version is Phase 5');
 assert(RESTRICTION_DEFINITIONS.length >= 10, `Library contains at least 10 definitions (found ${RESTRICTION_DEFINITIONS.length})`);
 
 assert(!!glutenDef,    'gluten definition exists');
@@ -137,7 +138,7 @@ assert(findRestrictionById('eggs')?.id      === 'eggs',      'findRestrictionByI
 assert(findRestrictionById('coconut')?.id   === 'coconut',   'findRestrictionById("coconut")');
 
 assert(findRestrictionById('nut_free') === undefined, 'findRestrictionById("nut_free") → undefined (legacy)');
-assert(findRestrictionById('fish')     === undefined, 'findRestrictionById("fish") → undefined (Phase 4)');
+assert(findRestrictionById('fish')?.id  === 'fish',   'findRestrictionById("fish") → fish (Phase 5 restriction)');
 assert(findRestrictionById('')         === undefined, 'findRestrictionById("") → undefined');
 assert(findRestrictionById(null as any) === undefined, 'findRestrictionById(null) → undefined');
 
@@ -410,6 +411,20 @@ assert(couscousResult.length === 1 && couscousResult[0].restriction.id === 'glut
 const soySauceGlutenResult = resolveIngredientRestrictions('soy sauce', [glutenDef]);
 assert(soySauceGlutenResult.length === 1 && soySauceGlutenResult[0].sourceType === 'hidden_ingredient', '"soy sauce" resolves gluten via hidden_ingredient (preserved)');
 
+for (const substitute of ['gluten-free pasta', 'gluten-free spaghetti', 'rice noodles', 'courgette noodles', 'rice flour']) {
+  assertEqual(resolveIngredientRestrictions(substitute, [glutenDef]), [], `declared substitute "${substitute}" is not itself a gluten match`);
+  assert(!shouldExcludeRecipe({ name: 'Bolognese', ingredients: [substitute] },
+    { dietPattern: null, dietRestrictions: ['Gluten-Free'] }),
+  `diet-rule legacy filter also accepts declared substitute "${substitute}"`);
+}
+assert(resolveIngredientRestrictions('rice noodles with soy sauce', [glutenDef]).length === 1,
+  'a named substitute does not hide soy sauce in the same ingredient line');
+assert(resolveIngredientRestrictions('gluten-free pasta with wheat flour', [glutenDef]).length === 1,
+  'a named substitute does not hide wheat flour in the same ingredient line');
+assert(shouldExcludeRecipe({ name: 'Bolognese', ingredients: ['rice noodles with soy sauce'] },
+  { dietPattern: null, dietRestrictions: ['Gluten-Free'] }),
+'diet-rule legacy filter still catches a separate gluten source');
+
 // ─── 19. Dairy existing behaviour preserved ───────────────────────────────────
 
 section('19. Dairy existing behaviour preserved');
@@ -470,7 +485,9 @@ const mixedIds = mixed.map(m => m.restriction.id).sort();
 assertEqual(mixedIds, ['dairy', 'gluten', 'peanut'], 'mixed result IDs are gluten, dairy, peanut');
 
 // Unknown restrictions silently skipped
-const withUnknown = getRestrictionMatches(['gluten', 'fish', 'unknown-allergen']);
+// (both placeholder ids are genuinely absent from the library — 'fish' was retired
+//  from this list when it became a real Phase-5 restriction)
+const withUnknown = getRestrictionMatches(['gluten', 'not-a-real-restriction', 'unknown-allergen']);
 assertEqual(withUnknown.length, 1, 'unknown restrictions silently skipped');
 assert(withUnknown[0]?.restriction.id === 'gluten', 'only gluten returned');
 

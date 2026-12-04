@@ -1,10 +1,27 @@
-import { User, InsertUser, Meal, MealSummary, InsertMeal, Nutrition, InsertNutrition, ShoppingListItem, InsertShoppingListItem, MealAllergen, IngredientSwap, MealPlan, InsertMealPlan, MealPlanEntry, InsertMealPlanEntry, Diet, MealDiet, MealCategory, SupermarketLink, ProductMatch, InsertProductMatch, IngredientSource, InsertIngredientSource, NormalizedIngredient, InsertNormalizedIngredient, GroceryProduct, InsertGroceryProduct, UserPreferences, InsertUserPreferences, Additive, InsertAdditive, ProductAdditive, InsertProductAdditive, BasketItem, InsertBasketItem, MealTemplate, InsertMealTemplate, MealTemplateProduct, InsertMealTemplateProduct, PlannerWeek, PlannerDay, PlannerEntry, InsertPlannerEntry, UserStreak, UserHealthTrend, ProductHistory, InsertProductHistory, FreezerMeal, InsertFreezerMeal, MealPlanTemplate, InsertMealPlanTemplate, MealPlanTemplateItem, InsertMealPlanTemplateItem, AdminAuditLog, UserPantryItem, ShoppingListExtra, MealPairing, InsertMealPairing, IngredientProduct, InsertIngredientProduct, Household, HouseholdMember, HouseholdEaterRow, WeekEaterOverride, FoodDiaryDay, FoodDiaryEntry, FoodDiaryMetrics, InsertFoodDiaryEntry, InsertFoodDiaryMetrics, users, meals, nutrition, shoppingList, mealAllergens, ingredientSwaps, mealPlans, mealPlanEntries, diets, mealDiets, mealCategories, supermarketLinks, productMatches, ingredientSources, normalizedIngredients, groceryProducts, userPreferences, additives, productAdditives, basketItems, mealTemplates, mealTemplateProducts, plannerWeeks, plannerDays, plannerEntries, userStreaks, userHealthTrends, productHistory, freezerMeals, mealPlanTemplates, mealPlanTemplateItems, adminAuditLog, userPantryItems, shoppingListExtras, mealPairings, ingredientProducts, households, householdMembers, householdEaters, plannerEntryEaters, plannerWeekEaterOverrides, foodDiaryDays, foodDiaryEntries, foodDiaryMetrics, foodKnowledge, FoodKnowledge, siteSettings, mealItems, MealItem, InsertMealItem, userItemUsage, savingsEvents, SavingsEvent, InsertSavingsEvent, pantryIngredientKnowledge, PantryIngredientKnowledge, mealUpliftApplications, MealUpliftApplication, InsertMealUpliftApplication, weekProvisioningItems, WeekProvisioningItem } from "@shared/schema";
+import { User, InsertUser, Meal, MealSummary, InsertMeal, Nutrition, InsertNutrition, ShoppingListItem, InsertShoppingListItem, MealAllergen, IngredientSwap, MealPlan, InsertMealPlan, MealPlanEntry, InsertMealPlanEntry, Diet, MealDiet, MealCategory, SupermarketLink, ProductMatch, InsertProductMatch, IngredientSource, InsertIngredientSource, NormalizedIngredient, InsertNormalizedIngredient, GroceryProduct, InsertGroceryProduct, UserPreferences, InsertUserPreferences, Additive, InsertAdditive, ProductAdditive, InsertProductAdditive, BasketItem, InsertBasketItem, MealTemplate, InsertMealTemplate, PlannerWeek, PlannerDay, PlannerEntry, InsertPlannerEntry, UserStreak, UserHealthTrend, ProductHistory, InsertProductHistory, FreezerMeal, InsertFreezerMeal, MealPlanTemplate, InsertMealPlanTemplate, MealPlanTemplateItem, InsertMealPlanTemplateItem, AdminAuditLog, UserPantryItem, ShoppingListExtra, MealPairing, InsertMealPairing, IngredientProduct, InsertIngredientProduct, Household, HouseholdMember, HouseholdEaterRow, WeekEaterOverride, FoodDiaryDay, FoodDiaryEntry, FoodDiaryMetrics, InsertFoodDiaryEntry, InsertFoodDiaryMetrics, users, meals, nutrition, shoppingList, mealAllergens, ingredientSwaps, mealPlans, mealPlanEntries, diets, mealDiets, mealCategories, supermarketLinks, productMatches, ingredientSources, normalizedIngredients, groceryProducts, userPreferences, additives, productAdditives, basketItems, mealTemplates, plannerWeeks, plannerDays, plannerEntries, userStreaks, userHealthTrends, productHistory, freezerMeals, mealPlanTemplates, mealPlanTemplateItems, adminAuditLog, userPantryItems, shoppingListExtras, mealPairings, ingredientProducts, households, householdMembers, householdEaters, plannerEntryEaters, plannerWeekEaterOverrides, foodDiaryDays, foodDiaryEntries, foodDiaryMetrics, foodKnowledge, FoodKnowledge, siteSettings, mealItems, MealItem, InsertMealItem, userItemUsage, savingsEvents, SavingsEvent, InsertSavingsEvent, pantryIngredientKnowledge, PantryIngredientKnowledge, mealUpliftApplications, MealUpliftApplication, InsertMealUpliftApplication, weekProvisioningItems, WeekProvisioningItem } from "@shared/schema";
 import { normalizeIngredientKey } from "@shared/normalize";
+import {
+  addCivilDays,
+  DECLARED_DEFAULT_ZONE,
+  formatCivilDate,
+  householdDayOfWeek,
+  householdToday,
+  householdWeekOf,
+  isKnownZone,
+  parseCivilDate,
+} from "@shared/time/household-time";
+import { deriveAcquisitionFromLegacy } from "@shared/recipe-acquisition";
 import { db } from "./db";
-import { eq, and, ilike, or, sql, inArray, isNull, isNotNull } from "drizzle-orm";
+import { eq, and, ilike, or, sql, inArray, isNull, isNotNull, desc, getTableColumns } from "drizzle-orm";
+
+/** `db` or an open transaction — the two executors a storage helper may run on. */
+type DbExecutor = typeof db | Parameters<Parameters<(typeof db)["transaction"]>[0]>[0];
 import { getHouseholdForUser } from "./lib/household";
 import { resolvePlannerComplianceContext, isComplianceActive, isMealCompliantForUser } from "./lib/planner-compliance";
+import { resolveHouseholdSafetyContext, HouseholdSafetyUnavailableError } from "./lib/household-dietary-safety";
+import { DIET_PATTERN_TO_DIET_TYPE, CANONICAL_DIET_TYPE_VALUES, dietPatternFromDietTypes } from "@shared/dietRules";
 import session from "express-session";
+import { randomUUID } from "node:crypto";
 import connectPg from "connect-pg-simple";
 import { pool } from "./db";
 
@@ -29,21 +46,40 @@ export type SafeUser = {
   lastLoginAt?: Date | null;
 };
 
+/** RM4 — one row of the Planner Ready Meal Library: an existing `meals` identity
+ *  the member previously added, plus read-time planning stats and (where the member
+ *  has analysed the product) the Apple Score from their `product_history`. */
+export type ReadyMealLibraryItem = {
+  id: number;
+  name: string;
+  brand: string | null;
+  imageUrl: string | null;
+  barcode: string | null;
+  isDrink: boolean;
+  audience: string;
+  appleScore: number | null;
+  timesPlanned: number;
+  lastPlannedEntryId: number | null;
+};
+
 export interface IStorage {
   getUser(id: number): Promise<User | undefined>;
   getUserByUsername(username: string): Promise<User | undefined>;
-  createUser(user: InsertUser): Promise<User>;
+  createUser(user: InsertUser, timeZone?: string | null): Promise<User>;
   updateUserPreference(id: number, measurementPreference: string): Promise<User | undefined>;
   getMeals(userId: number): Promise<Meal[]>;
   getMealsSummary(userId: number): Promise<MealSummary[]>;
   getSystemMealsSummary(): Promise<MealSummary[]>;
   getMeal(id: number): Promise<Meal | undefined>;
   createMeal(userId: number, insertMeal: InsertMeal): Promise<Meal>;
+  resolveOrCreateProductMeal(userId: number, insertMeal: InsertMeal): Promise<{ meal: Meal; created: boolean }>;
+  getReadyMealLibrary(userId: number): Promise<ReadyMealLibraryItem[]>;
   deleteMeal(id: number): Promise<void>;
   updateMeal(id: number, data: Partial<{ name: string; ingredients: string[]; instructions: string[]; servings: number; kind: string }>): Promise<Meal | undefined>;
   updateMealInstructions(id: number, instructions: string[], ingredients?: string[]): Promise<Meal | undefined>;
   getNutrition(mealId: number): Promise<Nutrition | undefined>;
   getNutritionBulk(mealIds: number[]): Promise<Nutrition[]>;
+  getMealsByNutritionFilter(userId: number): Promise<Array<{ meal: Meal; nutrition: Nutrition | null; isSystem: boolean }>>;
   createNutrition(data: InsertNutrition): Promise<Nutrition>;
   upsertNutrition(data: InsertNutrition): Promise<Nutrition>;
   deleteNutrition(mealId: number): Promise<void>;
@@ -78,6 +114,7 @@ export interface IStorage {
   getProductMatches(shoppingListItemId: number): Promise<ProductMatch[]>;
   getProductMatchesForUser(userId: number): Promise<ProductMatch[]>;
   addProductMatch(match: InsertProductMatch): Promise<ProductMatch>;
+  addProductMatches(matches: InsertProductMatch[]): Promise<ProductMatch[]>;
   clearProductMatches(shoppingListItemId: number): Promise<void>;
   clearAllProductMatchesForUser(userId: number): Promise<void>;
   clearProductMatchesForStore(userId: number, store: string): Promise<void>;
@@ -99,7 +136,7 @@ export interface IStorage {
   batchUpdateShoppingListStore(userId: number, store: string | null): Promise<void>;
   getUserPreferences(userId: number): Promise<UserPreferences | undefined>;
   upsertUserPreferences(userId: number, prefs: InsertUserPreferences): Promise<UserPreferences>;
-  updateUserProfile(id: number, fields: Partial<Pick<User, 'firstName' | 'displayName' | 'profilePhotoUrl' | 'dietPattern' | 'dietRestrictions' | 'eatingSchedule' | 'customMetricDefs' | 'diaryExtraMetrics'>>): Promise<User | undefined>;
+  updateUserProfile(id: number, fields: Partial<Pick<User, 'firstName' | 'displayName' | 'profilePhotoUrl' | 'eatingSchedule' | 'customMetricDefs' | 'diaryExtraMetrics'>>): Promise<User | undefined>;
   completeOnboarding(userId: number): Promise<User | undefined>;
   resetOnboarding(userId: number): Promise<void>;
   getAllAdditives(): Promise<Additive[]>;
@@ -118,9 +155,6 @@ export interface IStorage {
   createMealTemplate(data: InsertMealTemplate): Promise<MealTemplate>;
   updateMealTemplate(id: number, data: Partial<InsertMealTemplate>): Promise<MealTemplate | undefined>;
   deleteMealTemplate(id: number): Promise<void>;
-  getMealTemplateProducts(mealTemplateId: number): Promise<MealTemplateProduct[]>;
-  addMealTemplateProduct(data: InsertMealTemplateProduct): Promise<MealTemplateProduct>;
-  removeMealTemplateProduct(id: number): Promise<void>;
   getMealsForTemplate(mealTemplateId: number): Promise<Meal[]>;
   updateMealTemplateId(mealId: number, mealTemplateId: number): Promise<Meal | undefined>;
   applyTemplateMetadataToMeal(mealId: number, template: MealTemplate): Promise<Meal | undefined>;
@@ -128,6 +162,10 @@ export interface IStorage {
   getPlannerWeeks(userId: number): Promise<PlannerWeek[]>;
   getPlannerWeek(id: number): Promise<PlannerWeek | undefined>;
   createPlannerWeeks(userId: number): Promise<PlannerWeek[]>;
+  getPlannerWeekByStartDate(userId: number, weekStartDate: string): Promise<PlannerWeek | undefined>;
+  ensureDatedPlannerWeek(userId: number, weekStartDate: string): Promise<PlannerWeek>;
+  getCurrentDatedPlannerWeek(userId: number, now?: Date): Promise<PlannerWeek>;
+  getPlannerDaysByWeekIds(weekIds: number[]): Promise<PlannerDay[]>;
   renamePlannerWeek(id: number, weekName: string): Promise<PlannerWeek | undefined>;
   deletePlannerWeeks(userId: number): Promise<void>;
   getPlannerDays(weekId: number): Promise<PlannerDay[]>;
@@ -156,7 +194,8 @@ export interface IStorage {
   getFreezerMeals(userId: number): Promise<FreezerMeal[]>;
   getFreezerMeal(id: number): Promise<FreezerMeal | undefined>;
   getFreezerMealsByMealId(userId: number, mealId: number): Promise<FreezerMeal[]>;
-  addFreezerMeal(userId: number, data: InsertFreezerMeal): Promise<FreezerMeal>;
+  /** `frozenDate` is stamped by the server from the household's own clock (BEH-6/HT12) — never supplied by the caller. */
+  addFreezerMeal(userId: number, data: Omit<InsertFreezerMeal, "frozenDate">): Promise<FreezerMeal>;
   updateFreezerMealPortions(id: number, remainingPortions: number): Promise<FreezerMeal | undefined>;
   useFreezerMealPortion(id: number): Promise<FreezerMeal | undefined>;
   deleteFreezerMeal(id: number): Promise<void>;
@@ -211,6 +250,12 @@ export interface IStorage {
   getPantryItems(userId: number): Promise<UserPantryItem[]>;
   addPantryItem(userId: number, ingredient: string, category: string, notes?: string, displayName?: string, isDefault?: boolean, needQuantityValue?: number | null, needUnit?: string | null): Promise<UserPantryItem>;
   updatePantryItemQuantity(userId: number, id: number, needQuantityValue: number | null, needUnit: string | null): Promise<UserPantryItem | null>;
+  // LARDER1 §4 — canonical Domain 30 writers for the physical Larder room.
+  // Owner-approved extensions of the existing Pantry owner (not new entities,
+  // not new ownership): move a staple's storage location, and the soft-delete /
+  // restore pair that makes the Bin gesture reversible (LARDER1 §4.2/§4.3).
+  updatePantryItemCategory(userId: number, id: number, category: string): Promise<UserPantryItem | null>;
+  restorePantryItem(userId: number, id: number): Promise<UserPantryItem | null>;
   deletePantryItem(userId: number, id: number): Promise<void>;
   seedDefaultHouseholdItems(userId: number): Promise<void>;
   seedDefaultFoodPantryItems(userId: number): Promise<void>;
@@ -238,18 +283,29 @@ export interface IStorage {
   // ── Household System ────────────────────────────────────────────────────────
   getHouseholdByUser(userId: number): Promise<{ household: Household; members: HouseholdMember[] } | null>;
   getUserHouseholdRole(userId: number): Promise<string | null>;
-  createHouseholdForUser(userId: number, name: string): Promise<Household>;
+  createHouseholdForUser(userId: number, name: string, timeZone?: string | null): Promise<Household>;
+  setHouseholdTimeZone(userId: number, householdId: number, timeZone: string): Promise<Household>;
   getHouseholdWithMembers(householdId: number): Promise<{ household: Household; members: { member: HouseholdMember; user: { id: number; displayName: string | null; username: string } }[] }>;
   findHouseholdByInviteCode(inviteCode: string): Promise<Household | null>;
   joinHousehold(userId: number, inviteCode: string): Promise<{ household: Household; role: string }>;
   leaveHousehold(userId: number): Promise<Household>;
   renameHousehold(userId: number, householdId: number, name: string): Promise<Household>;
   removeHouseholdMember(actorUserId: number, targetUserId: number): Promise<{ member: HouseholdMember; user: { id: number; displayName: string | null; username: string } }[]>;
-  // Household eaters (Phase 2 + bridge)
-  syncMembersAsEaters(householdId: number): Promise<void>;
+  // Household eaters — the canonical owner of a person's diet (CONV1 P4 / OWN-1)
+  ensureEaterForMember(householdId: number, userId: number): Promise<void>;
+  getPersonDiet(userId: number): Promise<{ dietPattern: string | null; dietTypes: string[]; hardRestrictions: string[] }>;
+  getPersonReportedHealthContext(userId: number): Promise<NonNullable<HouseholdEaterRow["reportedHealthContext"]>>;
+  addPersonReportedHealthContext(userId: number, fact: string, reportedByUserId: number): Promise<NonNullable<HouseholdEaterRow["reportedHealthContext"]>>;
+  addHouseholdEaterReportedHealthContext(householdId: number, eaterId: number, fact: string, reportedByUserId: number): Promise<NonNullable<HouseholdEaterRow["reportedHealthContext"]> | undefined>;
+  getPersonNutritionFocuses(userId: number): Promise<NonNullable<HouseholdEaterRow["nutritionFocuses"]>>;
+  addPersonNutritionFocus(userId: number, focus: string, reportedByUserId: number): Promise<NonNullable<HouseholdEaterRow["nutritionFocuses"]>>;
+  setPersonNutritionFocuses(userId: number, focuses: string[]): Promise<NonNullable<HouseholdEaterRow["nutritionFocuses"]>>;
+  addHouseholdEaterNutritionFocus(householdId: number, eaterId: number, focus: string, reportedByUserId: number): Promise<NonNullable<HouseholdEaterRow["nutritionFocuses"]> | undefined>;
+  clearReportedHealthContextForHouseholdMember(userId: number): Promise<void>;
+  updatePersonDiet(userId: number, data: { dietPattern?: string | null; hardRestrictions?: string[] }): Promise<void>;
   getHouseholdEaters(householdId: number): Promise<HouseholdEaterRow[]>;
-  createHouseholdEater(householdId: number, data: { displayName: string; userId?: number; defaultDietTypes?: string[]; hardRestrictions?: string[] }): Promise<HouseholdEaterRow>;
-  updateHouseholdEater(eaterId: number, data: { displayName?: string; defaultDietTypes?: string[]; hardRestrictions?: string[] }): Promise<HouseholdEaterRow | undefined>;
+  createHouseholdEater(householdId: number, data: { displayName: string; userId?: number; defaultDietTypes?: string[]; hardRestrictions?: string[]; dateOfBirth?: string | null; ageYears?: number | null; manualCategory?: string | null }): Promise<HouseholdEaterRow>;
+  updateHouseholdEater(eaterId: number, data: { displayName?: string; defaultDietTypes?: string[]; hardRestrictions?: string[]; dateOfBirth?: string | null; ageYears?: number | null; manualCategory?: string | null }): Promise<HouseholdEaterRow | undefined>;
   getPlannerEntryEaters(entryId: number): Promise<HouseholdEaterRow[]>;
   setPlannerEntryEaters(entryId: number, eaterIds: number[]): Promise<void>;
   // Week eater overrides (Phase 4)
@@ -284,6 +340,7 @@ export interface IStorage {
   getFoodDiaryMetrics(userId: number, date: string): Promise<FoodDiaryMetrics | null>;
   upsertFoodDiaryMetrics(userId: number, date: string, data: Partial<InsertFoodDiaryMetrics>): Promise<FoodDiaryMetrics>;
   getFoodDiaryMetricsTrends(userId: number, days?: number): Promise<FoodDiaryMetrics[]>;
+  getDiaryEntriesForDiscovery(userId: number): Promise<Array<{ id: number; userId: number; mealSlot: string; name: string; date: string }>>;
 
   // ── Savings Events ────────────────────────────────────────────────────────────
   createSavingsEvent(userId: number, data: InsertSavingsEvent): Promise<SavingsEvent>;
@@ -291,7 +348,7 @@ export interface IStorage {
   getSavingsAggregates(userId: number): Promise<SavingsAggregates>;
 
   // ── Demo User Lifecycle ───────────────────────────────────────────────────────
-  createDemoUser(): Promise<User>;
+  createDemoUser(timeZone?: string | null): Promise<User>;
   seedDemoData(userId: number): Promise<void>;
   cleanupDemoUser(userId: number): Promise<void>;
 
@@ -357,10 +414,27 @@ export type SavingsAggregates = {
   thisWeekCountsByType: { takeaway_avoided: number; pantry_used: number; smart_swap: number };
 };
 
+/**
+ * The AI-facing household dietary context.
+ *
+ * `dietRestrictions` and `aggregated.unionRestrictions` are HARD safety facts —
+ * allergens and restrictions that bind every meal the household is offered. INT17
+ * pins them (`context-view.ts` → `household:read`) so a token budget can never
+ * outbid them. `dietTypes` and `excludedIngredients` are soft preferences.
+ *
+ * Resolved by the canonical owner — `lib/household-dietary-safety.ts` (SURF1B).
+ * Before SURF1B the restriction field here was hardcoded to an empty array, and the
+ * pins were faithfully delivering it.
+ *
+ * `userId` is null for a child eater who has no account; their restrictions are
+ * owned by their `household_eaters` row and are unioned in like anyone else's.
+ */
 export type HouseholdDietaryContext = {
   members: Array<{
-    userId: number;
+    userId: number | null;
     displayName: string;
+    /** HARD for this member — their declared diet pattern (Vegan, Keto, …). */
+    dietPattern: string | null;
     dietTypes: string[];
     dietRestrictions: string[];
     excludedIngredients: string[];
@@ -402,7 +476,14 @@ export class DatabaseStorage implements IStorage {
     return user;
   }
 
-  async createUser(insertUser: InsertUser): Promise<User> {
+  /**
+   * CONV1 P5 / SCH-1: `timeZone` is the zone the SIGNING-UP DEVICE reported. This
+   * is the signup detection point — the household is created here, inline, not via
+   * createHouseholdForUser (which no client path calls). Optional; an unknown id is
+   * dropped to NULL rather than stored, and NULL is never silently replaced by the
+   * declared default (CP8).
+   */
+  async createUser(insertUser: InsertUser, timeZone?: string | null): Promise<User> {
     return await db.transaction(async (tx) => {
       const [user] = await tx.insert(users).values(insertUser).returning();
 
@@ -411,6 +492,7 @@ export class DatabaseStorage implements IStorage {
         name: `${user.username}'s Household`,
         inviteCode,
         createdByUserId: user.id,
+        timeZone: isKnownZone(timeZone) ? timeZone : null,
       }).returning();
 
       await tx.insert(householdMembers).values({
@@ -421,6 +503,10 @@ export class DatabaseStorage implements IStorage {
         joinedAt: new Date(),
       });
 
+      // CONV1 P4 (WRITE-3): the eater row is created with the membership, not by the
+      // first page load that happens to list eaters.
+      await this.ensureEaterForMemberTx(tx, household.id, user.id, user.displayName || user.username);
+
       return user;
     });
   }
@@ -430,21 +516,165 @@ export class DatabaseStorage implements IStorage {
     return user;
   }
 
-  async getMeals(userId: number): Promise<Meal[]> {
-    return await db.select().from(meals).where(eq(meals.userId, userId));
+  /**
+   * FOUNDATION_MEALS3 — the one filter that expresses "this meal may still be
+   * OFFERED to a household".
+   *
+   * It is deliberately a predicate rather than a rewrite of every query, and it
+   * is deliberately applied only to the COLLECTION-LEVEL reads: the ones that
+   * answer "what could this household cook?" — browsing, search, nutrition
+   * matching, starter meals. It is NOT applied to `getMeal(id)`, to the admin
+   * export, or to any read that resolves a meal a household has already chosen.
+   *
+   * That asymmetry is the whole mechanism. A retired meal stops being offered;
+   * it does not stop existing. A planner entry, basket item, freezer record or
+   * diary line written before the retirement names a meal id, and that id must
+   * keep resolving or Phase 1 breaks the very surfaces it was meant to protect.
+   */
+  private live() {
+    return isNull(meals.retiredAt);
   }
 
+  async getMeals(userId: number): Promise<Meal[]> {
+    // A household's OWN meals are never retired by this mechanism — Phase 1
+    // retires system rows only — but the filter belongs here anyway: this is a
+    // collection read, and the rule should not depend on who happens to be
+    // retiring what.
+    return await db.select().from(meals).where(and(eq(meals.userId, userId), this.live()));
+  }
+
+  /**
+   * Resolves ANY meal by id, retired or live, and must continue to.
+   *
+   * See `live()`: this is the read that keeps referential integrity honest.
+   * Every existing reference to a retired meal — planner entries, shopping
+   * ingredient sources, freezer meals, basket items, diary records — arrives
+   * here, and a household looking at last week's plan is entitled to see what
+   * they cooked.
+   */
   async getMeal(id: number): Promise<Meal | undefined> {
     const [meal] = await db.select().from(meals).where(eq(meals.id, id));
     return meal;
   }
 
+  // PLANNERPERF2 — batched, not one-query-per-meal. Callers stitching meal details
+  // onto a prefetched list of entries (household history, week intelligence) would
+  // otherwise call getMeal() once per entry; this fetches every distinct id in one
+  // query so that cost stays flat regardless of how many entries reference meals.
+  async getMealsByIds(ids: number[]): Promise<Meal[]> {
+    if (ids.length === 0) return [];
+    return await db.select().from(meals).where(inArray(meals.id, ids));
+  }
+
   async createMeal(userId: number, insertMeal: InsertMeal): Promise<Meal> {
+    // FS3: every new meal row carries acquisition provenance. Call sites that
+    // don't set it explicitly get the canonical derivation from their legacy
+    // mealSourceType (shared/recipe-acquisition.ts), so no row lands with
+    // unknown provenance.
+    const derived = deriveAcquisitionFromLegacy(insertMeal);
     const [meal] = await db
       .insert(meals)
-      .values({ ...insertMeal, userId })
+      .values({
+        ...insertMeal,
+        acquisitionLane: insertMeal.acquisitionLane ?? derived.acquisitionLane,
+        acquisitionType: insertMeal.acquisitionType ?? derived.acquisitionType,
+        userId,
+      })
       .returning();
     return meal;
+  }
+
+  // RM2A — Analyser → Planner journey. Resolve the canonical `meals` identity for
+  // an analysed product by barcode, reusing the household member's own existing row
+  // where one is present so the same product never multiplies into duplicate
+  // cookbook identities (RM1 §7.1; ARCHITECTURE_PRINCIPLES Principle 1 — one owner,
+  // one identity per real-world thing). Falls back to createMeal when the product
+  // carries no barcode or the user has no prior identity for it. Returns the
+  // resolved meal plus whether it was newly created, so callers can skip duplicate
+  // nutrition writes and re-analysis on reuse (idempotency).
+  async resolveOrCreateProductMeal(userId: number, insertMeal: InsertMeal): Promise<{ meal: Meal; created: boolean }> {
+    const barcode = insertMeal.barcode;
+    if (barcode) {
+      const [existing] = await db
+        .select()
+        .from(meals)
+        .where(and(
+          eq(meals.userId, userId),
+          eq(meals.barcode, barcode),
+          eq(meals.mealSourceType, "openfoodfacts"),
+        ))
+        .orderBy(meals.id)
+        .limit(1);
+      if (existing) return { meal: existing, created: false };
+    }
+    const meal = await this.createMeal(userId, insertMeal);
+    return { meal, created: true };
+  }
+
+  // RM4 — Planner Ready Meal Library. Read-only view over the member's own
+  // previously added ready meals (their `meals` rows — the one canonical identity,
+  // RM1 §2; no new entity, no duplicated product data). Planning stats come from
+  // the household's planner entries (`planner_entries.id` is the recency proxy —
+  // the table carries no timestamp); the Apple Score, where the member has analysed
+  // the product, is read from their own `product_history` row by barcode. Ordered
+  // most-recently-planned first, then most-frequently-used, then newest identity.
+  async getReadyMealLibrary(userId: number): Promise<ReadyMealLibraryItem[]> {
+    const ownMeals = await db
+      .select({
+        id: meals.id,
+        name: meals.name,
+        brand: meals.brand,
+        imageUrl: meals.imageUrl,
+        barcode: meals.barcode,
+        isDrink: meals.isDrink,
+        audience: meals.audience,
+      })
+      .from(meals)
+      .where(and(eq(meals.userId, userId), eq(meals.isReadyMeal, true)));
+    if (ownMeals.length === 0) return [];
+
+    const mealIds = ownMeals.map(m => m.id);
+    const householdId = await getHouseholdForUser(userId);
+    const stats = await db
+      .select({
+        mealId: plannerEntries.mealId,
+        timesPlanned: sql<number>`count(${plannerEntries.id})`.mapWith(Number),
+        lastPlannedEntryId: sql<number>`max(${plannerEntries.id})`.mapWith(Number),
+      })
+      .from(plannerEntries)
+      .innerJoin(plannerDays, eq(plannerDays.id, plannerEntries.dayId))
+      .innerJoin(plannerWeeks, eq(plannerWeeks.id, plannerDays.weekId))
+      .where(and(eq(plannerWeeks.householdId, householdId), inArray(plannerEntries.mealId, mealIds)))
+      .groupBy(plannerEntries.mealId);
+    const statsByMealId = new Map(stats.map(s => [s.mealId, s]));
+
+    const barcodes = ownMeals.map(m => m.barcode).filter((b): b is string => !!b);
+    const ratingByBarcode = new Map<string, number>();
+    if (barcodes.length > 0) {
+      const history = await db
+        .select({ barcode: productHistory.barcode, thaRating: productHistory.thaRating })
+        .from(productHistory)
+        .where(and(eq(productHistory.userId, userId), inArray(productHistory.barcode, barcodes)));
+      for (const h of history) {
+        if (h.barcode && h.thaRating != null) ratingByBarcode.set(h.barcode, h.thaRating);
+      }
+    }
+
+    return ownMeals
+      .map(m => {
+        const s = statsByMealId.get(m.id);
+        return {
+          ...m,
+          appleScore: m.barcode ? ratingByBarcode.get(m.barcode) ?? null : null,
+          timesPlanned: s?.timesPlanned ?? 0,
+          lastPlannedEntryId: s?.lastPlannedEntryId ?? null,
+        };
+      })
+      .sort((a, b) =>
+        (b.lastPlannedEntryId ?? 0) - (a.lastPlannedEntryId ?? 0) ||
+        b.timesPlanned - a.timesPlanned ||
+        b.id - a.id,
+      );
   }
 
   async updateMeal(id: number, data: Partial<{ name: string; ingredients: string[]; instructions: string[]; servings: number; kind: string }>): Promise<Meal | undefined> {
@@ -497,6 +727,24 @@ export class DatabaseStorage implements IStorage {
   async getNutritionBulk(mealIds: number[]): Promise<Nutrition[]> {
     if (mealIds.length === 0) return [];
     return await db.select().from(nutrition).where(inArray(nutrition.mealId, mealIds));
+  }
+
+  async getMealsByNutritionFilter(userId: number): Promise<Array<{ meal: Meal; nutrition: Nutrition | null; isSystem: boolean }>> {
+    const personalMeals = await db.select().from(meals).where(and(eq(meals.userId, userId), this.live()));
+    const systemMeals = await db.select().from(meals).where(and(eq(meals.isSystemMeal, true), this.live()));
+    const allRows: Array<{ meal: Meal; isSystem: boolean }> = [
+      ...personalMeals.map(m => ({ meal: m, isSystem: false })),
+      ...systemMeals.map(m => ({ meal: m, isSystem: true })),
+    ];
+    if (allRows.length === 0) return [];
+    const mealIds = allRows.map(r => r.meal.id);
+    const nutritionRows = await db.select().from(nutrition).where(inArray(nutrition.mealId, mealIds));
+    const nutritionByMealId = new Map(nutritionRows.map(n => [n.mealId, n]));
+    return allRows.map(({ meal, isSystem }) => ({
+      meal,
+      nutrition: nutritionByMealId.get(meal.id) ?? null,
+      isSystem,
+    }));
   }
 
   async getMealAllergens(mealId: number): Promise<MealAllergen[]> {
@@ -716,6 +964,14 @@ export class DatabaseStorage implements IStorage {
     return result;
   }
 
+  // FNDFIX11 (2026-11-03) — batched sibling of addProductMatch, for callers
+  // (e.g. the shopping-list price-lookup loop) inserting many rows at once;
+  // one round trip instead of one INSERT per row.
+  async addProductMatches(matches: InsertProductMatch[]): Promise<ProductMatch[]> {
+    if (matches.length === 0) return [];
+    return await db.insert(productMatches).values(matches).returning();
+  }
+
   async clearProductMatches(shoppingListItemId: number): Promise<void> {
     await db.delete(productMatches).where(eq(productMatches.shoppingListItemId, shoppingListItemId));
   }
@@ -748,14 +1004,13 @@ export class DatabaseStorage implements IStorage {
   }
 
   async getIngredientSourcesForUser(userId: number): Promise<IngredientSource[]> {
-    const items = await db.select().from(shoppingList).where(eq(shoppingList.userId, userId));
+    // FNDFIX10 (2026-11-03) — was one SELECT per shopping-list item (N+1);
+    // batched into a single inArray lookup, same pattern as
+    // getProductMatchesForUser / clearAllProductMatchesForUser right below.
+    const items = await db.select({ id: shoppingList.id }).from(shoppingList).where(eq(shoppingList.userId, userId));
     if (items.length === 0) return [];
-    const allSources: IngredientSource[] = [];
-    for (const item of items) {
-      const sources = await db.select().from(ingredientSources).where(eq(ingredientSources.shoppingListItemId, item.id));
-      allSources.push(...sources);
-    }
-    return allSources;
+    const itemIds = items.map(i => i.id);
+    return await db.select().from(ingredientSources).where(inArray(ingredientSources.shoppingListItemId, itemIds));
   }
 
   async addIngredientSource(source: InsertIngredientSource): Promise<IngredientSource> {
@@ -781,11 +1036,13 @@ export class DatabaseStorage implements IStorage {
   }
 
   async clearAllIngredientSourcesForUser(userId: number): Promise<void> {
+    // FNDFIX10 (2026-11-03) — was one DELETE per shopping-list item (N+1);
+    // batched, same pattern as clearAllProductMatchesForUser above.
     const householdId = await getHouseholdForUser(userId);
-    const items = await db.select().from(shoppingList).where(eq(shoppingList.householdId, householdId));
-    for (const item of items) {
-      await db.delete(ingredientSources).where(eq(ingredientSources.shoppingListItemId, item.id));
-    }
+    const items = await db.select({ id: shoppingList.id }).from(shoppingList).where(eq(shoppingList.householdId, householdId));
+    if (items.length === 0) return;
+    const itemIds = items.map(i => i.id);
+    await db.delete(ingredientSources).where(inArray(ingredientSources.shoppingListItemId, itemIds));
   }
 
   async getOrCreateNormalizedIngredient(name: string, normalizedName: string, category: string): Promise<NormalizedIngredient> {
@@ -852,7 +1109,7 @@ export class DatabaseStorage implements IStorage {
     return result;
   }
 
-  async updateUserProfile(id: number, fields: Partial<Pick<User, 'firstName' | 'displayName' | 'profilePhotoUrl' | 'dietPattern' | 'dietRestrictions' | 'eatingSchedule' | 'customMetricDefs' | 'diaryExtraMetrics'>>): Promise<User | undefined> {
+  async updateUserProfile(id: number, fields: Partial<Pick<User, 'firstName' | 'displayName' | 'profilePhotoUrl' | 'eatingSchedule' | 'customMetricDefs' | 'diaryExtraMetrics'>>): Promise<User | undefined> {
     const [result] = await db.update(users).set(fields).where(eq(users.id, id)).returning();
     return result;
   }
@@ -948,21 +1205,8 @@ export class DatabaseStorage implements IStorage {
   }
 
   async deleteMealTemplate(id: number): Promise<void> {
-    await db.delete(mealTemplateProducts).where(eq(mealTemplateProducts.mealTemplateId, id));
+    // RM3: the meal_template_products cascade was removed with that retired table.
     await db.delete(mealTemplates).where(eq(mealTemplates.id, id));
-  }
-
-  async getMealTemplateProducts(mealTemplateId: number): Promise<MealTemplateProduct[]> {
-    return db.select().from(mealTemplateProducts).where(eq(mealTemplateProducts.mealTemplateId, mealTemplateId));
-  }
-
-  async addMealTemplateProduct(data: InsertMealTemplateProduct): Promise<MealTemplateProduct> {
-    const [result] = await db.insert(mealTemplateProducts).values(data).returning();
-    return result;
-  }
-
-  async removeMealTemplateProduct(id: number): Promise<void> {
-    await db.delete(mealTemplateProducts).where(eq(mealTemplateProducts.id, id));
   }
 
   async getMealsForTemplate(mealTemplateId: number): Promise<Meal[]> {
@@ -998,7 +1242,7 @@ export class DatabaseStorage implements IStorage {
   }
 
   async getSystemMeals(): Promise<Meal[]> {
-    return await db.select().from(meals).where(eq(meals.isSystemMeal, true));
+    return await db.select().from(meals).where(and(eq(meals.isSystemMeal, true), this.live()));
   }
 
   private summaryFields() {
@@ -1033,20 +1277,32 @@ export class DatabaseStorage implements IStorage {
       suitableSlots: meals.suitableSlots,
       energyBand: meals.energyBand,
       styleTags: meals.styleTags,
+      acquisitionLane: meals.acquisitionLane,
+      acquisitionType: meals.acquisitionType,
+      acquisitionSourceKey: meals.acquisitionSourceKey,
+      licenceRef: meals.licenceRef,
+      attributionText: meals.attributionText,
+      // Projected so the client's `shelfForMeal` agrees with the server filter
+      // rather than merely being unable to disagree with it. Every summary read
+      // already excludes retired rows, so this is null on everything the client
+      // sees today — it is here so that a retired row reaching a surface by some
+      // future path is shelved as `retired` instead of silently as `library`.
+      retiredAt: meals.retiredAt,
+      retiredReason: meals.retiredReason,
       ingredientCount: sql<number>`coalesce(array_length(${meals.ingredients}, 1), 0)`.mapWith(Number),
     };
   }
 
   async getMealsSummary(userId: number): Promise<MealSummary[]> {
-    return await db.select(this.summaryFields()).from(meals).where(eq(meals.userId, userId));
+    return await db.select(this.summaryFields()).from(meals).where(and(eq(meals.userId, userId), this.live()));
   }
 
   async getSystemMealsSummary(): Promise<MealSummary[]> {
-    return await db.select(this.summaryFields()).from(meals).where(eq(meals.isSystemMeal, true));
+    return await db.select(this.summaryFields()).from(meals).where(and(eq(meals.isSystemMeal, true), this.live()));
   }
 
   async getSystemMealByName(name: string): Promise<Meal | undefined> {
-    const [meal] = await db.select().from(meals).where(and(eq(meals.isSystemMeal, true), eq(meals.name, name)));
+    const [meal] = await db.select().from(meals).where(and(eq(meals.isSystemMeal, true), eq(meals.name, name), this.live()));
     return meal;
   }
 
@@ -1060,10 +1316,47 @@ export class DatabaseStorage implements IStorage {
     return result;
   }
 
+  /**
+   * CONV1 P7 / SCH-2 — the planner week anchor is stamped HERE, and nowhere else.
+   *
+   * This is the only moment THA can honestly know which calendar week a planner slot
+   * means (HT7; TIME1 § 6.2). All six slots are created in one transaction, at a known
+   * instant, for a household that is — at that instant — looking at the week they are
+   * living in. So anchoring here is an OBSERVATION OF THE PRESENT, not a reconstruction
+   * of the past:
+   *
+   *     weekStartDate(N) = mondayOf(householdToday(now, zone)) + 7 × (N − 1)
+   *
+   * The arithmetic is legitimate HERE AND NOWHERE ELSE, because here the slots genuinely
+   * are consecutive: they are being made consecutive, now, in one statement. Applied to
+   * an existing rota it would be design (a) — the household epoch TIME1 § 6.1 REJECTED,
+   * because nothing enforces that the six slots stay calendar-consecutive, and a
+   * household who skips a week breaks the assumption silently.
+   *
+   * `if (existing.length > 0) return existing` above is therefore not an optimisation —
+   * IT IS THE NO-BACK-FILL GUARANTEE (CONV1 R5). A household that already has weeks gets
+   * them back with their anchors exactly as they are, NULL included, forever. Do not
+   * "improve" this by stamping them: see the gate `ht-anchor-is-never-back-filled` and
+   * the migration comment in server/migrations/runner.ts.
+   *
+   * The week arithmetic is the owner's, not this file's: `householdWeekOf` decides which
+   * Monday opens the week, so the planner cannot disagree with the rest of the platform
+   * about where a week starts (HT1/HT11). This function reads the clock; the module never
+   * does (HT5).
+   */
   async createPlannerWeeks(userId: number): Promise<PlannerWeek[]> {
     const householdId = await getHouseholdForUser(userId);
     const existing = await db.select().from(plannerWeeks).where(eq(plannerWeeks.householdId, householdId)).orderBy(plannerWeeks.weekNumber);
     if (existing.length > 0) return existing;
+
+    // The declared default resolves at READ time and is never written to the household
+    // row (CP8): NULL means "THA has not been told where this household lives", which is
+    // a different fact from "the household said Europe/London". The anchor this stamps is
+    // a real fact either way — it is the Monday of the day this household is having now,
+    // on the best zone THA can honestly claim for them at this instant.
+    const household = await db.query.households.findFirst({ where: eq(households.id, householdId) });
+    const zone = household?.timeZone ?? DECLARED_DEFAULT_ZONE;
+    const thisMonday = householdWeekOf(householdToday(new Date(), zone)).start;
 
     try {
       const weeks: PlannerWeek[] = [];
@@ -1074,6 +1367,9 @@ export class DatabaseStorage implements IStorage {
             householdId,
             weekNumber: w,
             weekName: `Week ${w}`,
+            // Slot 1 IS this week and slot 2 IS next week — at creation, and only at
+            // creation, that is exactly what the UX has always promised (TIME1 § 6.2).
+            weekStartDate: formatCivilDate(addCivilDays(thisMonday, 7 * (w - 1))),
           }).returning();
           for (let d = 0; d < 7; d++) {
             await tx.insert(plannerDays).values({
@@ -1101,6 +1397,11 @@ export class DatabaseStorage implements IStorage {
           .orderBy(plannerWeeks.weekNumber);
         if (nullRows.length > 0) {
           console.warn(`[Planner] Patching ${nullRows.length} planner_weeks with null household_id for user ${userId}`);
+          // Repairs `household_id` ONLY. These are legacy rows — their creation moment
+          // has passed, so their `weekStartDate` is unknowable and stays NULL (HT7).
+          // Adding it to this `.set()` would be the back-fill CONV1 R5 names: it would
+          // look like finishing the repair, and it would fabricate a week the household
+          // never chose. The gate `ht-anchor-is-never-back-filled` fails if it appears.
           await db.update(plannerWeeks)
             .set({ householdId })
             .where(and(eq(plannerWeeks.userId, userId), isNull(plannerWeeks.householdId)));
@@ -1109,6 +1410,105 @@ export class DatabaseStorage implements IStorage {
       }
       throw err;
     }
+  }
+
+  /**
+   * PLANNER1 — the household's week for a specific real Monday, if it exists.
+   * A pure lookup over the calendar coordinate (`weekStartDate`), household-scoped.
+   */
+  async getPlannerWeekByStartDate(userId: number, weekStartDate: string): Promise<PlannerWeek | undefined> {
+    const householdId = await getHouseholdForUser(userId);
+    const [result] = await db
+      .select()
+      .from(plannerWeeks)
+      .where(and(eq(plannerWeeks.householdId, householdId), eq(plannerWeeks.weekStartDate, weekStartDate)))
+      .limit(1);
+    return result;
+  }
+
+  /**
+   * PLANNER1 — FIND-OR-CREATE the dated week for a real Monday. The continuous timeline's
+   * only new write funnel, and the extension of `createPlannerWeeks` beyond the initial six.
+   *
+   * HT7 — THE ANCHOR IS AN OBSERVATION OF THE PRESENT, NEVER A BACK-FILL.
+   * -------------------------------------------------------------------
+   * `weekStartDate` is written HERE only ever by INSERT, and only for a Monday the household
+   * is currently living in or has navigated TO on the dated timeline — which is the household
+   * DECLARING that week (TIME1 § 6.2), the one legitimate route to anchoring a week. It never
+   * UPDATEs an existing row's anchor, so the 192/195 households' NULL weeks stay NULL forever
+   * and the gate `ht-anchor-is-never-back-filled` is satisfied by construction.
+   *
+   * `weekNumber` is assigned in SQL as `MAX(week_number) + 1` — NOT via a JS `max(weekNumber)`
+   * idiom, which the `ht-one-planner-week-owner` gate (rightly) treats as a rival "current
+   * week" derivation. This function does not decide which week is CURRENT — it creates the row
+   * for a Monday the caller already resolved from the owner (`householdWeekOf`). It is an id
+   * allocator, not a clock.
+   */
+  async ensureDatedPlannerWeek(userId: number, weekStartDate: string): Promise<PlannerWeek> {
+    const existing = await this.getPlannerWeekByStartDate(userId, weekStartDate);
+    if (existing) return existing;
+
+    const householdId = await getHouseholdForUser(userId);
+    try {
+      return await db.transaction(async (tx) => {
+        // MAX(week_number)+1 in SQL: the next stable ordinal, allocated by the database so
+        // no JS clock/max idiom can be mistaken for a rival "which week is current" (HT1).
+        const nextResult = await tx.execute<{ next: number }>(
+          sql`SELECT COALESCE(MAX(week_number), 0) + 1 AS next FROM planner_weeks WHERE user_id = ${userId}`,
+        );
+        const weekNumber = Number(nextResult.rows?.[0]?.next ?? 1);
+        const [week] = await tx.insert(plannerWeeks).values({
+          userId,
+          householdId,
+          weekNumber,
+          weekName: `Week ${weekNumber}`,
+          weekStartDate, // INSERT-only. Never revised, never back-filled (HT7).
+        }).returning();
+        for (let d = 0; d < 7; d++) {
+          await tx.insert(plannerDays).values({ weekId: week.id, dayOfWeek: d });
+        }
+        return week;
+      });
+    } catch (err: any) {
+      // Concurrent create for the same household — either the same date (unique-ish by our
+      // own lookup) or a colliding week_number (23505 on planner_weeks_user_week_unique).
+      // Re-read: the winning transaction has produced the row we wanted.
+      if (err?.code === '23505') {
+        const again = await this.getPlannerWeekByStartDate(userId, weekStartDate);
+        if (again) return again;
+        // The collision was on week_number, not date — retry once with a fresh MAX.
+        return this.ensureDatedPlannerWeek(userId, weekStartDate);
+      }
+      throw err;
+    }
+  }
+
+  /**
+   * PLANNER1 — the household's CURRENT dated week: the landing view of the continuous timeline.
+   *
+   * The Monday comes from the OWNER (`householdWeekOf(householdToday(now, zone))`), so this is
+   * not a new "which week is current" derivation — it is the same civil-week arithmetic every
+   * Household Time consumer uses (HT1/HT11). Because the current week is CREATED on demand, the
+   * six-slot window can never silently expire (TIME1 § 6.3/§ 15.1, resolved): every household —
+   * including the 192/195 whose legacy weeks are undated — has a real, dated current week to
+   * land on, and their undated legacy weeks are preserved alongside it.
+   */
+  async getCurrentDatedPlannerWeek(userId: number, now: Date = new Date()): Promise<PlannerWeek> {
+    const householdId = await getHouseholdForUser(userId);
+    const household = await db.query.households.findFirst({ where: eq(households.id, householdId) });
+    const zone = household?.timeZone ?? DECLARED_DEFAULT_ZONE;
+    const thisMonday = formatCivilDate(householdWeekOf(householdToday(now, zone)).start);
+    return this.ensureDatedPlannerWeek(userId, thisMonday);
+  }
+
+  /**
+   * PLANNER1 — batched day fetch for a set of weeks. Lets `/api/planner/full` load the whole
+   * (now unbounded) timeline in a constant number of queries instead of one-per-week, so a
+   * household accruing weeks indefinitely is not a performance regression.
+   */
+  async getPlannerDaysByWeekIds(weekIds: number[]): Promise<PlannerDay[]> {
+    if (weekIds.length === 0) return [];
+    return await db.select().from(plannerDays).where(inArray(plannerDays.weekId, weekIds)).orderBy(plannerDays.dayOfWeek);
   }
 
   async renamePlannerWeek(id: number, weekName: string): Promise<PlannerWeek | undefined> {
@@ -1340,9 +1740,30 @@ export class DatabaseStorage implements IStorage {
       .where(and(eq(freezerMeals.householdId, householdId), eq(freezerMeals.mealId, mealId)));
   }
 
-  async addFreezerMeal(userId: number, data: InsertFreezerMeal): Promise<FreezerMeal> {
+  /**
+   * CONV1 P6 / BEH-6 — the freezer's civil day is stamped HERE, by the server.
+   *
+   * It used to arrive from the client as `new Date().toISOString().split('T')[0]`
+   * — the device's UTC day, authored in two places (meals-page.tsx,
+   * use-planner-operations.ts). HT12 is exact about this: the device may supply
+   * the *instant*; it may never decide *the day*. Freeze a meal at 20:00 in New
+   * York and UTC had already recorded it as tomorrow.
+   *
+   * Stamping it in the single write funnel (CPuBA4) rather than at the route
+   * means every caller gets the household's day, not only the one route that
+   * remembered to ask. `frozenDate` is therefore no longer part of the caller's
+   * input at all — which is the only way a client cannot get it wrong.
+   */
+  async addFreezerMeal(userId: number, data: Omit<InsertFreezerMeal, "frozenDate">): Promise<FreezerMeal> {
     const householdId = await getHouseholdForUser(userId);
-    const [result] = await db.insert(freezerMeals).values({ ...data, userId, householdId }).returning();
+    const household = await db.query.households.findFirst({ where: eq(households.id, householdId) });
+    // The declared default resolves at READ time and is never written to the
+    // household row (CP8/HT7): NULL means "THA has not been told", which is a
+    // different fact from "the household said Europe/London".
+    const frozenDate = formatCivilDate(
+      householdToday(new Date(), household?.timeZone ?? DECLARED_DEFAULT_ZONE),
+    );
+    const [result] = await db.insert(freezerMeals).values({ ...data, frozenDate, userId, householdId }).returning();
     return result;
   }
 
@@ -1412,9 +1833,16 @@ export class DatabaseStorage implements IStorage {
       source_url: string | null;
       created_at: Date;
     }>(
+      // FOUNDATION_MEALS3 — search is the path that made retirement necessary.
+      // The `library` shelf already kept the generated 500 out of browsing, but
+      // it is a client-side rule and it explicitly steps aside when a search is
+      // active (`meals-page.tsx`), so a household searching "rice bowl" was
+      // still handed recipes that cannot be cooked from their own ingredients.
+      // Retired meals are not searchable; they remain resolvable by id.
       `SELECT id, name, meal_source_type, source_url, created_at
        FROM meals
        WHERE name ILIKE $1
+         AND retired_at IS NULL
        ORDER BY
          CASE WHEN lower(name) = lower($2) THEN 0 ELSE 1 END,
          id DESC
@@ -2017,22 +2445,51 @@ export class DatabaseStorage implements IStorage {
     return updated ?? null;
   }
 
+  // LARDER1 §4 — move a staple to a different storage location (its physical
+  // place in the room). Writes only the `category` field of the SAME canonical
+  // record — no delete, no re-insert, so the record's id, history and need-state
+  // are preserved and no duplicate is ever created. The six-value category set is
+  // validated at the route (Zod) and enforced by the DB CHECK constraint.
+  async updatePantryItemCategory(userId: number, id: number, category: string): Promise<UserPantryItem | null> {
+    const householdId = await getHouseholdForUser(userId);
+    const [updated] = await db
+      .update(userPantryItems)
+      .set({ category })
+      .where(and(eq(userPantryItems.id, id), eq(userPantryItems.householdId, householdId), eq(userPantryItems.isDeleted, false)))
+      .returning();
+    return updated ?? null;
+  }
+
+  // LARDER1 §4.3 — put a staple back after it was taken out of the Larder.
+  // Clears the soft-delete flag on the SAME record, so Undo restores exactly the
+  // item that was binned (not a fresh copy). The partial unique index
+  // (…_active_unique, WHERE is_deleted = FALSE) means a restore can, in the rare
+  // case where an identically-keyed active staple already exists, raise a unique
+  // violation; the route surfaces that as `already_exists` (the staple is already
+  // back), never as data loss.
+  async restorePantryItem(userId: number, id: number): Promise<UserPantryItem | null> {
+    const householdId = await getHouseholdForUser(userId);
+    const [updated] = await db
+      .update(userPantryItems)
+      .set({ isDeleted: false })
+      .where(and(eq(userPantryItems.id, id), eq(userPantryItems.householdId, householdId)))
+      .returning();
+    return updated ?? null;
+  }
+
+  // LARDER1 §4.2 — take a staple out of the Larder. A soft-delete for EVERY
+  // staple (default or household-authored), never a hard delete: "removing a
+  // staple is a soft-delete, and the household can put it back" (LARDER1 §4).
+  // The row is hidden from getPantryItems (which filters is_deleted = false) and
+  // restored by restorePantryItem, so the explicit Bin gesture is always
+  // reversible. Previously household-authored items were destroyed here, which
+  // made Undo impossible for exactly the items the household cares most about.
   async deletePantryItem(userId: number, id: number): Promise<void> {
     const householdId = await getHouseholdForUser(userId);
-    const [existing] = await db
-      .select()
-      .from(userPantryItems)
-      .where(and(eq(userPantryItems.id, id), eq(userPantryItems.householdId, householdId)))
-      .limit(1);
-    if (!existing) return;
-    if (existing.isDefault) {
-      await db
-        .update(userPantryItems)
-        .set({ isDeleted: true })
-        .where(eq(userPantryItems.id, id));
-    } else {
-      await db.delete(userPantryItems).where(eq(userPantryItems.id, id));
-    }
+    await db
+      .update(userPantryItems)
+      .set({ isDeleted: true })
+      .where(and(eq(userPantryItems.id, id), eq(userPantryItems.householdId, householdId)));
   }
 
   async seedDefaultHouseholdItems(userId: number): Promise<void> {
@@ -2402,7 +2859,15 @@ export class DatabaseStorage implements IStorage {
     throw new Error("Failed to generate unique invite code after 20 attempts");
   }
 
-  async createHouseholdForUser(userId: number, name: string): Promise<Household> {
+  /**
+   * CONV1 P5 / SCH-1: `timeZone` is the household's IANA zone, detected by the
+   * device at signup (HT12 — the client may detect the zone; it may never decide
+   * the day). It is OPTIONAL and stays NULL when absent or unrecognised: NULL is
+   * the honest "THA has not been told", and is never silently replaced by the
+   * declared default (CP8). An unknown id is dropped rather than stored, so a
+   * malformed zone can never become a household's civil frame.
+   */
+  async createHouseholdForUser(userId: number, name: string, timeZone?: string | null): Promise<Household> {
     const inviteCode = await this.generateUniqueInviteCode();
     let createdHousehold: Household;
     await db.transaction(async (tx) => {
@@ -2410,6 +2875,7 @@ export class DatabaseStorage implements IStorage {
         name,
         inviteCode,
         createdByUserId: userId,
+        timeZone: isKnownZone(timeZone) ? timeZone : null,
       }).returning();
       createdHousehold = hh;
       await tx.insert(householdMembers).values({
@@ -2419,6 +2885,7 @@ export class DatabaseStorage implements IStorage {
         status: "active",
         joinedAt: new Date(),
       });
+      await this.ensureEaterForMemberTx(tx, hh.id, userId);
     });
     return createdHousehold!;
   }
@@ -2509,6 +2976,12 @@ export class DatabaseStorage implements IStorage {
         });
       }
 
+      // CONV1 P4 (WRITE-3): membership event creates the eater row. A rejoining
+      // member keeps their original row (the insert is a no-op on conflict); a
+      // first-time joiner's declared diets travel with them from their previous
+      // household's row.
+      await this.ensureEaterForMemberTx(tx, target.id, userId, undefined, currentActive?.householdId);
+
       result = { household: target, role: "member" };
     });
 
@@ -2572,6 +3045,10 @@ export class DatabaseStorage implements IStorage {
           joinedAt: new Date(),
         });
       }
+
+      // CONV1 P4 (WRITE-3): the leaver's new household gets their eater row now —
+      // their diet declarations travel with them, on the row the household owns.
+      await this.ensureEaterForMemberTx(tx, hh.id, userId, undefined, currentMembership.householdId);
     });
 
     return newHousehold!;
@@ -2590,6 +3067,38 @@ export class DatabaseStorage implements IStorage {
     }
     const [updated] = await db.update(households)
       .set({ name, updatedAt: new Date() })
+      .where(eq(households.id, householdId))
+      .returning();
+    return updated;
+  }
+
+  /**
+   * The correction path for the household's zone (CONV1 P5 / SCH-1).
+   *
+   * A detected zone is a guess by a device; the household is always believed over
+   * it. This is the door that makes `households.timeZone` a fact the home states
+   * rather than one THA inferred — without it, a wrong zone would be permanent and
+   * the column would be a fabrication with a schema.
+   *
+   * Owner-only, following `renameHousehold`'s precedent for household-level facts:
+   * the zone is a property of the HOME (HT4), shared by every member, so it is
+   * governed like the household's other shared facts. This introduces no new
+   * permission model.
+   */
+  async setHouseholdTimeZone(userId: number, householdId: number, timeZone: string): Promise<Household> {
+    if (!isKnownZone(timeZone)) throw new Error("UNKNOWN_ZONE");
+    const membership = await db.query.householdMembers.findFirst({
+      where: and(
+        eq(householdMembers.userId, userId),
+        eq(householdMembers.householdId, householdId),
+        eq(householdMembers.status, "active")
+      ),
+    });
+    if (!membership || membership.role !== "owner") {
+      throw new Error("NOT_OWNER");
+    }
+    const [updated] = await db.update(households)
+      .set({ timeZone, updatedAt: new Date() })
       .where(eq(households.id, householdId))
       .returning();
     return updated;
@@ -2642,6 +3151,10 @@ export class DatabaseStorage implements IStorage {
         joinedAt: new Date(),
       });
 
+      // CONV1 P4 (WRITE-3): membership event creates the eater row; the removed
+      // member's declared diets travel with them to their new household.
+      await this.ensureEaterForMemberTx(tx, newHh.id, targetUserId, undefined, actorMembership.householdId);
+
       householdId = actorMembership.householdId;
     });
 
@@ -2658,15 +3171,19 @@ export class DatabaseStorage implements IStorage {
     const items = await db.select().from(shoppingList).where(eq(shoppingList.householdId, householdId)).orderBy(shoppingList.id);
     if (items.length === 0) return [];
 
-    const allSources = await db.select().from(ingredientSources).where(
-      inArray(ingredientSources.shoppingListItemId, items.map(i => i.id))
-    );
-
+    // PLANNERPERF2 — these two queries both depend only on `items` (already
+    // resolved above), never on each other, so they run concurrently instead of
+    // paying two sequential round trips for independent data.
     const addedByIds = items.map(i => i.addedByUserId).filter((id): id is number => id != null);
-    const addedByUsers = addedByIds.length > 0
-      ? await db.select({ id: users.id, displayName: users.displayName, username: users.username })
-          .from(users).where(inArray(users.id, addedByIds))
-      : [];
+    const [allSources, addedByUsers] = await Promise.all([
+      db.select().from(ingredientSources).where(
+        inArray(ingredientSources.shoppingListItemId, items.map(i => i.id))
+      ),
+      addedByIds.length > 0
+        ? db.select({ id: users.id, displayName: users.displayName, username: users.username })
+            .from(users).where(inArray(users.id, addedByIds))
+        : Promise.resolve([]),
+    ]);
     const userMap = new Map(addedByUsers.map(u => [u.id, u.displayName || u.username]));
 
     const sourcesByItem = new Map<number, typeof allSources>();
@@ -2697,92 +3214,394 @@ export class DatabaseStorage implements IStorage {
     return Array.from(new Set(sources.map(s => s.mealId)));
   }
 
+  /**
+   * The AI-facing household dietary context.
+   *
+   * Delegates wholly to the canonical household safety resolver (SURF1B). This
+   * method reads no diet table itself and re-derives nothing.
+   *
+   * Before SURF1B it assembled the context from `user_preferences` alone — a table
+   * with no restrictions column — and so hardcoded the restriction field to an empty
+   * array. Every allergen in the platform was dropped here, one call before the
+   * Companion read it.
+   *
+   * Fail-safe: an unresolved safety context THROWS rather than returning an empty
+   * context. A caller that cannot see the household's allergens must not be handed
+   * something indistinguishable from a household that has none.
+   */
   async getHouseholdDietaryContext(userId: number): Promise<HouseholdDietaryContext> {
-    const householdId = await getHouseholdForUser(userId);
-    const members = await db.select({ member: householdMembers, user: { id: users.id, displayName: users.displayName, username: users.username } })
-      .from(householdMembers)
-      .innerJoin(users, eq(householdMembers.userId, users.id))
-      .where(and(eq(householdMembers.householdId, householdId), eq(householdMembers.status, 'active')));
-
-    const memberProfiles: HouseholdDietaryContext['members'] = [];
-    for (const { member, user } of members) {
-      const prefs = await db.select().from(userPreferences).where(eq(userPreferences.userId, member.userId));
-      const p = prefs[0];
-      memberProfiles.push({
-        userId: member.userId,
-        displayName: user.displayName || user.username,
-        dietTypes: p?.dietTypes ?? [],
-        dietRestrictions: [],
-        excludedIngredients: p?.excludedIngredients ?? [],
-      });
+    const safety = await resolveHouseholdSafetyContext(userId);
+    if (safety.status === "unavailable") {
+      throw new HouseholdSafetyUnavailableError(userId);
     }
 
+    const members: HouseholdDietaryContext['members'] = safety.members.map(m => ({
+      userId: m.userId,
+      displayName: m.displayName,
+      dietPattern: m.dietPattern,
+      dietTypes: m.dietTypes,
+      dietRestrictions: m.hardRestrictions,
+      excludedIngredients: m.excludedIngredients,
+    }));
+
     return {
-      members: memberProfiles,
+      members,
       aggregated: {
-        unionDietTypes: Array.from(new Set(memberProfiles.flatMap(m => m.dietTypes))),
-        unionRestrictions: Array.from(new Set(memberProfiles.flatMap(m => m.dietRestrictions))),
-        unionExclusions: Array.from(new Set(memberProfiles.flatMap(m => m.excludedIngredients))),
+        unionDietTypes: safety.preferences.dietTypes,
+        unionRestrictions: safety.hardRestrictions,
+        unionExclusions: safety.preferences.excludedIngredients,
       },
     };
   }
 
-  // ── Household eaters (Phase 2 + bridge) ─────────────────────────────────────
+  // ── Household eaters ─────────────────────────────────────────────────────────
 
-  /** Ensure every active household_member has a corresponding householdEaters row. */
-  async syncMembersAsEaters(householdId: number): Promise<void> {
-    const members = await db
-      .select({ userId: householdMembers.userId, displayName: users.displayName, username: users.username })
-      .from(householdMembers)
-      .innerJoin(users, eq(householdMembers.userId, users.id))
-      .where(and(eq(householdMembers.householdId, householdId), eq(householdMembers.status, "active")));
+  /**
+   * Ensure a member has an eater row in this household. CONV1 P4 (WRITE-3): eater
+   * creation is a MEMBERSHIP event — called from createUser / joinHousehold /
+   * leaveHousehold / removeHouseholdMember, never from a read path. This replaces
+   * `syncMembersAsEaters`, which was a non-atomic read-then-insert running inside
+   * GET /api/household/eaters; the partial unique index on (household_id, user_id)
+   * makes the insert race-safe, so a concurrent creation is a no-op rather than a
+   * duplicated person. A rejoining member keeps their original row, id, diets, and
+   * planner history.
+   */
+  async ensureEaterForMember(householdId: number, userId: number): Promise<void> {
+    await this.ensureEaterForMemberTx(db, householdId, userId);
+  }
 
-    const existing = await db
-      .select({ userId: householdEaters.userId })
-      .from(householdEaters)
-      .where(eq(householdEaters.householdId, householdId));
+  private async ensureEaterForMemberTx(
+    executor: DbExecutor,
+    householdId: number,
+    userId: number,
+    displayName?: string,
+    /**
+     * Household whose eater row seeds the new row's diets. A person's declared diet
+     * and allergens travel WITH them when they move household (CONV1 P4 / WRITE-2:
+     * the eater row owns those facts now, so a bare new row would silently discard
+     * a live allergen — the exact loss PEOPLE1 § 9.2 forbids). On a REJOIN the
+     * original row survives and nothing is copied.
+     */
+    seedFromHouseholdId?: number,
+  ): Promise<void> {
+    let name = displayName;
+    if (!name) {
+      const [u] = await executor
+        .select({ displayName: users.displayName, username: users.username })
+        .from(users)
+        .where(eq(users.id, userId));
+      if (!u) return;
+      name = u.displayName || u.username;
+    }
 
-    const existingUserIds = new Set(existing.map(e => e.userId).filter(Boolean) as number[]);
-
-    for (const m of members) {
-      if (!existingUserIds.has(m.userId)) {
-        await db.insert(householdEaters).values({
-          householdId,
-          displayName: m.displayName || m.username,
-          userId: m.userId,
-          defaultDietTypes: [],
-          hardRestrictions: [],
-        });
+    let defaultDietTypes: string[] = [];
+    let hardRestrictions: string[] = [];
+    if (seedFromHouseholdId != null && seedFromHouseholdId !== householdId) {
+      const [previous] = await executor
+        .select({
+          defaultDietTypes: householdEaters.defaultDietTypes,
+          hardRestrictions: householdEaters.hardRestrictions,
+        })
+        .from(householdEaters)
+        .where(and(
+          eq(householdEaters.householdId, seedFromHouseholdId),
+          eq(householdEaters.userId, userId),
+        ));
+      if (previous) {
+        defaultDietTypes = previous.defaultDietTypes ?? [];
+        hardRestrictions = previous.hardRestrictions ?? [];
       }
+    }
+
+    await executor
+      .insert(householdEaters)
+      .values({
+        householdId,
+        displayName: name,
+        userId,
+        defaultDietTypes,
+        hardRestrictions,
+      })
+      .onConflictDoNothing();
+  }
+
+  /**
+   * A person's diet, read from its canonical owner: their eater row in their active
+   * household (CONV1 P4 / OWN-1; Register Domain 16; Principle 2). The diet pattern
+   * is DERIVED — the first canonical diet type on the row, spelled canonically —
+   * never stored as its own column.
+   */
+  async getPersonDiet(userId: number): Promise<{ dietPattern: string | null; dietTypes: string[]; hardRestrictions: string[] }> {
+    try {
+      const householdId = await getHouseholdForUser(userId);
+      const [row] = await db
+        .select({
+          defaultDietTypes: householdEaters.defaultDietTypes,
+          hardRestrictions: householdEaters.hardRestrictions,
+        })
+        .from(householdEaters)
+        .where(and(
+          eq(householdEaters.householdId, householdId),
+          eq(householdEaters.userId, userId),
+        ));
+      const dietTypes = row?.defaultDietTypes ?? [];
+      return {
+        dietPattern: dietPatternFromDietTypes(dietTypes),
+        dietTypes,
+        hardRestrictions: row?.hardRestrictions ?? [],
+      };
+    } catch {
+      // No active household — no eater row to read. An honest empty, not a guess.
+      return { dietPattern: null, dietTypes: [], hardRestrictions: [] };
     }
   }
 
+  async getPersonReportedHealthContext(userId: number): Promise<NonNullable<HouseholdEaterRow["reportedHealthContext"]>> {
+    try {
+      const householdId = await getHouseholdForUser(userId);
+      const [row] = await db.select({ reportedHealthContext: householdEaters.reportedHealthContext })
+        .from(householdEaters)
+        .where(and(eq(householdEaters.householdId, householdId), eq(householdEaters.userId, userId)));
+      return row?.reportedHealthContext ?? [];
+    } catch {
+      return [];
+    }
+  }
+
+  async addPersonReportedHealthContext(userId: number, fact: string, reportedByUserId: number): Promise<NonNullable<HouseholdEaterRow["reportedHealthContext"]>> {
+    const householdId = await getHouseholdForUser(userId);
+    await this.ensureEaterForMemberTx(db, householdId, userId);
+    const [row] = await db.select().from(householdEaters)
+      .where(and(eq(householdEaters.householdId, householdId), eq(householdEaters.userId, userId)));
+    if (!row) throw new Error("The profile's household eater record is unavailable.");
+    const previous = row.reportedHealthContext ?? [];
+    if (previous.some((entry) => entry.fact.trim().toLocaleLowerCase() === fact.trim().toLocaleLowerCase())) return previous;
+    if (previous.length >= 20) throw new Error("This profile already has the maximum number of reported health entries.");
+    const entry = { id: randomUUID(), fact, reportedByUserId, reportedAt: new Date().toISOString() };
+    const next = [...previous, entry];
+    await db.update(householdEaters).set({ reportedHealthContext: next }).where(eq(householdEaters.id, row.id));
+    return next;
+  }
+
+  async addHouseholdEaterReportedHealthContext(householdId: number, eaterId: number, fact: string, reportedByUserId: number): Promise<NonNullable<HouseholdEaterRow["reportedHealthContext"]> | undefined> {
+    const [row] = await db.select().from(householdEaters)
+      .where(and(eq(householdEaters.id, eaterId), eq(householdEaters.householdId, householdId), isNull(householdEaters.userId)));
+    if (!row) return undefined;
+    const previous = row.reportedHealthContext ?? [];
+    if (previous.some((entry) => entry.fact.trim().toLocaleLowerCase() === fact.trim().toLocaleLowerCase())) return previous;
+    if (previous.length >= 20) throw new Error("This child profile already has the maximum number of reported health entries.");
+    const entry = { id: randomUUID(), fact, reportedByUserId, reportedAt: new Date().toISOString() };
+    const next = [...previous, entry];
+    await db.update(householdEaters).set({ reportedHealthContext: next })
+      .where(and(eq(householdEaters.id, eaterId), eq(householdEaters.householdId, householdId), isNull(householdEaters.userId)));
+    return next;
+  }
+
+  async getPersonNutritionFocuses(userId: number): Promise<NonNullable<HouseholdEaterRow["nutritionFocuses"]>> {
+    const householdId = await getHouseholdForUser(userId);
+    const [row] = await db.select({ nutritionFocuses: householdEaters.nutritionFocuses })
+      .from(householdEaters)
+      .where(and(eq(householdEaters.householdId, householdId), eq(householdEaters.userId, userId)));
+    return row?.nutritionFocuses ?? [];
+  }
+
+  async addPersonNutritionFocus(userId: number, focus: string, reportedByUserId: number): Promise<NonNullable<HouseholdEaterRow["nutritionFocuses"]>> {
+    const householdId = await getHouseholdForUser(userId);
+    await this.ensureEaterForMemberTx(db, householdId, userId);
+    const [row] = await db.select().from(householdEaters)
+      .where(and(eq(householdEaters.householdId, householdId), eq(householdEaters.userId, userId)));
+    if (!row) throw new Error("The profile's household eater record is unavailable.");
+    const previous = row.nutritionFocuses ?? [];
+    if (previous.some((entry) => entry.focus === focus)) return previous;
+    if (previous.length >= 20) throw new Error("This profile already has the maximum number of nutrition focuses.");
+    const entry = { id: randomUUID(), focus, reportedByUserId, reportedAt: new Date().toISOString() };
+    const next = [...previous, entry];
+    await db.update(householdEaters).set({ nutritionFocuses: next }).where(eq(householdEaters.id, row.id));
+    return next;
+  }
+
+  async setPersonNutritionFocuses(userId: number, focuses: string[]): Promise<NonNullable<HouseholdEaterRow["nutritionFocuses"]>> {
+    const householdId = await getHouseholdForUser(userId);
+    await this.ensureEaterForMemberTx(db, householdId, userId);
+    const [row] = await db.select().from(householdEaters)
+      .where(and(eq(householdEaters.householdId, householdId), eq(householdEaters.userId, userId)));
+    if (!row) throw new Error("The profile's household eater record is unavailable.");
+    const existing = row.nutritionFocuses ?? [];
+    const next = [...new Set(focuses)].map((focus) =>
+      existing.find((entry) => entry.focus === focus) ?? {
+        id: randomUUID(), focus, reportedByUserId: userId, reportedAt: new Date().toISOString(),
+      },
+    );
+    if (next.length > 20) throw new Error("This profile already has the maximum number of nutrition focuses.");
+    await db.update(householdEaters).set({ nutritionFocuses: next }).where(eq(householdEaters.id, row.id));
+    return next;
+  }
+
+  async addHouseholdEaterNutritionFocus(householdId: number, eaterId: number, focus: string, reportedByUserId: number): Promise<NonNullable<HouseholdEaterRow["nutritionFocuses"]> | undefined> {
+    const [row] = await db.select().from(householdEaters)
+      .where(and(eq(householdEaters.id, eaterId), eq(householdEaters.householdId, householdId), isNull(householdEaters.userId)));
+    if (!row) return undefined;
+    const previous = row.nutritionFocuses ?? [];
+    if (previous.some((entry) => entry.focus === focus)) return previous;
+    if (previous.length >= 20) throw new Error("This dependent profile already has the maximum number of nutrition focuses.");
+    const entry = { id: randomUUID(), focus, reportedByUserId, reportedAt: new Date().toISOString() };
+    const next = [...previous, entry];
+    await db.update(householdEaters).set({ nutritionFocuses: next })
+      .where(and(eq(householdEaters.id, eaterId), eq(householdEaters.householdId, householdId), isNull(householdEaters.userId)));
+    return next;
+  }
+
+  async clearReportedHealthContextForHouseholdMember(userId: number): Promise<void> {
+    // Consent is per account: withdraw only this adult's own profile context and
+    // child reports they authored; never erase another adult's private context.
+    const childRows = await db.select().from(householdEaters).where(isNull(householdEaters.userId));
+    for (const row of childRows) {
+      const kept = (row.reportedHealthContext ?? []).filter((entry) => entry.reportedByUserId !== userId);
+      const keptFocuses = (row.nutritionFocuses ?? []).filter((entry) => entry.reportedByUserId !== userId);
+      if (kept.length !== (row.reportedHealthContext ?? []).length || keptFocuses.length !== (row.nutritionFocuses ?? []).length) {
+        await db.update(householdEaters).set({ reportedHealthContext: kept, nutritionFocuses: keptFocuses }).where(eq(householdEaters.id, row.id));
+      }
+    }
+    await db.update(householdEaters).set({ reportedHealthContext: [], nutritionFocuses: [] })
+      .where(eq(householdEaters.userId, userId));
+  }
+
+  /**
+   * The ONE write door for a person's own diet (CONV1 P4 / WRITE-2). The profile and
+   * onboarding routes call this instead of writing the retired `users.diet*` shadow
+   * columns. A diet pattern is stored as its canonical diet type at the HEAD of
+   * `defaultDietTypes` (so derivation returns exactly what was declared); the row's
+   * non-canonical soft preferences ("halal", "pescatarian") are preserved.
+   */
+  async updatePersonDiet(userId: number, data: { dietPattern?: string | null; hardRestrictions?: string[] }): Promise<void> {
+    const householdId = await getHouseholdForUser(userId);
+    await this.ensureEaterForMemberTx(db, householdId, userId);
+
+    const [row] = await db
+      .select()
+      .from(householdEaters)
+      .where(and(
+        eq(householdEaters.householdId, householdId),
+        eq(householdEaters.userId, userId),
+      ));
+    if (!row) return; // unreachable after ensure; refuse to invent a row shape
+
+    const set: { defaultDietTypes?: string[]; hardRestrictions?: string[] } = {};
+
+    if (data.dietPattern !== undefined) {
+      const preserved = (row.defaultDietTypes ?? []).filter(
+        t => !CANONICAL_DIET_TYPE_VALUES.has(t.toLowerCase()),
+      );
+      if (data.dietPattern) {
+        const head = DIET_PATTERN_TO_DIET_TYPE[data.dietPattern] ?? data.dietPattern;
+        set.defaultDietTypes = [head, ...preserved.filter(t => t !== head)];
+      } else {
+        set.defaultDietTypes = preserved;
+      }
+    }
+
+    if (data.hardRestrictions !== undefined) {
+      set.hardRestrictions = data.hardRestrictions;
+    }
+
+    if (Object.keys(set).length > 0) {
+      await db.update(householdEaters).set(set).where(eq(householdEaters.id, row.id));
+    }
+  }
+
+  /**
+   * Eaters the household may currently plan for: children (userId = null) plus
+   * adults who are still active members. This mirrors `syncMembersAsEaters` above,
+   * which only ever creates a row for an ACTIVE member — so the read and the write
+   * now agree on who is at the table.
+   *
+   * Membership is filtered here rather than at the departure, and the reason is not
+   * tidiness. An eater row outlives its membership (`leaveHousehold` and
+   * `removeHouseholdMember` do not touch this table), and for an adult the row is an
+   * identity with no facts — `routes.ts` re-reads the linked account at read time. So
+   * a stale row is not a stale record; it is a live feed of a former member's current
+   * profile, including their allergens. Filtering closes that without:
+   *   - nulling `userId`, which would flip the row to a child by `household-eater.ts`'s
+   *     rule and promote it to canonical owner of allergens it stores as `[]`,
+   *     silently emptying that person's restrictions while they stay plannable;
+   *   - deleting the row, which `planner_entry_eaters` references and which is a
+   *     data-retention decision this layer is not entitled to take.
+   * A rejoining member keeps their original row, id, and planner history.
+   */
   async getHouseholdEaters(householdId: number): Promise<HouseholdEaterRow[]> {
-    return db.select().from(householdEaters)
-      .where(eq(householdEaters.householdId, householdId))
+    const activeMemberUserIds = db
+      .select({ userId: householdMembers.userId })
+      .from(householdMembers)
+      .where(and(
+        eq(householdMembers.householdId, householdId),
+        eq(householdMembers.status, "active"),
+      ));
+
+    // 2026-11-21 (household relations): join with householdMembers to get relationshipLabel
+    // for natural-language relation queries ("what can't my wife eat?")
+    const eaters = await db.select({
+      ...getTableColumns(householdEaters),
+      relationshipLabel: householdMembers.relationshipLabel,
+    }).from(householdEaters)
+      .leftJoin(householdMembers, and(
+        eq(householdMembers.householdId, householdId),
+        eq(householdMembers.userId, householdEaters.userId),
+        eq(householdMembers.status, "active"),
+      ))
+      .where(and(
+        eq(householdEaters.householdId, householdId),
+        or(
+          isNull(householdEaters.userId),
+          inArray(householdEaters.userId, activeMemberUserIds),
+        ),
+      ))
       .orderBy(householdEaters.id);
+
+    // Map the extended result back to HouseholdEaterRow format
+    return eaters.map(r => ({
+      ...r,
+      id: r.id,
+      householdId: r.householdId,
+      displayName: r.displayName,
+      userId: r.userId,
+      defaultDietTypes: r.defaultDietTypes,
+      hardRestrictions: r.hardRestrictions,
+      reportedHealthContext: r.reportedHealthContext,
+      nutritionFocuses: r.nutritionFocuses,
+      relationshipLabel: r.relationshipLabel,
+    } as any));
   }
 
   async createHouseholdEater(
     householdId: number,
-    data: { displayName: string; userId?: number; defaultDietTypes?: string[]; hardRestrictions?: string[] },
+    data: { displayName: string; userId?: number; defaultDietTypes?: string[]; hardRestrictions?: string[]; dateOfBirth?: string | null; ageYears?: number | null; manualCategory?: string | null },
   ): Promise<HouseholdEaterRow> {
+    // At most one of dateOfBirth/ageYears — dateOfBirth wins if both given.
+    const dateOfBirth = data.dateOfBirth ?? null;
+    const ageYears = dateOfBirth ? null : (data.ageYears ?? null);
     const [row] = await db.insert(householdEaters).values({
       householdId,
       displayName: data.displayName,
       userId: data.userId ?? null,
       defaultDietTypes: data.defaultDietTypes ?? [],
       hardRestrictions: data.hardRestrictions ?? [],
+      dateOfBirth,
+      ageYears,
+      manualCategory: data.manualCategory ?? null,
     }).returning();
     return row;
   }
 
-  async updateHouseholdEater(eaterId: number, data: { displayName?: string; defaultDietTypes?: string[]; hardRestrictions?: string[] }): Promise<HouseholdEaterRow | undefined> {
+  async updateHouseholdEater(eaterId: number, data: { displayName?: string; defaultDietTypes?: string[]; hardRestrictions?: string[]; dateOfBirth?: string | null; ageYears?: number | null; manualCategory?: string | null }): Promise<HouseholdEaterRow | undefined> {
     const [row] = await db.update(householdEaters)
       .set({
         ...(data.displayName !== undefined ? { displayName: data.displayName } : {}),
         ...(data.defaultDietTypes !== undefined ? { defaultDietTypes: data.defaultDietTypes } : {}),
         ...(data.hardRestrictions !== undefined ? { hardRestrictions: data.hardRestrictions } : {}),
+        // Setting one of dateOfBirth/ageYears clears the other — at most one is ever stored.
+        ...(data.dateOfBirth !== undefined ? { dateOfBirth: data.dateOfBirth, ageYears: null } : {}),
+        ...(data.ageYears !== undefined && data.dateOfBirth === undefined ? { ageYears: data.ageYears, dateOfBirth: null } : {}),
+        ...(data.manualCategory !== undefined ? { manualCategory: data.manualCategory } : {}),
       })
       .where(eq(householdEaters.id, eaterId))
       .returning();
@@ -2911,8 +3730,21 @@ export class DatabaseStorage implements IStorage {
   }
 
   async copyPlannerToFoodDiary(userId: number, date: string, slots?: string[]): Promise<{ copied: number; skipped: number }> {
-    const targetDate = new Date(date);
-    const plannerDay = targetDate.getDay(); // 0=Sun...6=Sat, matches planner dayOfWeek
+    // CONV1 P6 / SCH-4 — this was:
+    //   const targetDate = new Date(date);      // parses "2026-07-17" as UTC MIDNIGHT
+    //   const plannerDay = targetDate.getDay(); // ...then reads it in SERVER-LOCAL
+    // Two frames, one line apart. TIME2 verified it empirically: under
+    // TZ=America/New_York, `new Date("2026-07-16").getDay()` is 3 and under TZ=UTC
+    // it is 4 — so any server west of Greenwich copied the WRONG WEEKDAY's meals
+    // into the household's diary, silently.
+    //
+    // A civil date's day-of-week needs no zone at all — that is the whole point of
+    // asking the owner. `householdDayOfWeek` returns the DECLARED key space
+    // (0 = Sunday … 6 = Saturday — HT8), which is exactly what planner_days.dayOfWeek
+    // stores. The key space is declared, never renumbered (CONV1 R9).
+    const targetDate = parseCivilDate(date);
+    if (targetDate === null) return { copied: 0, skipped: 0 };
+    const plannerDay: number = householdDayOfWeek(targetDate);
 
     const householdId = await getHouseholdForUser(userId);
     const weeks = await db.select().from(plannerWeeks)
@@ -2986,6 +3818,23 @@ export class DatabaseStorage implements IStorage {
       .orderBy(foodDiaryMetrics.date);
   }
 
+  async getDiaryEntriesForDiscovery(userId: number): Promise<Array<{ id: number; userId: number; mealSlot: string; name: string; date: string }>> {
+    const rows = await db
+      .select({
+        id: foodDiaryEntries.id,
+        userId: foodDiaryEntries.userId,
+        mealSlot: foodDiaryEntries.mealSlot,
+        name: foodDiaryEntries.name,
+        date: foodDiaryDays.date,
+      })
+      .from(foodDiaryEntries)
+      .innerJoin(foodDiaryDays, eq(foodDiaryEntries.dayId, foodDiaryDays.id))
+      .where(eq(foodDiaryEntries.userId, userId))
+      .orderBy(desc(foodDiaryDays.date))
+      .limit(500);
+    return rows;
+  }
+
   async bulkUpsertFoodDiaryMetrics(
     userId: number,
     rows: Array<Partial<InsertFoodDiaryMetrics> & { date: string }>,
@@ -3055,7 +3904,17 @@ export class DatabaseStorage implements IStorage {
   }
   // ── Demo User Lifecycle ───────────────────────────────────────────────────────
 
-  async createDemoUser(): Promise<User> {
+  /**
+   * CONV1 P5 / SCH-1: `timeZone` is the demo device's detected zone — the second
+   * household-creation door, kept consistent with createUser so a demo household
+   * is not born without the fact every other household gets.
+   *
+   * NOTE `demoExpiresAt` below is a DURATION (issue + 20 minutes) and stays an
+   * INSTANT: Trial/Subscription is one of the five domains that must NEVER consume
+   * household time (HT10, CP6). A trial's length must not depend on where the
+   * family lives. It is correct as it is, and this change does not touch it.
+   */
+  async createDemoUser(timeZone?: string | null): Promise<User> {
     const { randomBytes } = await import("crypto");
     const suffix = randomBytes(6).toString("hex");
     const username = `demo_${suffix}@demo.thehealthyapples.com`;
@@ -3080,6 +3939,7 @@ export class DatabaseStorage implements IStorage {
         name: "Demo Household",
         inviteCode,
         createdByUserId: user.id,
+        timeZone: isKnownZone(timeZone) ? timeZone : null,
       }).returning();
 
       await tx.insert(householdMembers).values({
@@ -3089,6 +3949,9 @@ export class DatabaseStorage implements IStorage {
         status: "active",
         joinedAt: new Date(),
       });
+
+      // CONV1 P4 (WRITE-3): membership event creates the eater row.
+      await this.ensureEaterForMemberTx(tx, household.id, user.id, user.displayName || user.username);
 
       return user;
     });
@@ -3166,10 +4029,16 @@ export class DatabaseStorage implements IStorage {
     if (!week1) return;
 
     const days = await this.getPlannerDays(week1.id);
-    const monday    = days.find(d => d.dayOfWeek === 0);
-    const tuesday   = days.find(d => d.dayOfWeek === 1);
-    const wednesday = days.find(d => d.dayOfWeek === 2);
-    const thursday  = days.find(d => d.dayOfWeek === 3);
+    // dayOfWeek is 0 = Sunday (HT8, THA_HOUSEHOLD_TIME_ARCHITECTURE.md § 264) — declared, never
+    // renumbered. The key space is not visible from an integer, so it is named here: these four
+    // readers previously used 0..3 and seeded Sunday–Wednesday while naming themselves Monday–
+    // Thursday (CONV1 BEH-4). The planner displays Monday-first over the same stored numbering
+    // (weekly-planner-page.tsx MONDAY_FIRST_ORDER), which is why the stray Sunday showed up at
+    // the far end of the week.
+    const monday    = days.find(d => d.dayOfWeek === 1);
+    const tuesday   = days.find(d => d.dayOfWeek === 2);
+    const wednesday = days.find(d => d.dayOfWeek === 3);
+    const thursday  = days.find(d => d.dayOfWeek === 4);
 
     const entries: Array<[number, string, number]> = [
       [monday?.id ?? 0,    "breakfast", oats.id],
@@ -3242,50 +4111,42 @@ export class DatabaseStorage implements IStorage {
     });
   }
 
+  /**
+   * BUS1 — RETIRED IMPLEMENTATION. This method is now a thin alias over the
+   * canonical account erasure service (Principle 8 — evolution over
+   * replacement; the predecessor is migrated, not left beside its successor).
+   *
+   * WHAT IT USED TO DO, AND WHY THAT COULD NOT BE KEPT:
+   *   It hand-deleted 13 tables out of the ~45 that hold data attributable to a
+   *   person. It was written for demo accounts, where that was survivable, and
+   *   it was the ONLY multi-table user deletion in the platform — so it was also
+   *   the thing a GDPR erasure would inevitably have been built on top of.
+   *
+   *   Three defects made that unsafe:
+   *     1. It found planner weeks by `household_id` alone. That column is
+   *        NULLABLE, so every week created before a household existed was
+   *        invisible to it and survived deletion, along with its days and
+   *        entries — none of which declares a foreign key, so nothing cascaded.
+   *     2. It deleted the WHOLE household and every membership of it, even when
+   *        other real people were members. As a template for erasure that would
+   *        have destroyed other households' data on one person's request.
+   *     3. It left ~30 tables untouched, including the food diary, the pantry,
+   *        the freezer, Companion conversations, and — most seriously —
+   *        `household_eaters`, whose ON DELETE SET NULL meant a person's
+   *        declared ALLERGIES (Art. 9 health data) outlived their account.
+   *
+   * The canonical service fixes all three, and is declaration-driven from
+   * server/privacy/personal-data-registry.ts so that export and erasure can
+   * never disagree about what THA holds.
+   *
+   * The signature is unchanged, so both existing callers — DELETE
+   * /api/demo/cleanup and DELETE /api/admin/demo/cleanup-expired in
+   * server/auth.ts — are unaffected and now erase demo accounts COMPLETELY,
+   * which they never previously did.
+   */
   async cleanupDemoUser(userId: number): Promise<void> {
-    let householdId: number | null = null;
-    try {
-      householdId = await getHouseholdForUser(userId);
-    } catch { }
-
-    if (householdId) {
-      const hhWeeks = await db.select().from(plannerWeeks).where(eq(plannerWeeks.householdId, householdId));
-      for (const week of hhWeeks) {
-        const days = await db.select().from(plannerDays).where(eq(plannerDays.weekId, week.id));
-        for (const day of days) {
-          await db.delete(plannerEntries).where(eq(plannerEntries.dayId, day.id));
-        }
-        await db.delete(plannerDays).where(eq(plannerDays.weekId, week.id));
-      }
-      await db.delete(plannerWeeks).where(eq(plannerWeeks.householdId, householdId));
-    }
-
-    const userShoppingItems = await db.select({ id: shoppingList.id }).from(shoppingList).where(eq(shoppingList.userId, userId));
-    const itemIds = userShoppingItems.map(i => i.id);
-    if (itemIds.length > 0) {
-      await db.delete(ingredientSources).where(inArray(ingredientSources.shoppingListItemId, itemIds));
-      await db.delete(productMatches).where(inArray(productMatches.shoppingListItemId, itemIds));
-    }
-    await db.delete(shoppingList).where(eq(shoppingList.userId, userId));
-
-    const userMeals = await db.select({ id: meals.id }).from(meals).where(eq(meals.userId, userId));
-    const mealIds = userMeals.map(m => m.id);
-    if (mealIds.length > 0) {
-      await db.delete(nutrition).where(inArray(nutrition.mealId, mealIds));
-      await db.delete(mealAllergens).where(inArray(mealAllergens.mealId, mealIds));
-    }
-    await db.delete(meals).where(eq(meals.userId, userId));
-
-    await db.delete(userPreferences).where(eq(userPreferences.userId, userId));
-    await db.delete(userStreaks).where(eq(userStreaks.userId, userId));
-    await db.delete(userHealthTrends).where(eq(userHealthTrends.userId, userId));
-
-    if (householdId) {
-      await db.delete(householdMembers).where(eq(householdMembers.householdId, householdId));
-      await db.delete(households).where(eq(households.id, householdId));
-    }
-
-    await db.delete(users).where(eq(users.id, userId));
+    const { eraseAccount } = await import("./privacy/account-erasure-service");
+    await eraseAccount(userId);
   }
 
   async getFoodKnowledgeAll(): Promise<FoodKnowledge[]> {

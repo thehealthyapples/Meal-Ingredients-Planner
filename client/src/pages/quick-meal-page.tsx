@@ -5,8 +5,9 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Skeleton } from "@/components/ui/skeleton";
 import { Plus, X, ShoppingBasket, Loader2, ChefHat, Leaf, Save, Globe, UtensilsCrossed, Snowflake, Check, ChevronDown, ChevronUp, Utensils, ImageOff, Camera, Store } from "lucide-react";
-import { WorkspaceHeader } from "@/components/workspace-header";
+import { WorkspaceHeader, pageContainerClass } from "@/components/workspace-header";
 import { useToast } from "@/hooks/use-toast";
 import { apiRequest } from "@/lib/queryClient";
 import { getWholeFoodAlternative } from "@/lib/whole-food-alternatives";
@@ -14,6 +15,7 @@ import { api } from "@shared/routes";
 import type { Meal } from "@shared/schema";
 import { MealCompletionDialog, type CompletionMeal } from "@/components/meal-completion-dialog";
 import { ProductPickerSheet, type PickerProduct } from "@/components/product-picker-sheet";
+import { invalidateMealLibrary } from "@/hooks/use-meals";
 
 interface WebSearchRecipe {
   id: string;
@@ -180,7 +182,7 @@ export default function QuickMealPage() {
         dietTypes: [],
       });
       const saved: Meal = await res.json();
-      queryClient.invalidateQueries({ queryKey: [api.meals.list.path] });
+      invalidateMealLibrary(queryClient);
       updatePartSource(partId, {
         type: "web",
         mealId: saved.id,
@@ -189,7 +191,7 @@ export default function QuickMealPage() {
         sourceName: recipe.source,
       });
     } catch {
-      toast({ title: "Failed to save recipe", variant: "destructive" });
+      toast({ title: "Couldn't save the recipe", description: "Try again in a moment.", variant: "destructive" });
       updatePartSource(partId, {
         type: "web",
         url: recipe.url ?? undefined,
@@ -346,19 +348,19 @@ export default function QuickMealPage() {
       }
     },
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: [api.meals.list.path] });
+      invalidateMealLibrary(queryClient);
       toast({ title: "Added to basket", description: `${parts.length} item${parts.length === 1 ? "" : "s"}` });
       navigate("/shopping-workspace");
     },
     onError: () => {
-      toast({ title: "Failed to create basket list", variant: "destructive" });
+      toast({ title: "Couldn't create the basket list", description: "Try again in a moment.", variant: "destructive" });
     },
   });
 
   const saveToMealsMutation = useMutation({
     mutationFn: async () => saveMealMutation.mutateAsync(),
     onSuccess: (meal: Meal) => {
-      queryClient.invalidateQueries({ queryKey: [api.meals.list.path] });
+      invalidateMealLibrary(queryClient);
       toast({ title: editId ? "Meal updated" : "Meal saved", description: meal.name });
       setCompletionMeal({
         id:       meal.id,
@@ -368,7 +370,7 @@ export default function QuickMealPage() {
       });
     },
     onError: () => {
-      toast({ title: "Failed to save meal", variant: "destructive" });
+      toast({ title: "Couldn't save the meal", description: "Try again in a moment.", variant: "destructive" });
     },
   });
 
@@ -380,12 +382,26 @@ export default function QuickMealPage() {
       realm="cookbook"
       title={editId ? "Edit Meal" : "Build a Meal"}
       wide
+      back={{ href: "/cookbook", label: "Cookbook" }}
     />
-    <div className="max-w-screen-2xl 3xl:max-w-[1920px] mx-auto px-4 sm:px-6 lg:px-8 pt-4 sm:pt-6 main-safe">
+    <div className={pageContainerClass(true)}>
 
       {isLoadingMeal ? (
-        <div className="flex items-center justify-center py-12">
-          <Loader2 className="h-5 w-5 animate-spin text-muted-foreground" />
+        /* UINORTH1 — the canonical loading owner (UIA §12 "shape before spin",
+           §17): a skeleton mirroring the builder/preview columns, in place of a
+           centred spinner. */
+        // FNDFIX7 (2026-11-03) — the left column loads as ONE "Add components"
+        // card, not two stacked boxes; the right column loads as a short "Meal
+        // name" card plus two separate full-width buttons, not one solid block.
+        <div className="lg:grid lg:grid-cols-12 lg:gap-6 lg:items-start" aria-busy="true" aria-label="Loading this meal">
+          <div className="lg:col-span-7">
+            <Skeleton className="h-56 w-full rounded-xl" />
+          </div>
+          <div className="lg:col-span-5 mt-4 lg:mt-0 space-y-2">
+            <Skeleton className="h-20 w-full rounded-xl mb-2" />
+            <Skeleton className="h-10 w-full rounded-md" />
+            <Skeleton className="h-10 w-full rounded-md" />
+          </div>
         </div>
       ) : (
         <div className="lg:grid lg:grid-cols-12 lg:gap-6 lg:items-start">
@@ -401,12 +417,13 @@ export default function QuickMealPage() {
                 <Input
                   ref={inputRef}
                   placeholder="e.g. chicken, roast potatoes, gravy…"
+                  aria-label="Component name"
                   value={inputValue}
                   onChange={(e) => setInputValue(e.target.value)}
                   onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); addItem(); } }}
                   data-testid="input-quick-meal-item"
                 />
-                <Button size="sm" onClick={addItem} disabled={!inputValue.trim()} data-testid="button-add-quick-meal-item">
+                <Button variant="default" size="sm" aria-label="Add component" onClick={addItem} disabled={!inputValue.trim()} data-testid="button-add-quick-meal-item">
                   <Plus className="h-4 w-4" />
                 </Button>
               </div>
@@ -488,6 +505,7 @@ export default function QuickMealPage() {
                           <button
                             onClick={() => toggleExpanded(part.id)}
                             className="text-muted-foreground hover:text-foreground transition-colors shrink-0"
+                            aria-label="Choose source"
                             data-testid={`button-source-picker-${idx}`}
                           >
                             {isOpen ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
@@ -496,6 +514,7 @@ export default function QuickMealPage() {
                           <button
                             onClick={() => removePart(part.id)}
                             className="text-muted-foreground hover:text-destructive transition-colors shrink-0"
+                            aria-label="Remove component"
                             data-testid={`button-remove-quick-meal-item-${idx}`}
                           >
                             <X className="h-3.5 w-3.5" />
@@ -680,6 +699,7 @@ export default function QuickMealPage() {
               <CardContent>
                 <Input
                   placeholder="e.g. Sunday roast dinner"
+                  aria-label="Meal name"
                   value={mealName}
                   onChange={(e) => setMealName(e.target.value)}
                   data-testid="input-quick-meal-name"
@@ -688,7 +708,7 @@ export default function QuickMealPage() {
             </Card>
 
             <div className="flex flex-col gap-2 mb-4">
-              <Button
+              <Button variant="default"
                 className="w-full"
                 disabled={parts.length === 0 || isWorking}
                 onClick={() => createBasketMutation.mutate()}

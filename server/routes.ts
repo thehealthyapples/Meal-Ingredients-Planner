@@ -3,6 +3,15 @@ import { createServer, type Server } from "http";
 import { storage } from "./storage";
 import { setupAuth, hashPassword } from "./auth";
 import { api } from "@shared/routes";
+import { scaleIngredient, hasScalableQuantity } from "@shared/scale-ingredient";
+import { planServings } from "@shared/serving-plan";
+import { PERSONALITY_IDS } from "@shared/companion-personality";
+import {
+  withheldClause,
+  withheldNote,
+  nothingSuitableNote,
+  safetyUnavailableNote,
+} from "@shared/explanations/household-withholding";
 import { z } from "zod";
 import axios from "axios";
 import * as cheerio from "cheerio";
@@ -12,7 +21,6 @@ import { consolidateAndNormalize, normalizeIngredient, convertToGrams } from "./
 import { matchProductsForIngredient } from "./lib/product-matching-service";
 import { analyzeProduct } from "./lib/product-analysis";
 import { sendBasketToSupermarket, getSupportedSupermarkets } from "./lib/grocery-integration";
-import { filterMealsByPreferences, rankMealsByPreferences } from "./lib/recommendation-service";
 import { analyzeProductUPF, buildTHAExplanation } from "./lib/upf-analysis-service";
 import { isWholeFoodIngredient } from "./lib/smp-rating-service";
 import {
@@ -23,7 +31,33 @@ import {
   getNutrientDetailView,
   getBenefitDetailView,
   resolveIngredientsToKnowledgeSummary,
+  getFoodsForNutrient,
+  getFoodsForNutrients,
+  getSimilarFoodsByNutrients,
+  findBestFoodMatch,
 } from "./services/nutrition-knowledge-registry";
+import { searchPixabayFoodImage } from "./services/food-image-search";
+// BENCHINT2 — meal derivation (nutrition + allergens) and the recipe-page extraction helpers it
+// uses were route-local functions in this file. They are now services, so the ONE derivation path
+// is reachable by every producer of a meal — this route, and the Benchmark World seeder — instead
+// of being duplicated or silently skipped. Behaviour is unchanged: this is an extraction, not a
+// rewrite. See docs/implementation/benchmarking/BENCHINT2_BENCHMARK_RUNTIME_CONVERGENCE.md.
+import {
+  autoAnalyzeMeal,
+  forgetAnalyzedMeal,
+  scrapeNutritionFromSource,
+  cleanIngredientForLookup,
+  isDescriptiveUnitIngredient,
+  parseIngredientGrams,
+  fallbackIngredientGrams,
+} from "./services/meal-analysis";
+import {
+  isMacroLine,
+  extractNutritionFromText,
+  extractJsonLdRecipe,
+  extractJsonLdNutrition,
+  type JsonLdRecipe,
+} from "./services/recipe-scraping";
 import { createBasket, getBasketSupermarkets } from "./lib/supermarket-basket-service";
 import { generateSmartSuggestion, type SmartSuggestSettings, type LockedEntry } from "./lib/smart-suggest-service";
 import { rankMealsByIngredients } from "./lib/smart-meal-creation-engine";
@@ -35,14 +69,16 @@ import { expandSearchQuery, correctFoodSpelling, conservativeSpellCorrect, sugge
 import { parseIngredient as parseIngredientShared } from "@shared/parse-ingredient";
 import { INGREDIENT_TAXONOMY } from "@shared/ingredient-taxonomy";
 import { normalizeIngredientKey, singularizeIngredientKey } from "@shared/normalize";
+import { nutritionFocusLabel } from "@shared/nutrition-focus";
 import { discover } from "../shared/discovery/engine";
 import { alternatives } from "../shared/alternatives/engine";
 import { stories } from "../shared/stories/engine";
 import { seasonalStories } from "../shared/seasonal/engine";
+import { deriveHouseholdCompanionFields } from "./lib/household-companion-fields";
 import type { HouseholdHistory, MealEntry } from "../shared/stories/types";
 import type { AlternativeContext, Diet as AlternativeDiet } from "../shared/alternatives/types";
 import { lookupFoodConstruct, isLikelyFoodConstruct, logUnrecognisedConstruct, logConstructMappingFailure } from "@shared/food-constructs";
-import { insertMealTemplateSchema, insertMealTemplateProductSchema, insertFreezerMealSchema, updateMealSchema, householdMembers, users } from "@shared/schema";
+import { insertMealTemplateSchema, insertFreezerMealSchema, updateMealSchema, householdMembers, users, type InsertProductMatch } from "@shared/schema";
 import { importGlobalMeals, getImportStatus } from "./lib/openfoodfacts-importer";
 import { sanitizeUser } from "./lib/sanitizeUser";
 import { classifyAndEnrich, lookupClassification, updateClassification, applyClassificationToItems } from "./lib/classification-store";
@@ -50,20 +86,79 @@ import { runBackfill } from "./lib/backfill-classifier";
 import { runCategoryNormalisation } from "./lib/normalise-categories";
 import { matchSubstitutionRules, collectProhibitedPhrases } from "@shared/substitution-rules";
 import { runAmbiguousCategoryBackfill } from "./lib/backfill-ambiguous-categories";
-import { isAdmin, hasPremiumAccess, assertAdmin } from "./lib/access";
+import { isAdmin, hasPremiumAccess, hasFeatureAccess, assertAdmin } from "./lib/access";
+import { fetchBridgeActivity } from "./lib/bridge-activity-client";
+import { entitlementsFromUser } from "./commerce/entitlement-service";
+import { limitFor } from "@shared/commerce";
+import {
+  summarizeOverview,
+  summarizeCapabilities,
+  summarizeIntents,
+  summarizeContext,
+  summarizeCompanion,
+  summarizeKnowledge,
+  summarizePlanner,
+  summarizeBenchmarks,
+  summarizeBehaviour,
+} from "./intelligence/observation/observation-engine";
+import {
+  describeBehaviourRegistry,
+  resolveBehaviour,
+  sealBehaviourDecision,
+  buildCompanionExperience,
+  // PHASE5E (NTC-P1) — the notice voice seam, dormant since EWX1 until this workstream.
+  phraseNotice,
+} from "./intelligence/conversation/behaviour-engine";
+import {
+  buildExecutionTimeline,
+  summarizeTimelineSessions,
+  timelineToCsv,
+} from "./intelligence/observation/execution-timeline";
+// COACH1 — the Companion Notice Engine's pure producers + the Silence Rules. This
+// route is the ONE governed proactive channel named by
+// docs/architecture/THA_COMPANION_NOTICE_ENGINE_ARCHITECTURE.md §7 as missing.
+import {
+  noticeNutritionTrend,
+  noticeOpportunities,
+  noticeSeasonal,
+  // PRESENCE2 — the household's own eating, from the Story Engine via PHASE5B's
+  // one derivation. Replaces `noticeStreak` and `noticeDiversity`, retired under
+  // GEA13 (see the notices route below).
+  noticeHouseholdStory,
+  // PHASE5E (NTC-P4) — confirmed household learning as the eighth notice source.
+  noticeLearning,
+  applySilenceRules,
+  MAX_NOTICES_PER_MOMENT,
+  type Notice,
+  type OpportunityLike,
+  type ConfirmedLearningLike,
+} from "./intelligence/conversation/notice-engine";
 import { enrichRetailData, STORE_TAG_MAP, UK_RETAILER_STORE_TAGS } from "./lib/retailIntelligence";
 import { getCanonicalProduct, isCompatibleSwap } from "./lib/productCanonicaliser";
 import { getHouseholdForUser } from "./lib/household";
+import * as community from "./lib/community";
+import * as householdInvitation from "./lib/household-invitation";
+import * as referral from "./lib/referral";
+import { sendHouseholdInvitationEmail } from "./email";
+// CONV1 P9 / BEH-5 — the one household-history owner. This file used to carry a private
+// copy of it (a closure inside registerRoutes), which is exactly the duplication the
+// module was extracted to prevent.
+import { buildHouseholdHistory } from "./lib/household-history";
+// CONV1 P8 / READ-3 — the one answer to "which planner week is this household living in?".
+// This route used to compute its own (max(weekNumber) ≡ 6, the constant wearing the costume
+// of a computation). It asks the owner now.
+import { resolveHouseholdPlannerWeek } from "./lib/household-planner-week";
+import { householdDayOfWeek, householdWeekOf, parseCivilDate, formatCivilDate } from "@shared/time/household-time";
 import { assembleNutritionCentre } from "./lib/nutrition-centre-assembler";
 import { pool } from "./db";
 import { db } from "./db";
 import { shoppingFulfilmentMemory } from "@shared/schema";
 import { eq, and, desc } from "drizzle-orm";
-import { SAVINGS_RATES } from "./lib/savings-config";
 import multer from "multer";
+import { intelligencePlatform } from "./intelligence/index.js";
 
 import { extractDestination, type ScanMode, type ExtractionMethod, type ExtractionConfidence } from "./services/recipeParser";
-import { saveMediaFile, deleteMediaFile } from "./lib/media-storage";
+import { saveMediaFile, deleteMediaFile, MediaStorageUnavailableError } from "./lib/media-storage";
 import { isLikelyNonEnglishIngredients, hasEnglishIngredients } from "./lib/ingredient-language";
 import { logProductEvent, extractDomain } from "./lib/product-event-logger";
 import { EventTypes, CLIENT_TRACKABLE_EVENTS } from "@shared/product-events";
@@ -72,23 +167,83 @@ import { getUserRouting } from "./lib/routing";
 import { buildRuleIndex, batchMatchUplift } from "./lib/uplift-engine.js";
 import UPLIFT_RULES from "./lib/uplift-rules.js";
 import type { BatchUpliftInput } from "./lib/uplift-types.js";
-import { mergeUpliftIngredients, removeUpliftIngredient, buildForkName, type AcceptedSuggestion } from "./lib/uplift-persistence.js";
-import { resolveActiveRestrictions, resolveIngredientRestrictions } from "../shared/restrictions/restriction-resolver.js";
-import { isPlantIngredient } from "../shared/canonical/plant-classifier.js";
+import { mergeUpliftIngredients, removeUpliftIngredient, buildForkName, resolveAcceptedSuggestions, type AcceptedSuggestion } from "./lib/uplift-persistence.js";
+import {
+  resolveActiveRestrictions,
+  resolveIngredientRestrictions,
+  unenforceableRestrictions,
+  listRestrictionIds,
+} from "../shared/restrictions/restriction-resolver.js";
+import { promoteSoftAllergies } from "../shared/onboarding-restrictions.js";
+import { plantGroupsForIngredientLines } from "../shared/canonical/plant-classifier.js";
+import {
+  resolveHouseholdSafetyContext,
+  requireHardRestrictions,
+  isMealSafeForHousehold,
+  HouseholdSafetyUnavailableError,
+  // PROD6 — the adaptation gate. Every food-producing route reaches these.
+  validateAdaptationSafety,
+  refuseAdaptation,
+  unionHardRestrictions,
+  renderRestrictionReferenceForPrompt,
+} from "./lib/household-dietary-safety.js";
 
 // Singleton index built once at startup — all rules are stateless
 const UPLIFT_INDEX = buildRuleIndex(UPLIFT_RULES);
 
+// ─── Hard restriction write doors (SURF1B2) ───────────────────────────────────
+//
+// THA MAY NOT STORE A HARD RESTRICTION IT CANNOT ENFORCE.
+//
+// Before SURF1B2 exactly one of the six doors that write a hard restriction
+// validated its input (`PUT /api/profile`, against a hand-written literal array).
+// The other five took `z.array(z.string())` — free text — so a household could
+// declare a restriction, see it saved, see it rendered back to them, and have it
+// reach no gate in the platform. That is precisely how `meat`, `fish` and `honey`
+// came to live in the database with no canonical definition behind them.
+//
+// The rule is now structural rather than remembered: a restriction is accepted if
+// and only if the canonical library can resolve it. "Accepted" and "enforceable"
+// are the same set by construction, and cannot drift apart again.
+//
+// This delegates every judgement to the canonical library. It defines no food and
+// no allergen of its own.
+const hardRestrictionsSchema = z.array(z.string()).superRefine((values, ctx) => {
+  const unenforceable = unenforceableRestrictions(values);
+  if (unenforceable.length === 0) return;
+  ctx.addIssue({
+    code: z.ZodIssueCode.custom,
+    message:
+      `Cannot enforce ${unenforceable.map(v => `"${v}"`).join(", ")}. ` +
+      `A dietary restriction THA cannot enforce must not be stored, because the ` +
+      `household would believe they were protected by it. ` +
+      `Enforceable restrictions: ${listRestrictionIds().join(", ")} ` +
+      `(aliases such as "coeliac", "Nuts" and "Dairy-Free" also resolve).`,
+  });
+});
+
 // ─── Household hard restriction helpers ───────────────────────────────────────
 
 /**
- * Collects the union of hardRestrictions across all household eaters for a user.
- * Returns an empty array (safe default) on any error — callers must log and handle.
+ * Collects the household's hard restrictions — every allergen and restriction that
+ * binds every meal this household may be offered.
+ *
+ * Delegates to the canonical household safety resolver (SURF1B). It reads no diet
+ * table itself.
+ *
+ * Before SURF1B this read `household_eaters.hard_restrictions` alone. Adult eater
+ * rows store `[]` by design — the profile (`users.diet_restrictions`) is their
+ * authoritative source — so for 10 of the 21 households carrying a live restriction
+ * this returned an empty array, and the "HOUSEHOLD HARD RESTRICTIONS — these must
+ * never be violated" block was silently omitted from the AI prompt that followed.
+ *
+ * Fail-safe: THROWS `HouseholdSafetyUnavailableError` when the context cannot be
+ * resolved. Callers must fail closed. An empty array now means "this household has
+ * declared no restrictions", and nothing else.
  */
 async function collectHouseholdHardRestrictions(userId: number): Promise<string[]> {
-  const householdId = await getHouseholdForUser(userId);
-  const eaters = await storage.getHouseholdEaters(householdId);
-  return Array.from(new Set(eaters.flatMap(e => e.hardRestrictions ?? []).filter(Boolean)));
+  const safety = await resolveHouseholdSafetyContext(userId);
+  return requireHardRestrictions(safety);
 }
 
 /**
@@ -168,18 +323,6 @@ const SPELLFIX_DICTIONARY: string[] = (() => {
   }
   return Array.from(set);
 })();
-
-const MACRO_KEYWORDS = [
-  'calories', 'cal', 'energy', 'protein', 'fat', 'carbs', 'carbohydrates',
-  'sugar', 'salt', 'sodium', 'nutrition', 'per serving', 'kcal', 'kj',
-  'fiber', 'fibre', 'saturated', 'cholesterol', 'vitamin', 'mineral',
-  'daily value', 'serving size', 'servings per'
-];
-
-function isMacroLine(text: string): boolean {
-  const lower = text.toLowerCase();
-  return MACRO_KEYWORDS.some(keyword => lower.includes(keyword));
-}
 
 interface NormalizedRecipe {
   id: string;
@@ -280,39 +423,6 @@ function extractMealDbIngredients(meal: any): string[] {
   return ingredients;
 }
 
-function extractNutritionFromText(texts: string[]): Record<string, string> {
-  const result: Record<string, string> = {};
-  const patterns: [string, RegExp][] = [
-    ['calories', /(\d+[\.,]?\d*)\s*(kcal|calories|cal)/i],
-    ['protein', /protein[:\s]*(\d+[\.,]?\d*)\s*g/i],
-    ['carbs', /carb(?:ohydrate)?s?[:\s]*(\d+[\.,]?\d*)\s*g/i],
-    ['fat', /(?:total\s+)?fat[:\s]*(\d+[\.,]?\d*)\s*g/i],
-    ['sugar', /sugar[:\s]*(\d+[\.,]?\d*)\s*g/i],
-    ['salt', /(?:salt|sodium)[:\s]*(\d+[\.,]?\d*)\s*(?:g|mg)/i],
-  ];
-
-  const combined = texts.join(' ');
-  for (const [key, regex] of patterns) {
-    const match = combined.match(regex);
-    if (match) {
-      result[key] = key === 'calories' ? `${match[1]} kcal` : `${match[1]}g`;
-    }
-  }
-  return result;
-}
-
-interface JsonLdRecipe {
-  name?: string;
-  recipeIngredient?: string[];
-  recipeInstructions?: any;
-  image?: string | string[] | { url: string }[];
-  recipeYield?: string | string[];
-  prepTime?: string;
-  cookTime?: string;
-  totalTime?: string;
-  nutrition?: Record<string, any>;
-}
-
 function parseSocialCaption(rawText: string): {
   title: string;
   ingredients: string[];
@@ -398,46 +508,6 @@ function parseSocialCaption(rawText: string): {
   return { title, ingredients, instructions, servings };
 }
 
-function extractJsonLdRecipe($: cheerio.CheerioAPI): JsonLdRecipe | null {
-  let recipeSchema: JsonLdRecipe | null = null;
-
-  $('script[type="application/ld+json"]').each((_, el) => {
-    if (recipeSchema) return;
-    try {
-      const raw = $(el).html();
-      if (!raw) return;
-      const data = JSON.parse(raw);
-
-      const checkItem = (item: any) => {
-        if (item && item['@type']) {
-          const types = Array.isArray(item['@type']) ? item['@type'] : [item['@type']];
-          if (types.includes('Recipe')) {
-            recipeSchema = item;
-            return true;
-          }
-        }
-        return false;
-      };
-
-      if (checkItem(data)) return;
-
-      if (Array.isArray(data)) {
-        for (const item of data) {
-          if (checkItem(item)) return;
-        }
-      }
-
-      if (data['@graph'] && Array.isArray(data['@graph'])) {
-        for (const item of data['@graph']) {
-          if (checkItem(item)) return;
-        }
-      }
-    } catch {}
-  });
-
-  return recipeSchema;
-}
-
 function extractJsonLdInstructions(instructions: any): string[] {
   if (!instructions) return [];
 
@@ -485,361 +555,28 @@ function extractJsonLdImage(recipe: JsonLdRecipe): string | null {
   return null;
 }
 
-function extractJsonLdNutrition(nutrition: Record<string, any> | undefined): Record<string, string> {
-  if (!nutrition) return {};
-  const result: Record<string, string> = {};
-  if (nutrition.calories) result.calories = String(nutrition.calories).replace(/[^\d.,]/g, '') + ' kcal';
-  if (nutrition.proteinContent) result.protein = String(nutrition.proteinContent).replace(/[^\d.,]/g, '') + 'g';
-  if (nutrition.carbohydrateContent) result.carbs = String(nutrition.carbohydrateContent).replace(/[^\d.,]/g, '') + 'g';
-  if (nutrition.fatContent) result.fat = String(nutrition.fatContent).replace(/[^\d.,]/g, '') + 'g';
-  if (nutrition.sugarContent) result.sugar = String(nutrition.sugarContent).replace(/[^\d.,]/g, '') + 'g';
-  if (nutrition.sodiumContent) result.salt = String(nutrition.sodiumContent).replace(/[^\d.,]/g, '') + 'g';
-  return result;
-}
-
-/** Per-unit weight in grams (liquids treated as density ≈ 1 g/ml). */
-const UNIT_GRAMS: Record<string, number> = {
-  g: 1, gram: 1, grams: 1,
-  kg: 1000, kilogram: 1000, kilograms: 1000,
-  mg: 0.001,
-  ml: 1, milliliter: 1, millilitre: 1, milliliters: 1, millilitres: 1,
-  l: 1000, liter: 1000, litre: 1000, liters: 1000, litres: 1000,
-  tsp: 5, tsps: 5, teaspoon: 5, teaspoons: 5,
-  tbsp: 15, tbsps: 15, tablespoon: 15, tablespoons: 15,
-  cup: 240, cups: 240,
-  oz: 28.35, ounce: 28.35, ounces: 28.35,
-  lb: 453.59, lbs: 453.59, pound: 453.59, pounds: 453.59,
-  'fl oz': 29.57,
-  // pinch / dash / handful intentionally excluded: quantities are indeterminate
-  // and including them fabricated false nutrition precision.
-};
-
-/**
- * Descriptive household units whose gram equivalent cannot be reliably
- * determined. Ingredients described with these words must be excluded from
- * nutrition totals rather than silently receiving a heuristic estimate.
- */
-const DESCRIPTIVE_UNITS_RE = /\b(pinch(?:es)?|dash(?:es)?|handful(?:s)?|splash(?:es)?|drizzle[ds]?|knob)\b/i;
-
-/** Returns true when an ingredient uses a vague descriptive unit that cannot
- *  be reliably converted to grams. Such ingredients are excluded from nutrition. */
-function isDescriptiveUnitIngredient(ingredient: string): boolean {
-  return DESCRIPTIVE_UNITS_RE.test(ingredient);
-}
-
-/** Normalises vulgar fractions (½, ¼, …) and slash fractions (1/2) to decimal strings. */
-function normalizeFractions(text: string): string {
-  const VULGAR: Record<string, string> = {
-    '½': '0.5', '¼': '0.25', '¾': '0.75',
-    '⅓': '0.333', '⅔': '0.667', '⅛': '0.125',
-    '⅜': '0.375', '⅝': '0.625', '⅞': '0.875',
-  };
-  let r = text;
-  for (const [f, d] of Object.entries(VULGAR)) r = r.split(f).join(d);
-  // "1/2" → "0.5"
-  r = r.replace(/\b(\d+)\/(\d+)\b/g, (_, n, d) => String(Number(n) / Number(d)));
-  // mixed number: "1 0.5" (after vulgar substitution) → "1.5"
-  r = r.replace(/\b(\d+)\s+(0\.\d+)\b/g, (_, w, f) => String(Number(w) + Number(f)));
-  return r;
-}
-
-/** Parses an ingredient string and returns the quantity in grams (or ml for liquids).
- *  Returns null when no recognisable quantity + unit is present. */
-function parseIngredientGrams(ingredient: string): number | null {
-  const text = normalizeFractions(ingredient);
-  const unitAlt = Object.keys(UNIT_GRAMS)
-    .sort((a, b) => b.length - a.length)                        // longest first
-    .map(u => u.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))        // regex-escape
-    .join('|');
-  const m = text.match(new RegExp(`(\\d+\\.?\\d*)\\s*(${unitAlt})\\b`, 'i'));
-  if (!m) return null;
-  return parseFloat(m[1]) * (UNIT_GRAMS[m[2].toLowerCase()] ?? 1);
-}
-
-/**
- * Returns a sensible fallback gram weight for an ingredient when no explicit
- * quantity could be parsed. First matching category wins.
- *
- * Gram targets are intentionally conservative — they reflect a realistic
- * single-recipe usage amount for each ingredient class, not a serving size.
- */
-function fallbackIngredientGrams(ingredient: string): number {
-  const s = ingredient.toLowerCase();
-
-  // ── Spices, ground spices, dried herbs ── ~½–1 tsp (≈2 g)
-  if (
-    /\b(turmeric|paprika|cumin|coriander|cinnamon|cardamom|nutmeg|cayenne|oregano|thyme|rosemary|sage|dill|tarragon|fenugreek|allspice|sumac|garam\s+masala|curry\s+powder|ras\s+el\s+hanout|smoked\s+paprika|chilli?\s+flakes?|dried\s+herbs?|mixed\s+herbs?|herb\s+mix|spice\s+mix|bay\s+lea(f|ves))\b/.test(s) ||
-    (/\bpepper\b/.test(s) && !/\b(bell|sweet|chilli?)\s+pepper\b/.test(s)) ||
-    (/\bginger\b/.test(s) && /\bpowder\b/.test(s))
-  ) return 2;
-
-  // ── Garlic (whole / minced, not powder) ── ~1 clove (≈6 g)
-  if (/\bgarlic\b/.test(s) && !/\bgarlic\s+powder\b/.test(s)) return 6;
-
-  // ── Superfood / supplement powders ── ~1 tsp (≈5 g)
-  if (
-    /\b(spirulina|matcha|cacao\s+powder|cocoa\s+powder|protein\s+powder|whey|pea\s+protein|collagen|beetroot\s+powder|mushroom\s+powder|wheatgrass|barley\s+grass|maca|moringa|acai|chlorella|spinach\s+powder|kale\s+powder|greens?\s+powder|superfood\s+powder)\b/.test(s)
-  ) return 5;
-
-  // ── Extracts, essences, flavourings ── a few drops / ml (≈3 g)
-  if (/\b(extract|essence|flavou?ring|vanilla\s+(bean|pod)|food\s+colou?r(ing)?)\b/.test(s)) return 3;
-
-  // ── Oils ── ~1 tsp (≈5 g)
-  if (/\b(olive\s+oil|coconut\s+oil|vegetable\s+oil|sunflower\s+oil|sesame\s+oil|rapeseed\s+oil|avocado\s+oil|oil)\b/.test(s)) return 5;
-
-  // ── Small-volume sauces and condiment liquids ── ~2 tsp (≈10 g)
-  if (/\b(soy\s+sauce|tamari|fish\s+sauce|worcestershire|hot\s+sauce|vinegar|lemon\s+juice|lime\s+juice)\b/.test(s)) return 10;
-
-  // ── Nut butters, spreads, pastes ── ~1 tbsp (≈15 g)
-  if (
-    /\b(peanut\s+butter|almond\s+butter|cashew\s+butter|tahini|miso|harissa|sriracha|ketchup|mayonnaise|mayo|mustard|jam|marmalade|maple\s+syrup|agave|chutney|pesto|hummus|honey|syrup)\b/.test(s)
-  ) return 15;
-
-  // ── Nuts and seeds ── small handful (≈20 g)
-  if (
-    /\b(almond|cashew|walnut|pecan|pistachio|hazelnut|macadamia|brazil\s+nut|pine\s+nut|peanut|sunflower\s+seed|pumpkin\s+seed|sesame|chia|flax(seed)?|hemp\s+seed|poppy\s+seed)\b/.test(s)
-  ) return 20;
-
-  // ── Oats, wholegrains, cereals ── small dry portion (≈40 g)
-  if (/\b(oats?|rolled\s+oat|porridge|quinoa|couscous|barley|millet|buckwheat|bulgur|polenta|cornmeal|bran|granola|muesli)\b/.test(s)) return 40;
-
-  // ── Berries and frozen fruit ── good handful (≈80 g)
-  if (
-    /\b(raspberry|raspberries|blueberr(y|ies)|strawberr(y|ies)|blackberr(y|ies)|cherr(y|ies)|frozen\s+fruit|mixed\s+berr)\b/.test(s)
-  ) return 80;
-
-  // ── Fresh / whole fruit ── medium piece (≈80 g)
-  if (/\b(mango|banana|apple|pear|peach|plum|apricot|melon|watermelon|grape|kiwi|pineapple)\b/.test(s)) return 80;
-
-  // ── Dairy / plant milks, stock, juice, yoghurt ── small glass (≈100 g)
-  if (
-    /\b(milk|almond\s+milk|oat\s+milk|soy\s+milk|coconut\s+milk|coconut\s+cream|cream|stock|broth|juice|yoghurt|yogurt|kefir|buttermilk)\b/.test(s)
-  ) return 100;
-
-  // ── Vegetables ── modest portion (≈80 g)
-  if (
-    /\b(spinach|kale|lettuce|chard|cabbage|broccoli|cauliflower|courgette|zucchini|carrot|onion|shallot|leek|celery|tomato|cucumber|avocado|sweet\s+potato|potato|butternut|squash|pumpkin|beetroot|beet|parsnip|turnip|aubergine|eggplant|mushroom|corn|pea|bean|lentil|chickpea|tofu)\b/.test(s)
-  ) return 80;
-
-  // ── Generic fallback ──
-  return 50;
-}
-
-function cleanIngredientForLookup(ingredient: string): string {
-  return ingredient
-    .replace(/\(.*?\)/g, '')
-    .replace(/,.*$/, '')
-    .replace(/\d+[\s/½¼¾⅓⅔⅛]*(?:g|kg|ml|l|fl\s*oz|cups?|tsp|tbsp|teaspoons?|tablespoons?|pounds?|lb|oz|ounces?|pints?|pinch|dash|cloves?|slices?|pieces?|large|medium|small|tins?|cans?|bunche?s?|heads?|stalks?|sticks?|sprigs?|handful|tub)\b/gi, '')
-    .replace(/^[\s/]*(?:of\s+)?/i, '')
-    .replace(/\s+(?:plus|or|about|approx|approximately|roughly|use|at room temperature|for the)[\s\S]*/i, '')
-    .replace(/[½¼¾⅓⅔⅛]+/g, '')
-    .replace(/\b\d+[\s/]*\b/g, '')
-    .replace(/\s+/g, ' ')
-    .trim();
-}
-
-async function scrapeNutritionFromSource(meal: { id: number; sourceUrl?: string | null; servings?: number | null }): Promise<boolean> {
-  if (!meal.sourceUrl) return false;
-  try {
-    const response = await axios.get(meal.sourceUrl, {
-      timeout: 10000,
-      headers: { 'User-Agent': 'Mozilla/5.0 (compatible; SmartMealPlanner/1.0)' },
-    });
-    const $ = cheerio.load(response.data);
-    const jsonLdRecipe = extractJsonLdRecipe($);
-    let nutritionData: Record<string, string> = {};
-
-    if (jsonLdRecipe?.nutrition) {
-      nutritionData = extractJsonLdNutrition(jsonLdRecipe.nutrition);
-    }
-
-    if (!nutritionData.calories) {
-      const macroTexts: string[] = [];
-      $('*').each((_, el) => {
-        const text = $(el).text().trim();
-        if (text.length > 0 && text.length < 200 && isMacroLine(text)) {
-          macroTexts.push(text);
-        }
-      });
-      nutritionData = extractNutritionFromText(macroTexts);
-    }
-
-    if (nutritionData.calories || nutritionData.protein || nutritionData.carbs || nutritionData.fat) {
-      await storage.upsertNutrition({
-        mealId: meal.id,
-        calories: nutritionData.calories || null,
-        protein: nutritionData.protein || null,
-        carbs: nutritionData.carbs || null,
-        fat: nutritionData.fat || null,
-        sugar: nutritionData.sugar || null,
-        salt: nutritionData.salt || null,
-        source: 'recipe_source',
-      });
-      console.log(`Scraped nutrition from source for meal ${meal.id}: ${JSON.stringify(nutritionData)}`);
-      return true;
-    }
-  } catch (err) {
-    console.error(`Failed to scrape nutrition from source for meal ${meal.id}:`, err);
-  }
-  return false;
-}
-
-const analyzedMealIds = new Set<number>();
-let activeAnalysisCount = 0;
-const MAX_CONCURRENT_ANALYSES = 3;
-
-async function autoAnalyzeMeal(mealId: number) {
-  if (analyzedMealIds.has(mealId)) return;
-  if (activeAnalysisCount >= MAX_CONCURRENT_ANALYSES) return;
-  analyzedMealIds.add(mealId);
-  activeAnalysisCount++;
-  try {
-    const meal = await storage.getMeal(mealId);
-    if (!meal) return;
-
-    if (meal.sourceUrl) {
-      const scraped = await scrapeNutritionFromSource(meal);
-      if (scraped) return;
-    }
-
-    const existingNutrition = await storage.getNutrition(mealId);
-    // 'openfoodfacts' (no suffix) is the pre-fix format that did not scale by quantity — always re-calculate it.
-    const hasValidNutrition = existingNutrition &&
-      existingNutrition.calories &&
-      parseFloat(existingNutrition.calories) > 0 &&
-      existingNutrition.source !== 'openfoodfacts';
-    if (hasValidNutrition) return;
-
-    const nutritionTotals = { calories: 0, protein: 0, carbs: 0, fat: 0, sugar: 0, salt: 0 };
-    let validResults = 0;
-    let anyEstimated = false;
-
-    await Promise.all(
-      meal.ingredients.map(async (ingredient) => {
-        try {
-          const cleanIngredient = cleanIngredientForLookup(ingredient);
-          const response = await axios.get(
-            `https://world.openfoodfacts.net/cgi/search.pl?search_terms=${encodeURIComponent(cleanIngredient)}&json=1&page_size=3`,
-            { timeout: 8000, headers: { 'User-Agent': 'SmartMealPlanner/1.0' } }
-          );
-
-          const products = response.data.products || [];
-          if (products.length === 0) return;
-
-          let count = 0;
-          let totals = { calories: 0, protein: 0, carbs: 0, fat: 0, sugar: 0, salt: 0 };
-
-          for (const p of products) {
-            const n = p.nutriments;
-            if (!n) continue;
-            // Always use the explicit _100g fields to avoid accidentally picking up
-            // per-serving or whole-product values from the non-suffixed fields.
-            const cal = n['energy-kcal_100g'];
-            if (cal) {
-              totals.calories += Number(cal) || 0;
-              totals.protein += Number(n.proteins_100g) || 0;
-              totals.carbs += Number(n.carbohydrates_100g) || 0;
-              totals.fat += Number(n.fat_100g) || 0;
-              totals.sugar += Number(n.sugars_100g) || 0;
-              totals.salt += Number(n.salt_100g) || 0;
-              count++;
-            }
-          }
-
-          if (count > 0) {
-            // Descriptive units (pinch, dash, handful, splash, drizzle, knob)
-            // cannot be reliably converted to grams — exclude from totals.
-            if (isDescriptiveUnitIngredient(ingredient)) return;
-
-            // Scale from per-100 g to the actual quantity used in the recipe.
-            const quantityGrams = parseIngredientGrams(ingredient);
-            if (quantityGrams === null) anyEstimated = true;
-            const grams = quantityGrams ?? fallbackIngredientGrams(ingredient);
-            const scale = grams / 100;
-
-            nutritionTotals.calories += (totals.calories / count) * scale;
-            nutritionTotals.protein += (totals.protein / count) * scale;
-            nutritionTotals.carbs += (totals.carbs / count) * scale;
-            nutritionTotals.fat += (totals.fat / count) * scale;
-            nutritionTotals.sugar += (totals.sugar / count) * scale;
-            nutritionTotals.salt += (totals.salt / count) * scale;
-            validResults++;
-          }
-        } catch {}
-      })
-    );
-
-    const servings = meal.servings && meal.servings > 0 ? meal.servings : 1;
-    if (validResults > 0) {
-      const nutritionData = {
-        mealId,
-        calories: `${Math.round(nutritionTotals.calories / servings)} kcal`,
-        protein: `${Math.round(nutritionTotals.protein / servings * 10) / 10}g`,
-        carbs: `${Math.round(nutritionTotals.carbs / servings * 10) / 10}g`,
-        fat: `${Math.round(nutritionTotals.fat / servings * 10) / 10}g`,
-        sugar: `${Math.round(nutritionTotals.sugar / servings * 10) / 10}g`,
-        salt: `${Math.round(nutritionTotals.salt / servings * 10) / 10}g`,
-        // Distinguish estimated (fallback quantities used) from quantity-derived results.
-        source: anyEstimated ? 'openfoodfacts_estimated' : 'openfoodfacts_quantities',
-      };
-
-      await storage.upsertNutrition(nutritionData);
-    }
-
-    const COMMON_ALLERGENS_LIST = [
-      { name: 'milk', keywords: ['milk', 'cream', 'cheese', 'butter', 'yogurt', 'yoghurt', 'whey', 'casein', 'lactose', 'ghee', 'curd'] },
-      { name: 'eggs', keywords: ['egg', 'eggs', 'mayonnaise', 'meringue', 'albumin'] },
-      { name: 'fish', keywords: ['fish', 'salmon', 'tuna', 'cod', 'anchovy', 'anchovies', 'sardine', 'mackerel', 'trout', 'bass', 'haddock', 'halibut'] },
-      { name: 'shellfish', keywords: ['shrimp', 'prawn', 'crab', 'lobster', 'clam', 'mussel', 'oyster', 'scallop', 'squid', 'calamari'] },
-      { name: 'nuts', keywords: ['almond', 'cashew', 'walnut', 'pecan', 'pistachio', 'macadamia', 'hazelnut', 'brazil nut', 'pine nut'] },
-      { name: 'peanuts', keywords: ['peanut', 'peanuts', 'groundnut'] },
-      { name: 'soy', keywords: ['soy', 'soya', 'tofu', 'tempeh', 'edamame', 'miso', 'soy sauce'] },
-      { name: 'wheat', keywords: ['wheat', 'flour', 'bread', 'pasta', 'noodle', 'couscous', 'semolina', 'breadcrumb'] },
-      { name: 'gluten', keywords: ['gluten', 'wheat', 'barley', 'rye', 'oat', 'flour', 'bread', 'pasta', 'noodle', 'couscous', 'semolina'] },
-    ];
-
-    const allergens = new Set<string>();
-    const combined = meal.ingredients.join(' ').toLowerCase();
-    for (const allergen of COMMON_ALLERGENS_LIST) {
-      for (const keyword of allergen.keywords) {
-        if (combined.includes(keyword)) {
-          allergens.add(allergen.name);
-          break;
-        }
-      }
-    }
-    await storage.setMealAllergens(mealId, Array.from(allergens));
-
-    console.log(`Auto-analysis complete for meal ${mealId}`);
-  } catch (err) {
-    console.error(`Auto-analysis failed for meal ${mealId}:`, err);
-  } finally {
-    activeAnalysisCount--;
-  }
-}
-
 import { APP_VERSION } from "./app-version";
-
-const DIET_PATTERN_TO_DIET_TYPE: Record<string, string> = {
-  Vegan: "vegan",
-  Vegetarian: "vegetarian",
-  Flexitarian: "flexitarian",
-  Keto: "keto",
-  "Low-Carb": "low-carb",
-  Paleo: "paleo",
-  Carnivore: "carnivore",
-  Mediterranean: "mediterranean",
-  DASH: "dash",
-  MIND: "mind",
-};
-
-const CANONICAL_DIET_VALUES = new Set(Object.values(DIET_PATTERN_TO_DIET_TYPE));
+import { registerTrustRoutes } from "./trust-routes";
+import { registerCommerceRoutes } from "./commerce-routes";
+import { upliftSuggestionText } from "@shared/nutrition/uplift-phrasing";
 
 export async function registerRoutes(
   httpServer: Server,
   app: Express
 ): Promise<Server> {
   setupAuth(app);
+
+  // BUS1 — legal documents, the Help Centre, support requests, and the GDPR
+  // rights surface (consent, export, erasure, correction). Registered here in
+  // the same way setupAuth registers the auth endpoints: a bounded domain owns
+  // its own module rather than appending to this file.
+  registerTrustRoutes(app);
+
+  // BUS2A — the commercial domain: the plan catalogue, the entitlement
+  // projection, and the billing webhook door. Takes no payments and activates
+  // no subscriptions; the provider boundary is server/commerce/billing-provider.ts
+  // and the registered provider is NoBillingProvider in every environment.
+  registerCommerceRoutes(app);
 
   app.get('/api/version', (_req, res) => {
     res.json({ version: APP_VERSION });
@@ -848,7 +585,16 @@ export async function registerRoutes(
   // Seed default recipe source settings (idempotent)
   seedSourceSettings().catch(e => console.warn("[recipe-source-gate] Seed failed:", e));
 
-  function buildProfileResponse(user: any, prefs: any) {
+  // CONV1 P4 (OWN-1): the API shape keeps `dietPattern` / `dietRestrictions`, but they
+  // are read from the canonical owner — the caller's eater row — not from the retired
+  // users.diet* shadow columns. Callers pass `storage.getPersonDiet(userId)`.
+  function buildProfileResponse(
+    user: any,
+    prefs: any,
+    personDiet: { dietPattern: string | null; dietPatterns?: string[]; hardRestrictions: string[] },
+    reportedHealthContext: readonly { id: string; fact: string; reportedAt: string }[] = [],
+    nutritionFocuses: readonly { id: string; focus: string; reportedAt: string }[] = [],
+  ) {
     const heightCm = prefs?.heightCm || null;
     const weightKg = prefs?.weightKg || null;
     let bmi: number | null = null;
@@ -861,22 +607,30 @@ export async function registerRoutes(
       else bmiCategory = "Obese";
     }
 
-    let calculatedCalories: number | null = null;
-    if (weightKg && heightCm) {
-      const bmr = 10 * weightKg + 6.25 * heightCm - 5 * 30 - 78;
-      const activityMultipliers: Record<string, number> = {
-        low: 1.2, moderate: 1.55, high: 1.725,
-      };
-      const multiplier = activityMultipliers[prefs?.activityLevel || "moderate"] || 1.55;
-      calculatedCalories = Math.round(bmr * multiplier);
-      const goal = prefs?.goalType || "maintain";
-      if (goal === "lose") calculatedCalories = Math.round(calculatedCalories * 0.85);
-      else if (goal === "build") calculatedCalories = Math.round(calculatedCalories * 1.15);
-    }
+    // LIFE2 — THA does not estimate calorie targets, and now says so.
+    //
+    // This block ran Mifflin–St Jeor with two fabricated inputs: an age hardcoded to 30
+    // (`- 5 * 30`) and `- 78`, the midpoint of the male (+5) and female (-161) sex
+    // constants — a sex nobody is. Every household was handed a number computed for a
+    // 30-year-old of no particular sex, presented as personalised (LIFE1 § 1).
+    //
+    // Mifflin–St Jeor needs weight, height, age and sex. THA stores the first two and
+    // holds neither of the last two — LIFE1 § 12.4 defers both, because a new fact is a
+    // governed act. So this is not a degraded estimate: it is impossible, for every
+    // household, always. `calorieEstimate` says that explicitly rather than leaving a bare
+    // null, which is indistinguishable from "not computed yet" (Core Principle 6).
+    const calorieEstimate = {
+      available: false as const,
+      reason: "age-and-sex-unknown" as const,
+    };
 
+    // Only a target the household declared themselves may be reported. `auto` has no honest
+    // answer now that nothing is computed, and the seeded `calorieTarget` must not leak
+    // through it (storage.ts:3405 seeds 2000 alongside mode `auto`) — that would replace one
+    // fabrication with another.
     const dailyCalories = prefs?.calorieMode === "manual"
-      ? (prefs?.calorieTarget || calculatedCalories)
-      : calculatedCalories;
+      ? (prefs?.calorieTarget || null)
+      : null;
 
     return {
       id: user.id,
@@ -889,8 +643,13 @@ export async function registerRoutes(
       role: user.role ?? "user",
       subscriptionTier: user.subscriptionTier ?? "free",
       hasPremiumAccess: hasPremiumAccess(user),
-      dietPattern: user.dietPattern ?? null,
-      dietRestrictions: user.dietRestrictions ?? [],
+      dietPattern: personDiet.dietPattern,
+      dietPatterns: personDiet.dietPatterns ?? (personDiet.dietPattern ? [personDiet.dietPattern] : []),
+      dietRestrictions: personDiet.hardRestrictions,
+      // This is the caller's own reported information only. The household
+      // projection below deliberately excludes account-backed adult records.
+      reportedHealthContext,
+      nutritionFocuses,
       eatingSchedule: user.eatingSchedule ?? null,
       customMetricDefs: (user.customMetricDefs as Array<{ id: string; name: string; unit: string }> | null) ?? [],
       diaryExtraMetrics: (user.diaryExtraMetrics as string[] | null) ?? [],
@@ -899,7 +658,7 @@ export async function registerRoutes(
         bmi,
         bmiCategory,
         dailyCalories,
-        calculatedCalories,
+        calorieEstimate,
         heightCm,
         weightKg,
         activityLevel: prefs?.activityLevel || "moderate",
@@ -922,19 +681,47 @@ export async function registerRoutes(
     const user = await storage.getUser(req.user!.id);
     if (!user) return res.status(404).json({ message: "User not found" });
     const prefs = await storage.getUserPreferences(req.user!.id);
-    res.json(buildProfileResponse(user, prefs));
+    const personDiet = await storage.getPersonDiet(req.user!.id);
+    const { hasCurrentHealthContextConsent } = await import("./privacy/health-context-consent.js");
+    const mayReadHealthContext = await hasCurrentHealthContextConsent(req.user!.id);
+    const reportedHealthContext = mayReadHealthContext
+      ? await storage.getPersonReportedHealthContext(req.user!.id)
+      : [];
+    const nutritionFocuses = mayReadHealthContext
+      ? await storage.getPersonNutritionFocuses(req.user!.id)
+      : [];
+    res.json(buildProfileResponse(user, prefs, personDiet, reportedHealthContext, nutritionFocuses));
   });
 
   const ALLOWED_DIET_PATTERNS = ["Mediterranean", "DASH", "MIND", "Flexitarian", "Vegetarian", "Vegan", "Keto", "Low-Carb", "Paleo", "Carnivore"] as const;
-  const ALLOWED_DIET_RESTRICTIONS = ["Gluten-Free", "Dairy-Free", "Nuts", "Eggs", "Shellfish", "Soy", "Sesame"] as const;
   const ALLOWED_EATING_SCHEDULES = ["None", "Intermittent Fasting"] as const;
 
+  // SURF1B3 — the profile's hand-written seven-literal enum (`ALLOWED_DIET_RESTRICTIONS`)
+  // is retired. It was the last write door still answering "can we enforce this?" from a
+  // list rather than from the canonical library, and it had already drifted out of step
+  // with the platform in a way that was costing real households:
+  //
+  //   4 live users hold `meat` / `fish` / `honey` — restrictions SURF1B2 made fully
+  //   enforceable — and the enum rejected every one of them. Those users could not save
+  //   their own profile: any edit, to any field, 400'd on a value THA itself had stored.
+  //
+  // It would also have made onboarding's fix unshippable. An allergy routed to the
+  // canonical owner in the library's vocabulary must survive the household's next visit
+  // to the Profile page, and under the enum it did not.
+  //
+  // The door now asks the library, exactly as the other five doors have since SURF1B2:
+  // accepted and enforceable are the same set, and they cannot drift apart again.
   const profileUpdateSchema = z.object({
     firstName: z.string().nullable().optional(),
     displayName: z.string().optional(),
     profilePhotoUrl: z.string().nullable().optional(),
     dietPattern: z.enum(ALLOWED_DIET_PATTERNS).nullable().optional(),
-    dietRestrictions: z.array(z.enum(ALLOWED_DIET_RESTRICTIONS)).optional(),
+    // 2026-11-22 — plural counterpart: a person may hold more than one simultaneous
+    // hard pattern (Vegetarian AND Keto). Takes priority over `dietPattern` when both
+    // are sent; `dietPattern` stays for callers that only ever handled one.
+    dietPatterns: z.array(z.enum(ALLOWED_DIET_PATTERNS)).max(ALLOWED_DIET_PATTERNS.length).optional(),
+    dietRestrictions: hardRestrictionsSchema.optional(),
+    nutritionFocuses: z.array(z.string().refine((focus) => Boolean(nutritionFocusLabel(focus)))).max(20).optional(),
     eatingSchedule: z.enum(ALLOWED_EATING_SCHEDULES).nullable().optional(),
     customMetricDefs: z.array(z.object({ id: z.string(), name: z.string(), unit: z.string() })).optional(),
     diaryExtraMetrics: z.array(z.string()).optional(),
@@ -962,6 +749,12 @@ export async function registerRoutes(
       maxExtraPrepMinutes: z.number().int().min(0).nullable().optional(),
       maxTotalCookTime: z.number().int().min(0).nullable().optional(),
       preferLessProcessed: z.boolean().optional(),
+      // CP2 — the user's Companion voice. Validated against the ONE closed set
+      // (shared/companion-personality.ts), so an unregistered voice is rejected
+      // at the write rather than silently normalised at every later read. The
+      // Behaviour Engine's fail-safe default still covers rows written before
+      // this validation existed.
+      companionPersonality: z.enum(PERSONALITY_IDS).optional(),
     }).optional(),
   });
 
@@ -974,8 +767,6 @@ export async function registerRoutes(
       if (parsed.firstName !== undefined) profileFields.firstName = parsed.firstName;
       if (parsed.displayName !== undefined) profileFields.displayName = parsed.displayName;
       if (parsed.profilePhotoUrl !== undefined) profileFields.profilePhotoUrl = parsed.profilePhotoUrl;
-      if (parsed.dietPattern !== undefined) profileFields.dietPattern = parsed.dietPattern;
-      if (parsed.dietRestrictions !== undefined) profileFields.dietRestrictions = parsed.dietRestrictions;
       if (parsed.eatingSchedule !== undefined) profileFields.eatingSchedule = parsed.eatingSchedule;
       if (parsed.customMetricDefs !== undefined) profileFields.customMetricDefs = parsed.customMetricDefs;
       if (parsed.diaryExtraMetrics !== undefined) profileFields.diaryExtraMetrics = parsed.diaryExtraMetrics;
@@ -983,36 +774,85 @@ export async function registerRoutes(
         await storage.updateUserProfile(req.user!.id, profileFields);
       }
 
+      // CONV1 P4 (WRITE-2) — the diet write door. A person's diet pattern(s) and hard
+      // restrictions are written to their eater row, the canonical owner (Register
+      // Domain 16; Principle 2) — never to the retired users.diet* shadow columns.
+      // `dietPatterns` (plural) takes priority when sent — see storage.updatePersonDiet.
+      if (parsed.dietPattern !== undefined || parsed.dietPatterns !== undefined || parsed.dietRestrictions !== undefined) {
+        await storage.updatePersonDiet(req.user!.id, {
+          ...(parsed.dietPattern !== undefined ? { dietPattern: parsed.dietPattern } : {}),
+          ...(parsed.dietPatterns !== undefined ? { dietPatterns: parsed.dietPatterns } : {}),
+          ...(parsed.dietRestrictions !== undefined ? { hardRestrictions: parsed.dietRestrictions } : {}),
+        });
+      }
+
+      if (parsed.nutritionFocuses !== undefined) {
+        const { hasCurrentHealthContextConsent } = await import("./privacy/health-context-consent.js");
+        if (!(await hasCurrentHealthContextConsent(req.user!.id))) {
+          return res.status(403).json({ message: "Review and grant the current health-data consent in Privacy Settings before saving nutrition focuses." });
+        }
+        await storage.setPersonNutritionFocuses(req.user!.id, parsed.nutritionFocuses);
+      }
+
+      // CP2 — the Companion voice the user is replacing, read BEFORE the write
+      // so the selection observation can name both ends honestly. Only read
+      // when the request actually carries a voice change.
+      const requestedVoice = parsed.preferences?.companionPersonality;
+      const previousVoice =
+        requestedVoice !== undefined
+          ? (await storage.getUserPreferences(req.user!.id))?.companionPersonality ?? null
+          : null;
+
       if (parsed.preferences) {
         await storage.upsertUserPreferences(req.user!.id, parsed.preferences as any);
       }
 
-      // Bridge: sync users.diet_pattern → user_preferences.diet_types.
-      // Runs after any explicit preference update so the canonical mapping is authoritative.
-      // Preserves non-canonical values (halal, kosher, pescatarian, style:* etc).
-      if (parsed.dietPattern !== undefined) {
-        try {
-          const currentPrefs = await storage.getUserPreferences(req.user!.id);
-          const currentDietTypes = currentPrefs?.dietTypes ?? [];
-          // Remove all canonical values; preserve everything else (halal, kosher, style:*, etc.)
-          const preserved = currentDietTypes.filter(
-            dt => !CANONICAL_DIET_VALUES.has(dt.toLowerCase()),
-          );
-          const newDietType = parsed.dietPattern
-            ? DIET_PATTERN_TO_DIET_TYPE[parsed.dietPattern] ?? null
-            : null;
-          const newDietTypes = newDietType ? [...preserved, newDietType] : preserved;
-          await storage.upsertUserPreferences(req.user!.id, { dietTypes: newDietTypes } as any);
-        } catch (bridgeErr) {
-          // Non-fatal: profile save succeeds even if the bridge write fails
-          console.warn("[profile/bridge] Failed to sync diet_pattern → diet_types:", bridgeErr);
-        }
+      // CP2 — record the SELECTION, at the one place a voice is chosen.
+      //
+      // This is the other half of the behaviour telemetry BEH1 began: a
+      // `behaviour-decision` says which voice SPOKE an interaction; a
+      // `behaviour-selection` says when a user CHOSE one. Captured by the route
+      // (which already performs I/O), never by the Behaviour Engine, which is
+      // pure and records nothing (Observation Engine §4 rule 4). Nothing reads
+      // this back — no voice, threshold, or default adapts to it.
+      //
+      // A no-op re-selection (same voice) is still recorded: "the user opened
+      // the picker and confirmed their voice" is a different fact from "the
+      // user never looked", and inferring one from the other would be a guess.
+      if (requestedVoice !== undefined) {
+        const { recordObservation } = await import("./intelligence/observation/observation-engine.js");
+        recordObservation({
+          kind: "behaviour-selection",
+          severity: "info",
+          outcome: previousVoice === requestedVoice ? "unchanged" : "changed",
+          userId: req.user!.id,
+          surface: "settings",
+          metadata: {
+            personalityId: requestedVoice,
+            previousPersonality: previousVoice,
+          },
+        });
       }
+
+      // CONV1 P4 (WRITE-1): the self-declared "Bridge" that synced
+      // users.diet_pattern → user_preferences.diet_types is DELETED — the platform's
+      // only self-confessed permanent synchronisation bridge (Principle 7). The diet
+      // pattern now has exactly one owner (the eater row, written above) and needs
+      // no mirror; user_preferences.diet_types remains Domain 27's own soft
+      // preference list, written only by its own doors.
 
       const user = await storage.getUser(req.user!.id);
       const prefs = await storage.getUserPreferences(req.user!.id);
-
-      const profileResponse = buildProfileResponse(user!, prefs);
+      const personDiet = await storage.getPersonDiet(req.user!.id);
+      const { hasCurrentHealthContextConsent } = await import("./privacy/health-context-consent.js");
+      const mayReadHealthContext = await hasCurrentHealthContextConsent(req.user!.id);
+      const reportedHealthContext = mayReadHealthContext
+        ? await storage.getPersonReportedHealthContext(req.user!.id)
+        : [];
+      const nutritionFocuses = mayReadHealthContext
+        ? await storage.getPersonNutritionFocuses(req.user!.id)
+        : [];
+      const profileResponse = buildProfileResponse(user!, prefs, personDiet, reportedHealthContext, nutritionFocuses);
       res.json(profileResponse);
     } catch (err) {
       if (err instanceof z.ZodError) {
@@ -1020,6 +860,138 @@ export async function registerRoutes(
       }
       console.error("Error updating profile:", err);
       res.status(500).json({ message: "Failed to update profile" });
+    }
+  });
+
+  // 2026-11-21 (household relations): fetch household data including all members
+  // Used by the family members UI to display and edit relationships
+  app.get('/api/household', async (req, res) => {
+    if (!req.isAuthenticated()) return res.sendStatus(401);
+    const userId = req.user!.id;
+
+    try {
+      const householdData = await storage.getHouseholdByUser(userId);
+      if (!householdData) {
+        return res.status(404).json({ message: "User not in a household" });
+      }
+
+      const { household, members } = householdData;
+      const eaters = await storage.getHouseholdEaters(household.id);
+      const { deriveEaterCategory } = await import("@shared/household-eater.js");
+
+      // Map eaters by userId for quick lookup
+      const eatersByUserId = new Map();
+      eaters.forEach(eater => {
+        if (eater.userId) eatersByUserId.set(eater.userId, eater);
+      });
+
+      // Include all household members, with eater data where available
+      const enrichedMembers = members.map(async (member) => {
+        const eater = eatersByUserId.get(member.userId);
+        let displayName = eater?.displayName;
+
+        if (!displayName) {
+          // Fetch user's username as fallback
+          const user = await db.select({ username: users.username }).from(users).where(eq(users.id, member.userId)).limit(1);
+          displayName = user[0]?.username || `User ${member.userId}`;
+        }
+
+        return {
+          id: member.id,
+          userId: member.userId,
+          eaterId: eater?.id ?? null,
+          displayName,
+          role: member.role,
+          relationshipLabel: member.relationshipLabel || null,
+          dietTypes: eater?.defaultDietTypes || [],
+          hardRestrictions: eater?.hardRestrictions || [],
+          dateOfBirth: eater?.dateOfBirth ?? null,
+          ageYears: eater?.ageYears ?? null,
+          manualCategory: eater?.manualCategory ?? null,
+          category: deriveEaterCategory({
+            dateOfBirth: eater?.dateOfBirth ?? null,
+            ageYears: eater?.ageYears ?? null,
+            manualCategory: (eater?.manualCategory ?? null) as "adult" | "child" | "baby" | null,
+          }),
+        };
+      });
+
+      const members_resolved = await Promise.all(enrichedMembers);
+
+      // 2026-11-28 — no-account eaters (e.g. children with no login) were never
+      // represented here before: this GET only ever enriched account-linked
+      // members. Append one row per no-account eater so they appear in the
+      // Household page at all, not just in planner/diet-restriction flows.
+      const noAccountEaters = eaters
+        .filter(eater => eater.userId == null)
+        .map(eater => ({
+          id: null,
+          userId: null,
+          eaterId: eater.id,
+          displayName: eater.displayName,
+          role: "no-account",
+          relationshipLabel: null,
+          dietTypes: eater.defaultDietTypes || [],
+          hardRestrictions: eater.hardRestrictions || [],
+          dateOfBirth: eater.dateOfBirth ?? null,
+          ageYears: eater.ageYears ?? null,
+          manualCategory: eater.manualCategory ?? null,
+          category: deriveEaterCategory({
+            dateOfBirth: eater.dateOfBirth ?? null,
+            ageYears: eater.ageYears ?? null,
+            manualCategory: (eater.manualCategory ?? null) as "adult" | "child" | "baby" | null,
+          }),
+        }));
+
+      res.json({
+        id: household.id,
+        name: household.name,
+        members: [...members_resolved, ...noAccountEaters],
+      });
+    } catch (err) {
+      console.error("Error fetching household:", err);
+      res.status(500).json({ message: "Failed to fetch household" });
+    }
+  });
+
+  // 2026-11-21 (household relations): update household member relationship label
+  // e.g., mark a family member as "spouse", "child", etc. for natural-language queries
+  app.patch('/api/household/member/:memberId/relationship', async (req, res) => {
+    if (!req.isAuthenticated()) return res.sendStatus(401);
+    const userId = req.user!.id;
+    const memberId = parseInt(req.params.memberId, 10);
+    const { relationshipLabel } = req.body;
+
+    // Validate relationshipLabel is one of the known types
+    const validLabels = ["owner", "spouse", "child", "parent", "sibling", "other", null];
+    if (!validLabels.includes(relationshipLabel)) {
+      return res.status(400).json({ message: "Invalid relationship label" });
+    }
+
+    try {
+      // Verify the user is in this household member's household
+      const household = await storage.getHouseholdByUser(userId);
+      if (!household) {
+        return res.status(403).json({ message: "User not in a household" });
+      }
+
+      // Verify the memberId is in the same household
+      const member = await db.query.householdMembers.findFirst({
+        where: eq(householdMembers.id, memberId),
+      });
+      if (!member || member.householdId !== household.household.id) {
+        return res.status(403).json({ message: "Member not in your household" });
+      }
+
+      // Update the relationship label
+      await db.update(householdMembers)
+        .set({ relationshipLabel: relationshipLabel || null })
+        .where(eq(householdMembers.id, memberId));
+
+      res.json({ success: true, memberId, relationshipLabel });
+    } catch (err) {
+      console.error("Error updating household member relationship:", err);
+      res.status(500).json({ message: "Failed to update relationship" });
     }
   });
 
@@ -1196,37 +1168,56 @@ export async function registerRoutes(
       if ((mealData as any).kind === 'component' && req.user!.role !== 'admin') {
         (mealData as any).kind = 'meal';
       }
-      const meal = await storage.createMeal(req.user!.id, mealData);
-      
-      if (nutritionData && Object.values(nutritionData).some(v => v)) {
+
+      // RM2A — a barcode-bearing OpenFoodFacts product resolves to one canonical
+      // meal identity per household member. Re-saving the same product (e.g. adding
+      // it to the Planner again) reuses that identity instead of multiplying
+      // cookbook rows. All other meal creates keep their existing insert behaviour.
+      const _isProductSave = (mealData as any).mealSourceType === 'openfoodfacts' && !!(mealData as any).barcode;
+      let meal;
+      let created = true;
+      if (_isProductSave) {
+        const resolved = await storage.resolveOrCreateProductMeal(req.user!.id, mealData);
+        meal = resolved.meal;
+        created = resolved.created;
+      } else {
+        meal = await storage.createMeal(req.user!.id, mealData);
+      }
+
+      if (created && nutritionData && Object.values(nutritionData).some(v => v)) {
         await storage.createNutrition({
           mealId: meal.id,
           ...nutritionData,
           source: 'recipe_source',
         });
       }
-      
-      res.status(201).json(meal);
 
-      const _userId = req.user!.id;
-      const _mealId = meal.id;
-      const _sourceType: string = (mealData as any).mealSourceType ?? "scratch";
-      const _sourceUrl: string | undefined = (mealData as any).sourceUrl;
-      const _isImport = _sourceType !== "scratch" && _sourceType !== "openfoodfacts";
-      getHouseholdForUser(_userId).then(hid =>
-        logProductEvent({
-          eventType: _isImport ? EventTypes.MEAL_IMPORTED : EventTypes.MEAL_SAVED,
-          userId: _userId,
-          householdId: hid,
-          mealId: _mealId,
-          metadata: _isImport && _sourceUrl
-            ? { inputType: "url", domain: extractDomain(_sourceUrl) ?? undefined }
-            : undefined,
-        })
-      ).catch(() => {});
+      res.status(created ? 201 : 200).json(meal);
 
-      if (!nutritionData || !Object.values(nutritionData).some(v => v)) {
-        autoAnalyzeMeal(meal.id).catch(() => {});
+      // On reuse there is nothing new to record or analyse — the identity and its
+      // nutrition/score already exist. Only fire telemetry and auto-analysis when a
+      // new identity was actually created.
+      if (created) {
+        const _userId = req.user!.id;
+        const _mealId = meal.id;
+        const _sourceType: string = (mealData as any).mealSourceType ?? "scratch";
+        const _sourceUrl: string | undefined = (mealData as any).sourceUrl;
+        const _isImport = _sourceType !== "scratch" && _sourceType !== "openfoodfacts";
+        getHouseholdForUser(_userId).then(hid =>
+          logProductEvent({
+            eventType: _isImport ? EventTypes.MEAL_IMPORTED : EventTypes.MEAL_SAVED,
+            userId: _userId,
+            householdId: hid,
+            mealId: _mealId,
+            metadata: _isImport && _sourceUrl
+              ? { inputType: "url", domain: extractDomain(_sourceUrl) ?? undefined }
+              : undefined,
+          })
+        ).catch(() => {});
+
+        if (!nutritionData || !Object.values(nutritionData).some(v => v)) {
+          autoAnalyzeMeal(meal.id).catch(() => {});
+        }
       }
     } catch (err) {
       if (err instanceof z.ZodError) {
@@ -1246,7 +1237,10 @@ export async function registerRoutes(
       const input = api.meals.saveProduct.input.parse(req.body);
 
       const audience = input.isBabyFood ? 'baby' : 'adult';
-      const meal = await storage.createMeal(req.user!.id, {
+      // RM2A — resolve the product to one canonical meal identity per household
+      // member by barcode; re-saving the same product reuses it rather than
+      // creating a duplicate cookbook row.
+      const { meal, created } = await storage.resolveOrCreateProductMeal(req.user!.id, {
         name: input.name,
         ingredients: [],
         instructions: input.quantity ? [`Product: ${input.quantity}`] : [],
@@ -1262,7 +1256,7 @@ export async function registerRoutes(
         isFreezerEligible: false,
       });
 
-      if (input.nutrition && Object.values(input.nutrition).some(v => v)) {
+      if (created && input.nutrition && Object.values(input.nutrition).some(v => v)) {
         await storage.createNutrition({
           mealId: meal.id,
           ...input.nutrition,
@@ -1270,13 +1264,15 @@ export async function registerRoutes(
         });
       }
 
-      res.status(201).json(meal);
+      res.status(created ? 201 : 200).json(meal);
 
-      const _spUserId = req.user!.id;
-      const _spMealId = meal.id;
-      getHouseholdForUser(_spUserId).then(hid =>
-        logProductEvent({ eventType: EventTypes.MEAL_SAVED, userId: _spUserId, householdId: hid, mealId: _spMealId })
-      ).catch(() => {});
+      if (created) {
+        const _spUserId = req.user!.id;
+        const _spMealId = meal.id;
+        getHouseholdForUser(_spUserId).then(hid =>
+          logProductEvent({ eventType: EventTypes.MEAL_SAVED, userId: _spUserId, householdId: hid, mealId: _spMealId })
+        ).catch(() => {});
+      }
     } catch (err) {
       if (err instanceof z.ZodError) {
         return res.status(400).json({
@@ -1378,7 +1374,7 @@ export async function registerRoutes(
     const ingredientsChanged = updateData.ingredients !== undefined;
     if (servingsChanged || ingredientsChanged) {
       await storage.deleteNutrition(meal.id);
-      analyzedMealIds.delete(meal.id);
+      forgetAnalyzedMeal(meal.id);
     }
 
     const updated = await storage.updateMeal(meal.id, updateData);
@@ -1556,6 +1552,16 @@ export async function registerRoutes(
         const url = await saveMediaFile(req.file.buffer, effectiveMime, (req as any).user!.id);
         return res.json({ url });
       } catch (err) {
+        // OPS1 — media storage is not configured in this environment. Decline
+        // the upload honestly rather than writing bytes that will not survive.
+        // The household is told to try later; nothing is half-saved, because the
+        // meal row is only updated by the separate PATCH below, once a URL exists.
+        if (err instanceof MediaStorageUnavailableError) {
+          console.error(`[media-upload] storage unavailable: ${err.reason}`);
+          return res.status(503).json({
+            message: "Photo storage is temporarily unavailable. Your recipe is safe — please try adding the photo again shortly.",
+          });
+        }
         console.error("[media-upload] save error:", err);
         return res.status(500).json({ message: "Failed to save image. Please try again." });
       }
@@ -1563,8 +1569,10 @@ export async function registerRoutes(
   });
 
   // PATCH /api/meals/:id/image — set or clear a meal's display image URL.
-  // Accepts { imageUrl: string | null }.  Deletes the previous locally-uploaded
-  // file when the URL changes, if applicable.
+  // Accepts { imageUrl: string | null }.  Deletes the previously-uploaded media
+  // when the URL changes, from whichever provider is active (OPS1). Media THA
+  // did not upload — DALL·E images, publisher recipe photos — is left alone, and
+  // a failed delete never blocks the row update.
   app.patch("/api/meals/:id/image", async (req, res) => {
     if (!req.isAuthenticated()) return res.sendStatus(401);
 
@@ -1687,7 +1695,7 @@ export async function registerRoutes(
       (async () => {
         try {
           // Clear session-level cache so old-format meals are not skipped inside autoAnalyzeMeal.
-          if (isOldBuggyFormat) analyzedMealIds.delete(meal.id);
+          if (isOldBuggyFormat) forgetAnalyzedMeal(meal.id);
           if (meal.sourceUrl && (hasEstimatedAndSourceAvailable || isOldBuggyFormat)) {
             await scrapeNutritionFromSource(meal);
           }
@@ -1740,7 +1748,7 @@ export async function registerRoutes(
       }
 
       const offFields = 'code,product_name,product_name_en,brands,image_url,image_front_url,image_front_small_url,nutriments,nutriscore_grade,nova_group,categories_tags,ingredients_text,ingredients_text_en,quantity,serving_size,categories,stores_tags,stores,purchase_places_tags,countries_tags,languages_tags';
-      const offHeaders = { timeout: 20000, headers: { 'User-Agent': 'SmartMealPlanner/1.0 (contact: smartmealplanner@replit.app)' } };
+      const offHeaders = { timeout: 20000, headers: { 'User-Agent': 'TheHealthyApples/1.0 (+https://thehealthyapples.com; support@thehealthyapples.com)' } };
 
       const ukParams = new URLSearchParams({
         search_terms: q,
@@ -1761,8 +1769,8 @@ export async function registerRoutes(
         fields: offFields,
       });
 
-      const ukUrl = `https://world.openfoodfacts.net/cgi/search.pl?${ukParams.toString()}`;
-      const globalUrl = `https://world.openfoodfacts.net/cgi/search.pl?${globalParams.toString()}`;
+      const ukUrl = `https://world.openfoodfacts.org/cgi/search.pl?${ukParams.toString()}`;
+      const globalUrl = `https://world.openfoodfacts.org/cgi/search.pl?${globalParams.toString()}`;
 
       const [ukResult, globalResult] = await Promise.allSettled([
         axios.get(ukUrl, offHeaders),
@@ -2371,9 +2379,17 @@ export async function registerRoutes(
       // any product record. Returned as a separate field so the client can
       // render a clearly-labelled Whole Food Analysis mode without fabricating
       // a product search result.
-      const wholeFoodAnalysis = isWholeFoodIngredient(q)
-        ? { isWholeFood: true as const, query: q, thaRating: 5 }
-        : null;
+      // FOODUI3 (2026-10-29) — also resolve the canonical slug via the same
+      // resolver every other free-text food lookup already uses (comparison
+      // engine, meal ingredients), so the client can link straight to the
+      // real Food Intelligence page (/foods/:slug) instead of duplicating a
+      // thinner, generic summary of what that page already knows properly.
+      let wholeFoodAnalysis: { isWholeFood: true; query: string; thaRating: number; slug: string | null } | null = null;
+      if (isWholeFoodIngredient(q)) {
+        const { resolveCanonicalFood } = await import("@shared/canonical/resolver");
+        const resolution = resolveCanonicalFood(q);
+        wholeFoodAnalysis = { isWholeFood: true, query: q, thaRating: 5, slug: resolution.canonicalSlug ?? null };
+      }
 
       res.json({ products: pagedProducts, hasMore, wholeFoodAnalysis });
 
@@ -2400,6 +2416,13 @@ export async function registerRoutes(
     if (!req.isAuthenticated()) return res.sendStatus(401);
 
     try {
+      const householdSafety = await resolveHouseholdSafetyContext(req.user!.id);
+      if (householdSafety.status === "unavailable") {
+        return res.status(503).json({
+          code: "HOUSEHOLD_SAFETY_UNAVAILABLE",
+          message: "Recipe search is temporarily unavailable until household safety can be confirmed.",
+        });
+      }
       const q = (req.query.q as string || '').trim();
       const page = Math.max(1, parseInt(req.query.page as string) || 1);
       // Diet filtering: explicit query param > user profile > no filter
@@ -2408,17 +2431,23 @@ export async function registerRoutes(
       const queryDietPattern = req.query.dietPattern as string | undefined;
       const queryDietRestrictions = req.query.dietRestrictions as string | undefined;
 
+      // CONV1 P4 (OWN-1): the profile fallback reads the caller's eater row — the
+      // canonical owner of a person's diet — not the retired users.diet* columns.
+      const personDiet = (queryDietPattern === undefined || queryDietRestrictions === undefined)
+        ? await storage.getPersonDiet(req.user!.id)
+        : null;
+
       const effectiveDietPattern: string | null =
         queryDietPattern !== undefined
           ? queryDietPattern.trim() || null          // explicit param (empty string → null)
-          : (req.user?.dietPattern ?? null);         // fall back to profile
+          : (personDiet?.dietPattern ?? null);       // fall back to declared diet
 
       const effectiveDietRestrictions: string[] =
         queryDietRestrictions !== undefined
           ? queryDietRestrictions.trim()             // explicit param provided
             ? queryDietRestrictions.split(',').map(s => s.trim()).filter(Boolean)
             : []
-          : (req.user?.dietRestrictions?.filter(Boolean) ?? []);  // fall back to profile
+          : (personDiet?.hardRestrictions.filter(Boolean) ?? []);  // fall back to declared diet
 
       console.log("[search-recipes] Effective dietPattern:", effectiveDietPattern);
       console.log("[search-recipes] Effective dietRestrictions:", effectiveDietRestrictions);
@@ -2560,21 +2589,32 @@ export async function registerRoutes(
         }
       }
 
+      // Canonical household safety is the primary gate for every external
+      // candidate. Explicit diet query preferences remain secondary.
+      interleaved = interleaved.filter(recipe => isMealSafeForHousehold({
+        name: recipe.name,
+        ingredients: recipe.ingredients,
+        category: recipe.category,
+        cuisine: recipe.cuisine,
+      }, householdSafety).safe);
+
       if (effectiveDietPattern || effectiveDietRestrictions.length > 0) {
         const ctx = { dietPattern: effectiveDietPattern, dietRestrictions: effectiveDietRestrictions };
 
         const scored = interleaved.map(recipe => {
-          const text = [
-            recipe.name,
-            recipe.category || '',
-            recipe.cuisine || '',
-            ...(recipe.ingredients || []),
-          ].join(' ').toLowerCase();
+          // Fields, not a joined blob (SURF1B4) — the canonical library's plant-based
+          // markers must stay scoped to the item that carries them.
+          const fields = {
+            name: recipe.name,
+            category: recipe.category,
+            cuisine: recipe.cuisine,
+            ingredients: recipe.ingredients,
+          };
 
           return {
             recipe,
-            excluded: shouldExcludeRecipe(text, ctx),
-            score: scoreRecipeForDiet(text, effectiveDietPattern),
+            excluded: shouldExcludeRecipe(fields, ctx),
+            score: scoreRecipeForDiet(fields, effectiveDietPattern),
           };
         });
 
@@ -2643,7 +2683,17 @@ export async function registerRoutes(
           urlOrQuery: url,
           reason: "source_disabled",
         });
-        return res.status(403).json({ message: "This recipe source is currently disabled by the administrator." });
+        // 2026-12-01 (P2 truthful-copy follow-up, live-caught) — every domain
+        // getSourceKeyForUrl maps is one of the four scraped sources with no
+        // lawful licensing lane yet (recipe-source-gate.ts's ALL_SOURCES,
+        // FS2/FS3), not a preference an admin could just flip on. The old
+        // wording ("disabled by the administrator") implied the opposite —
+        // that this was a settings toggle, not a structural limitation — and
+        // gave no path forward. This names the real fallback instead, which
+        // the paste-text extraction fix (2f0b1dc5) now actually completes.
+        return res.status(403).json({
+          message: "THA can't read this site automatically yet. Paste the recipe text instead and we'll extract it for you.",
+        });
       }
 
       const browserHeaders: Record<string, string> = {
@@ -3067,14 +3117,20 @@ Rules:
 - No markdown, no explanation, no extra keys. Just the JSON object.`;
 
       irtLog('sending openai request');
+      // 2026-12-01 (live-caught, P2 import fallback) — gpt-6-luna rejects
+      // `max_tokens` and any temperature other than 1 (JUDGE_LIVE6, see
+      // llm-provider.ts's OpenAIProvider.complete). This call used the legacy
+      // params for BOTH, so every single request here threw a 400 and silently
+      // fell through to the much weaker heuristic parser below — the AI path
+      // for text recipe extraction had never actually run.
       const completion = await client.chat.completions.create({
-        model: 'gpt-4o-mini',
+        model: 'gpt-6-luna',
         messages: [
           { role: 'system', content: systemPrompt },
           { role: 'user', content: text },
         ],
-        temperature: 0,
-        max_tokens: 1500,
+        temperature: 1,
+        max_completion_tokens: 1500,
         response_format: { type: 'json_object' },
       });
       irtLog('openai request succeeded');
@@ -3314,14 +3370,16 @@ Return ONLY a valid JSON array, no markdown, no explanation, no extra fields.
 Example input: ["cheeky chicken breast","some greek yoghurt","a bit of olive oil"]
 Example output: [{"productName":"Chicken breast","quantity":null,"unit":null},{"productName":"Greek yoghurt","quantity":null,"unit":null},{"productName":"Olive oil","quantity":null,"unit":null}]`;
 
+        // 2026-12-01 — same gpt-6-luna param bug as import-recipe-from-text
+        // above (rejects max_tokens and any temperature other than 1).
         const response = await client.chat.completions.create({
-          model: 'gpt-4o-mini',
+          model: 'gpt-6-luna',
           messages: [
             { role: 'system', content: systemPrompt },
             { role: 'user', content: JSON.stringify(ambiguousLines) },
           ],
-          temperature: 0,
-          max_tokens: 800,
+          temperature: 1,
+          max_completion_tokens: 800,
         });
 
         const raw = response.choices[0]?.message?.content?.trim() ?? '';
@@ -3377,7 +3435,27 @@ Example output: [{"productName":"Chicken breast","quantity":null,"unit":null},{"
     if (!req.isAuthenticated()) return res.sendStatus(401);
 
     try {
+      const householdSafety = await resolveHouseholdSafetyContext(req.user!.id);
+      if (householdSafety.status === "unavailable") {
+        return res.status(503).json({
+          code: "HOUSEHOLD_SAFETY_UNAVAILABLE",
+          message: "Recipe preview is temporarily unavailable until household safety can be confirmed.",
+        });
+      }
       const { url } = z.object({ url: z.string().url() }).parse(req.body);
+
+      const sendSafePreview = (ingredients: string[], instructions: string[], error?: string) => {
+        if (ingredients.length > 0 || instructions.length > 0) {
+          const verdict = isMealSafeForHousehold({ name: url, ingredients }, householdSafety);
+          if (!verdict.safe) {
+            return res.status(422).json({
+              code: "RECIPE_UNSAFE_FOR_HOUSEHOLD",
+              message: "This recipe preview was withheld because it conflicts with household dietary safety.",
+            });
+          }
+        }
+        return res.json({ ingredients, instructions, ...(error ? { error } : {}) });
+      };
 
       const browserHeaders: Record<string, string> = {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
@@ -3422,7 +3500,7 @@ Example output: [{"productName":"Chicken breast","quantity":null,"unit":null},{"
 
       if (!html) {
         console.error(`[preview-recipe] all fetch methods failed for ${url} — returning empty result`);
-        return res.json({ ingredients: [], instructions: [], error: 'Could not access this recipe page' });
+        return sendSafePreview([], [], 'Could not access this recipe page');
       }
 
       const $ = cheerio.load(html);
@@ -3431,7 +3509,7 @@ Example output: [{"productName":"Chicken breast","quantity":null,"unit":null},{"
       if (jsonLdRecipe && jsonLdRecipe.recipeIngredient && jsonLdRecipe.recipeIngredient.length > 0) {
         const ingredients = jsonLdRecipe.recipeIngredient.map(i => i.replace(/<[^>]+>/g, '').trim()).filter(Boolean);
         const instructions = extractJsonLdInstructions(jsonLdRecipe.recipeInstructions);
-        return res.json({ ingredients, instructions: instructions.length > 0 ? instructions : [] });
+        return sendSafePreview(ingredients, instructions.length > 0 ? instructions : []);
       }
 
       const ingredients: string[] = [];
@@ -3483,7 +3561,7 @@ Example output: [{"productName":"Chicken breast","quantity":null,"unit":null},{"
 
       const cleanedInstructions = instructions.map(text => text.replace(/^step\s*\d+\s*/i, '').trim()).filter(text => text.length >= 5);
 
-      res.json({ ingredients, instructions: cleanedInstructions });
+      return sendSafePreview(ingredients, cleanedInstructions);
     } catch (err) {
       console.error('Preview recipe error:', err);
       res.json({ ingredients: [], instructions: [], error: 'Failed to fetch recipe details' });
@@ -3505,11 +3583,11 @@ Example output: [{"productName":"Chicken breast","quantity":null,"unit":null},{"
         : `${q} organic natural`;
 
       const altFields = 'code,product_name,product_name_en,brands,image_front_url,image_url,ingredients_text,ingredients_text_en,nutriments,nova_group,nutriscore_grade,countries_tags,categories_tags';
-      const altHeaders = { timeout: 15000, headers: { 'User-Agent': 'SmartMealPlanner/1.0 (contact: smartmealplanner@replit.app)' } };
+      const altHeaders = { timeout: 15000, headers: { 'User-Agent': 'TheHealthyApples/1.0 (+https://thehealthyapples.com; support@thehealthyapples.com)' } };
 
       const [ukAltRes, globalAltRes] = await Promise.allSettled([
-        axios.get(`https://world.openfoodfacts.net/cgi/search.pl?search_terms=${encodeURIComponent(searchTerms)}&json=1&page_size=12&fields=${altFields}&tagtype_0=countries&tag_contains_0=contains&tag_0=united-kingdom`, altHeaders),
-        axios.get(`https://world.openfoodfacts.net/cgi/search.pl?search_terms=${encodeURIComponent(searchTerms)}&json=1&page_size=12&fields=${altFields}`, altHeaders),
+        axios.get(`https://world.openfoodfacts.org/cgi/search.pl?search_terms=${encodeURIComponent(searchTerms)}&json=1&page_size=12&fields=${altFields}&tagtype_0=countries&tag_contains_0=contains&tag_0=united-kingdom`, altHeaders),
+        axios.get(`https://world.openfoodfacts.org/cgi/search.pl?search_terms=${encodeURIComponent(searchTerms)}&json=1&page_size=12&fields=${altFields}`, altHeaders),
       ]);
 
       const ukAltProducts: any[] = ukAltRes.status === 'fulfilled' ? (ukAltRes.value.data.products || []) : [];
@@ -3683,8 +3761,8 @@ Example output: [{"productName":"Chicken breast","quantity":null,"unit":null},{"
             try {
               const cleanIngredient = cleanIngredientForLookup(ingredient);
               const response = await axios.get(
-                `https://world.openfoodfacts.net/cgi/search.pl?search_terms=${encodeURIComponent(cleanIngredient)}&json=1&page_size=3`,
-                { timeout: 8000, headers: { 'User-Agent': 'SmartMealPlanner/1.0' } }
+                `https://world.openfoodfacts.org/cgi/search.pl?search_terms=${encodeURIComponent(cleanIngredient)}&json=1&page_size=3`,
+                { timeout: 8000, headers: { 'User-Agent': 'TheHealthyApples/1.0 (+https://thehealthyapples.com; support@thehealthyapples.com)' } }
               );
 
               const products = response.data.products || [];
@@ -3906,6 +3984,29 @@ Example output: [{"productName":"Chicken breast","quantity":null,"unit":null},{"
         }
       }
 
+      // ── Purchase-intent inference (Domain 15 owns quantity) ─────────────────
+      // A Living Home add communicates INTENT ("I need to buy this"), never a
+      // literal quantity. When the caller signals purchaseIntent and gave no
+      // quantity, the Shopping domain infers the most likely purchase: household
+      // history → common retail packaging → sensible default. The caller (the
+      // Living Home) never owns quantity; this keeps ownership where it belongs.
+      if (req.body?.purchaseIntent === true && !insertPayload.quantityValue) {
+        const { inferPurchaseIntent } = await import("./lib/shopping-purchase-intent");
+        let history: { quantityValue: number; unit: string } | null = null;
+        try {
+          const current = await storage.getShoppingListItems(req.user!.id);
+          const prior = current.find(i =>
+            i.normalizedName === resolved.normalizedName &&
+            i.quantityValue != null && i.unit && i.unit !== "unit");
+          if (prior && prior.quantityValue != null && prior.unit) {
+            history = { quantityValue: prior.quantityValue, unit: prior.unit };
+          }
+        } catch { /* history is best-effort; retail packaging / default still apply */ }
+        const inferred = inferPurchaseIntent(resolved.productName, resolved.normalizedName, resolved.category, history);
+        insertPayload.quantityValue = inferred.quantityValue;
+        insertPayload.unit = inferred.unit;
+      }
+
       if (input.quantityValue && input.unit) {
         const grams = convertToGrams(input.quantityValue, input.unit);
         if (grams !== null) insertPayload.quantityInGrams = grams;
@@ -3925,7 +4026,13 @@ Example output: [{"productName":"Chicken breast","quantity":null,"unit":null},{"
           ? "quick_list"
           : "manual";
       }
-      const item = await storage.addShoppingListItem(
+      // FNDFIX3 (2026-11-03) — this was the plain, non-merging insert, so every
+      // Quick Add submission landed as permanent new rows with zero awareness
+      // of what the list already held (only the Planner's meal-ingredient path
+      // called the consolidating variant). addOrConsolidateShoppingListItem
+      // already does the correct (householdId, normalizedName, unit) match —
+      // reused here rather than inventing a second matching path.
+      const item = await storage.addOrConsolidateShoppingListItem(
         req.user!.id,
         insertPayload as typeof input,
       );
@@ -4250,7 +4357,7 @@ Example output: [{"productName":"Chicken breast","quantity":null,"unit":null},{"
 
       const allAdditives = await storage.getAllAdditives();
       const OFF_FIELDS = 'code,product_name,brands,ingredients_text,ingredients_text_en,nutriments,nova_group';
-      const OFF_HEADERS = { timeout: 10000, headers: { 'User-Agent': 'SmartMealPlanner/1.0 (contact: smartmealplanner@replit.app)' } };
+      const OFF_HEADERS = { timeout: 10000, headers: { 'User-Agent': 'TheHealthyApples/1.0 (+https://thehealthyapples.com; support@thehealthyapples.com)' } };
       const updated: { id: number; thaRating: number }[] = [];
       const skipped: string[] = [];
 
@@ -4277,7 +4384,7 @@ Example output: [{"productName":"Chicken breast","quantity":null,"unit":null},{"
               return;
             }
 
-            const url = `https://world.openfoodfacts.net/cgi/search.pl?search_terms=${encodeURIComponent(cleanName)}&json=1&page_size=5&fields=${OFF_FIELDS}&tagtype_0=countries&tag_contains_0=contains&tag_0=united-kingdom`;
+            const url = `https://world.openfoodfacts.org/cgi/search.pl?search_terms=${encodeURIComponent(cleanName)}&json=1&page_size=5&fields=${OFF_FIELDS}&tagtype_0=countries&tag_contains_0=contains&tag_0=united-kingdom`;
             const response = await axios.get(url, OFF_HEADERS);
             const products = response.data?.products || [];
             if (products.length === 0) {
@@ -4328,7 +4435,7 @@ Example output: [{"productName":"Chicken breast","quantity":null,"unit":null},{"
   app.post(api.shoppingList.generateFromMeals.path, async (req, res) => {
     if (!req.isAuthenticated()) return res.sendStatus(401);
     try {
-      type MealSelection = { mealId: number; count: number; eaterIds?: number[]; guestEaters?: { id: string; displayName: string; dietTypes: string[]; hardRestrictions: string[] }[] };
+      type MealSelection = { mealId: number; count: number; servingsNeeded?: number; freezerEligibleServings?: number; eaterIds?: number[]; guestEaters?: { id: string; displayName: string; dietTypes: string[]; hardRestrictions: string[] }[] };
       let mealSelections: MealSelection[];
 
       if (req.body.mealIds) {
@@ -4354,7 +4461,7 @@ Example output: [{"productName":"Chicken breast","quantity":null,"unit":null},{"
       }
 
       const allIngredients: string[] = [];
-      const mealMap: { meal: { id: number; name: string }; count: number; ingredients: string[] }[] = [];
+      const mealMap: { meal: { id: number; name: string }; count: number; ingredients: string[]; uncertainIngredients: string[] }[] = [];
       const freezerDeductions: { mealId: number; mealName: string; portionsRequested: number; portionsDeducted: number }[] = [];
 
       const readyMealItems: { mealId: number; name: string; count: number }[] = [];
@@ -4362,16 +4469,18 @@ Example output: [{"productName":"Chicken breast","quantity":null,"unit":null},{"
       for (const sel of mealSelections) {
         const meal = await storage.getMeal(sel.mealId);
         if (meal && (meal.userId === req.user!.id || meal.isSystemMeal)) {
-          let count = sel.count;
+          const recipeServings = Math.max(1, meal.servings);
           const frozenPortions = frozenPortionsByMeal.get(meal.id) || 0;
-          if (frozenPortions > 0) {
-            const deducted = Math.min(frozenPortions, sel.count);
-            freezerDeductions.push({ mealId: meal.id, mealName: meal.name, portionsRequested: sel.count, portionsDeducted: deducted });
-            count = Math.max(0, count - frozenPortions);
+          const servingPlan = planServings(recipeServings, sel.count, frozenPortions, sel.servingsNeeded, sel.freezerEligibleServings);
+          if (servingPlan.deducted > 0) {
+            freezerDeductions.push({ mealId: meal.id, mealName: meal.name, portionsRequested: servingPlan.requested, portionsDeducted: servingPlan.deducted });
+            frozenPortionsByMeal.set(meal.id, servingPlan.frozenRemaining);
           }
-          if (count === 0) continue;
+          const servingsToCook = servingPlan.toCook;
+          if (servingsToCook === 0) continue;
+          const count = servingPlan.recipeMultiplier;
           if (meal.isReadyMeal) {
-            readyMealItems.push({ mealId: meal.id, name: meal.name, count });
+            readyMealItems.push({ mealId: meal.id, name: meal.name, count: Math.ceil(count) });
           } else if (meal.mealFormat === "grouped") {
             // Decode component meals and aggregate their ingredients
             let componentIngredients: string[] = [];
@@ -4394,19 +4503,13 @@ Example output: [{"productName":"Chicken breast","quantity":null,"unit":null},{"
               }
             } catch { /* fall back to meal.ingredients */ }
             const effectiveIngredients = componentIngredients.length > 0 ? componentIngredients : meal.ingredients;
-            const multipliedIngredients: string[] = [];
-            for (let i = 0; i < count; i++) {
-              multipliedIngredients.push(...effectiveIngredients);
-            }
-            allIngredients.push(...multipliedIngredients);
-            mealMap.push({ meal: { id: meal.id, name: meal.name }, count, ingredients: effectiveIngredients });
+            const scaledIngredients = effectiveIngredients.map(ingredient => scaleIngredient(ingredient, recipeServings, servingsToCook));
+            allIngredients.push(...scaledIngredients);
+            mealMap.push({ meal: { id: meal.id, name: meal.name }, count, ingredients: scaledIngredients, uncertainIngredients: count === 1 ? [] : effectiveIngredients.filter(ingredient => !hasScalableQuantity(ingredient)) });
           } else {
-            const multipliedIngredients: string[] = [];
-            for (let i = 0; i < count; i++) {
-              multipliedIngredients.push(...meal.ingredients);
-            }
-            allIngredients.push(...multipliedIngredients);
-            mealMap.push({ meal: { id: meal.id, name: meal.name }, count, ingredients: meal.ingredients });
+            const scaledIngredients = meal.ingredients.map(ingredient => scaleIngredient(ingredient, recipeServings, servingsToCook));
+            allIngredients.push(...scaledIngredients);
+            mealMap.push({ meal: { id: meal.id, name: meal.name }, count, ingredients: scaledIngredients, uncertainIngredients: count === 1 ? [] : meal.ingredients.filter(ingredient => !hasScalableQuantity(ingredient)) });
           }
         }
       }
@@ -4444,6 +4547,7 @@ Example output: [{"productName":"Chicken breast","quantity":null,"unit":null},{"
       const consolidated = consolidateAndNormalize(allIngredients);
       for (const c of consolidated) {
         const resolved = resolveItem2(c.displayName, { callerCategory: c.category || null });
+        const uncertainQuantity = mealMap.some(mealInfo => ingredientMatchesMeal(c.normalizedName, mealInfo.uncertainIngredients));
         const ingredient = await storage.getOrCreateNormalizedIngredient(
           resolved.productName, resolved.normalizedName, resolved.category
         );
@@ -4456,8 +4560,8 @@ Example output: [{"productName":"Chicken breast","quantity":null,"unit":null},{"
           quantity: 1,
           category: resolved.category,
           ingredientId: ingredient.id,
-          needsReview: resolved.needsReview,
-          validationNote: resolved.validationNote,
+          needsReview: resolved.needsReview || uncertainQuantity,
+          validationNote: uncertainQuantity ? [resolved.validationNote, "Quantity could not be scaled for the requested servings; check this amount."].filter(Boolean).join(" ") : resolved.validationNote,
           originalText: resolved.originalText,
           canonicalName: resolved.canonicalName,
           subcategory: resolved.subcategory,
@@ -4480,7 +4584,9 @@ Example output: [{"productName":"Chicken breast","quantity":null,"unit":null},{"
               shoppingListItemId: item.id,
               mealId: mealInfo.meal.id,
               mealName: mealInfo.meal.name,
-              quantityMultiplier: mealInfo.count,
+              // The source column is integer recipe batches; fractional batch
+              // quantities live on the shopping item, not in this provenance hint.
+              quantityMultiplier: Number.isInteger(mealInfo.count) ? mealInfo.count : 1,
               eaterIds: mealCtx?.eaterIds ?? null,
               guestEaters: (mealCtx?.guestEaters ?? null) as any,
             });
@@ -4530,76 +4636,108 @@ Example output: [{"productName":"Chicken breast","quantity":null,"unit":null},{"
       }
 
       const allStores = ['Tesco', "Sainsbury's", 'Asda', 'Morrisons', 'Aldi', 'Lidl', 'Waitrose', 'Ocado', 'Marks & Spencer'];
-      const allMatches = [];
-      for (const item of items) {
-        if (isGarbageIngredient(item.productName)) continue;
 
-        // HARD FAIL-SAFE: never look up prices for unrecognised items.
-        // Use only the stored category — do NOT run keyword detection on the
-        // product name here.  The product name may have been assigned by AI
-        // from a nonsense input (e.g. "Boorboans"→"Bourbon Biscuits"), and
-        // keyword-matching it would silently grant it a real category and
-        // trigger fake prices.  Items that reached the DB as 'uncategorised'
-        // or 'other' (or with no category) stay unmatched.
-        // Also skip any item explicitly marked for review.
+      // FNDFIX12 (2026-11-03) — this handler used to do one sequential
+      // Spoonacular HTTP call per item AND one sequential single-row INSERT
+      // per (item × store) pair, all inside one loop (findings 1c + 4a,
+      // 2026-11-03 backend perf audit). Restructured in three phases: (1)
+      // filter to eligible items, (2) run external lookups in
+      // concurrency-capped parallel batches — same pattern as
+      // enrichExternalCandidates in lib/external-meal-service.ts — (3) issue
+      // every resulting product-match row as one batched INSERT. Filtering
+      // and per-item business rules (garbage/category/needsReview gates, the
+      // matched_to_product promotion conditions) are unchanged.
+      const getSearchUrl = (productName: string, storeName: string) => {
+        const q = encodeURIComponent(productName);
+        const urls: Record<string, string> = {
+          'Tesco': `https://www.tesco.com/groceries/en-GB/search?query=${q}`,
+          "Sainsbury's": `https://www.sainsburys.co.uk/gol-ui/SearchResults/${q}`,
+          'Asda': `https://groceries.asda.com/search/${q}`,
+          'Morrisons': `https://groceries.morrisons.com/search?entry=${q}`,
+          'Aldi': `https://groceries.aldi.co.uk/en-GB/Search?keywords=${q}`,
+          'Lidl': `https://www.lidl.co.uk/q/search?q=${q}`,
+          'Waitrose': `https://www.waitrose.com/ecom/shop/search?searchTerm=${q}`,
+          'Ocado': `https://www.ocado.com/search?entry=${q}`,
+          'Marks & Spencer': `https://www.ocado.com/search?entry=${q}&dnr=y&bof=marksandspencer`,
+        };
+        return urls[storeName] || null;
+      };
+
+      // HARD FAIL-SAFE: never look up prices for unrecognised items. Use
+      // only the stored category — do NOT run keyword detection on the
+      // product name here. The product name may have been assigned by AI
+      // from a nonsense input (e.g. "Boorboans"→"Bourbon Biscuits"), and
+      // keyword-matching it would silently grant it a real category and
+      // trigger fake prices. Items that reached the DB as 'uncategorised'
+      // or 'other' (or with no category) stay unmatched. Also skip any item
+      // explicitly marked for review.
+      const eligibleItems = items.filter((item) => {
+        if (isGarbageIngredient(item.productName)) return false;
         const effectiveCategory = item.category;
-        if (!effectiveCategory || effectiveCategory === 'other' || effectiveCategory === 'uncategorised') continue;
-        if (item.needsReview === true) continue;
+        if (!effectiveCategory || effectiveCategory === 'other' || effectiveCategory === 'uncategorised') return false;
+        if (item.needsReview === true) return false;
+        return true;
+      });
 
-        if (item.matchedProductId && item.matchedPrice) {
-          const getSearchUrl = (storeName: string) => {
-            const q = encodeURIComponent(item.productName);
-            const urls: Record<string, string> = {
-              'Tesco': `https://www.tesco.com/groceries/en-GB/search?query=${q}`,
-              "Sainsbury's": `https://www.sainsburys.co.uk/gol-ui/SearchResults/${q}`,
-              'Asda': `https://groceries.asda.com/search/${q}`,
-              'Morrisons': `https://groceries.morrisons.com/search?entry=${q}`,
-              'Aldi': `https://groceries.aldi.co.uk/en-GB/Search?keywords=${q}`,
-              'Lidl': `https://www.lidl.co.uk/q/search?q=${q}`,
-              'Waitrose': `https://www.waitrose.com/ecom/shop/search?searchTerm=${q}`,
-              'Ocado': `https://www.ocado.com/search?entry=${q}`,
-              'Marks & Spencer': `https://www.ocado.com/search?entry=${q}&dnr=y&bof=marksandspencer`,
-            };
-            return urls[storeName] || null;
-          };
-          let knownStores: string[] = [];
-          try {
-            knownStores = item.availableStores ? JSON.parse(item.availableStores) : [];
-          } catch { knownStores = []; }
-          const storesToShow = knownStores.length > 0 ? knownStores.filter(s => allStores.includes(s)) : allStores;
-          let finalStores = storesToShow.length > 0 ? storesToShow : allStores;
-          // Scope to the requested store if one was specified
-          if (store) finalStores = finalStores.filter(s => s === store);
-          for (const storeName of finalStores) {
-            const match = await storage.addProductMatch({
-              shoppingListItemId: item.id,
-              supermarket: storeName,
-              productName: item.productName,
-              price: item.matchedPrice,
-              pricePerUnit: null,
-              productUrl: getSearchUrl(storeName),
-              imageUrl: item.imageUrl || null,
-              currency: 'GBP',
-              tier: 'standard',
-              productWeight: null,
-              thaRating: item.thaRating || null,
-              priceSource: 'provider',
-            });
-            allMatches.push(match);
-          }
-          continue;
+      const alreadyMatchedItems = eligibleItems.filter((item) => item.matchedProductId && item.matchedPrice);
+      const needsLookupItems = eligibleItems.filter((item) => !(item.matchedProductId && item.matchedPrice));
+
+      const pendingMatches: InsertProductMatch[] = [];
+
+      for (const item of alreadyMatchedItems) {
+        let knownStores: string[] = [];
+        try {
+          knownStores = item.availableStores ? JSON.parse(item.availableStores) : [];
+        } catch { knownStores = []; }
+        const storesToShow = knownStores.length > 0 ? knownStores.filter(s => allStores.includes(s)) : allStores;
+        let finalStores = storesToShow.length > 0 ? storesToShow : allStores;
+        // Scope to the requested store if one was specified
+        if (store) finalStores = finalStores.filter(s => s === store);
+        for (const storeName of finalStores) {
+          pendingMatches.push({
+            shoppingListItemId: item.id,
+            supermarket: storeName,
+            productName: item.productName,
+            price: item.matchedPrice,
+            pricePerUnit: null,
+            productUrl: getSearchUrl(item.productName, storeName),
+            imageUrl: item.imageUrl || null,
+            currency: 'GBP',
+            tier: 'standard',
+            productWeight: null,
+            thaRating: item.thaRating || null,
+            priceSource: 'provider',
+          });
         }
+      }
 
-        const prices = await lookupPricesForIngredient(
-          item.productName,
-          effectiveCategory,
-          item.quantityValue || 1,
-          item.unit || 'unit',
-          store ? [store] : undefined
-        );
+      const LOOKUP_CONCURRENCY = 5;
+      const priceResultsByItemId = new Map<number, Awaited<ReturnType<typeof lookupPricesForIngredient>>>();
+      for (let i = 0; i < needsLookupItems.length; i += LOOKUP_CONCURRENCY) {
+        const batch = needsLookupItems.slice(i, i + LOOKUP_CONCURRENCY);
+        const results = await Promise.all(batch.map((item) =>
+          lookupPricesForIngredient(
+            item.productName,
+            item.category as string,
+            item.quantityValue || 1,
+            item.unit || 'unit',
+            store ? [store] : undefined
+          )
+        ));
+        batch.forEach((item, idx) => priceResultsByItemId.set(item.id, results[idx]));
+      }
 
+      // ── Promote to matched_to_product ──────────────────────────────────
+      // Only promote when ALL four conditions are true:
+      // 1. Item is already confidently resolved (not raw / needs_review)
+      // 2. Category is valid and not unresolved (already checked above)
+      // 3. At least one match from a genuine lookup has a real price
+      // 4. Price came from lookupPricesForIngredient, not legacy fallback data
+      const promotions: number[] = [];
+      for (const item of needsLookupItems) {
+        const prices = priceResultsByItemId.get(item.id) ?? [];
         for (const p of prices) {
-          const match = await storage.addProductMatch({
+          pendingMatches.push({
             shoppingListItemId: item.id,
             supermarket: p.supermarket,
             productName: p.productName,
@@ -4612,22 +4750,20 @@ Example output: [{"productName":"Chicken breast","quantity":null,"unit":null},{"
             productWeight: p.productWeight || null,
             priceSource: p.priceSource,
           });
-          allMatches.push(match);
         }
 
-        // ── Promote to matched_to_product ──────────────────────────────────
-        // Only promote when ALL four conditions are true:
-        // 1. Item is already confidently resolved (not raw / needs_review)
-        // 2. Category is valid and not unresolved (already checked above)
-        // 3. At least one match from a genuine lookup has a real price
-        // 4. Price came from lookupPricesForIngredient, not legacy fallback data
         const genuinePriceMatches = prices.filter(p => p.price !== null && p.price !== undefined);
         if (
           genuinePriceMatches.length > 0 &&
           (item as any).resolutionState === 'resolved'
         ) {
-          await storage.updateShoppingListItem(item.id, { resolutionState: 'matched_to_product' });
+          promotions.push(item.id);
         }
+      }
+
+      const allMatches = await storage.addProductMatches(pendingMatches);
+      if (promotions.length > 0) {
+        await Promise.all(promotions.map((id) => storage.updateShoppingListItem(id, { resolutionState: 'matched_to_product' })));
       }
 
       res.json({ matches: allMatches });
@@ -4824,6 +4960,10 @@ Example output: [{"productName":"Chicken breast","quantity":null,"unit":null},{"
         }));
       }
 
+      // CONV1 P4 (OWN-1): the requester's declared diet, from the eater row — the
+      // canonical owner — not the retired users.diet* columns.
+      const requesterDiet = await storage.getPersonDiet(req.user!.id);
+
       const settings: SmartSuggestSettings = {
         mealsPerDay: body.mealsPerDay ? Number(body.mealsPerDay) : 3,
         includeLeftovers: body.includeLeftovers === true,
@@ -4837,10 +4977,16 @@ Example output: [{"productName":"Chicken breast","quantity":null,"unit":null},{"
         calorieTarget: body.calorieTarget ? Number(body.calorieTarget) : undefined,
         peopleCount: body.peopleCount ? Number(body.peopleCount) : 1,
         lockedEntries: parsedLocked,
-        // Profile dietary requirements — enforced as a hard filter by the shared
+        // The requester's declared diet(s) — enforced as a hard filter by the shared
         // dietRules engine inside the planner (same source of truth as recipe search).
-        dietPattern: req.user?.dietPattern ?? null,
-        dietRestrictions: req.user?.dietRestrictions?.filter(Boolean) ?? [],
+        // 2026-11-22 — `dietPatterns` (plural) is authoritative: a requester holding
+        // BOTH Vegetarian and Keto needs every suggested meal to satisfy both, not
+        // just whichever pattern happened to be first. `dietPattern` (singular) is
+        // still sent too — the shared service derives `dietPatterns` from it when a
+        // caller sends only that, so this is additive, not a breaking change.
+        dietPattern: requesterDiet.dietPattern,
+        dietPatterns: requesterDiet.dietPatterns,
+        dietRestrictions: requesterDiet.hardRestrictions.filter(Boolean),
         // Tier-4 meal shell recovery — the matcher needs the generating user to
         // resolve the household; weekId (when supplied) applies weekly eater
         // diet overrides.
@@ -4913,14 +5059,43 @@ Example output: [{"productName":"Chicken breast","quantity":null,"unit":null},{"
         );
       });
 
+      // Household hard restrictions — the canonical resolver (SURF1B) is the source.
+      // It reads every active member's `users.diet_restrictions` as well as every
+      // eater's `hard_restrictions`, so a member's declared allergen now binds this
+      // pool even when their eater-row mirror is empty (which, for 10 of the 21
+      // restricted households, it is). Before SURF1B this loop saw only the mirror.
+      //
+      // FAIL CLOSED: an unresolved safety context refuses to generate a plan rather
+      // than generating one filtered by an empty restriction set.
+      const householdSafety = await resolveHouseholdSafetyContext(req.user!.id);
+      if (householdSafety.status === "unavailable") {
+        console.error('[SmartSuggest] Household safety context unresolved — refusing to generate a plan');
+        return res.status(503).json({
+          message: safetyUnavailableNote({
+            subject: "meal suggestions",
+            consequence: "we're not going to guess",
+            retryable: true,
+          }),
+          code: "HOUSEHOLD_SAFETY_UNAVAILABLE",
+        });
+      }
+
       // Load household eaters and merge their hard restrictions into the candidate pool filter.
       // Hard restrictions (severe allergies / intolerances) are always applied regardless of diet.
       // Eater diet types influence scoring via the merged prefs object.
-      const hardRestrictedSet = new Set<string>(
-        (prefs?.excludedIngredients ?? []).map(e => e.toLowerCase())
-      );
-      let mergedExcludedIngredients: string[] = prefs?.excludedIngredients ?? [];
+      const hardRestrictedSet = new Set<string>([
+        ...(prefs?.excludedIngredients ?? []).map(e => e.toLowerCase()),
+        ...householdSafety.hardRestrictions.map(r => r.toLowerCase()),
+      ]);
+      // Seeded from the household-wide set, not from user prefs alone — a household
+      // with no eater rows at all must still carry its members' profile restrictions.
+      let mergedExcludedIngredients: string[] = Array.from(hardRestrictedSet);
       let mergedDietTypes: string[] = prefs?.dietTypes ?? [];
+
+      // The Profile diet filter also runs household-wide on restrictions: another
+      // member's Gluten-Free binds the shared plan exactly as the requester's does.
+      // The requester's diet PATTERN stays their own (see household-dietary-safety.ts).
+      settings.dietRestrictions = householdSafety.hardRestrictions;
       // Collects Vegetarian/Vegan strict diets from household eaters for hard enforcement.
       // Populated inside the eater loop; deduplicated against the request-user's dietPattern after.
       const householdEaterStrictDiets = new Set<string>();
@@ -4935,26 +5110,9 @@ Example output: [{"productName":"Chicken breast","quantity":null,"unit":null},{"
               hardRestrictedSet.add(restriction.toLowerCase());
             }
 
-            // Determine diet types for this eater.
-            // Child eaters: use stored defaultDietTypes directly.
-            // Adult eaters (userId != null): defaultDietTypes is always [] in the DB
-            // by design — the authoritative source is the user's profile. Derive using
-            // the same approach as household-meal-matcher.ts: user_preferences.dietTypes
-            // first, fall back to users.dietPattern via DIET_PATTERN_TO_DIET_TYPE.
-            let eaterDietTypes: string[] = eater.defaultDietTypes ?? [];
-            if (eater.userId != null) {
-              const [memberPrefs, memberUser] = await Promise.all([
-                storage.getUserPreferences(eater.userId),
-                storage.getUser(eater.userId),
-              ]);
-              const prefDietTypes = memberPrefs?.dietTypes ?? [];
-              if (prefDietTypes.length > 0) {
-                eaterDietTypes = prefDietTypes;
-              } else if (memberUser?.dietPattern) {
-                const mapped = DIET_PATTERN_TO_DIET_TYPE[memberUser.dietPattern];
-                eaterDietTypes = mapped ? [mapped] : [memberUser.dietPattern];
-              }
-            }
+            // CONV1 P4 (READ-1): the adult profile-derivation is deleted. The eater
+            // row stores every member's diet types — it is the canonical owner.
+            const eaterDietTypes: string[] = eater.defaultDietTypes ?? [];
 
             // Union eater diet types into the merged set for scoring influence
             for (const diet of eaterDietTypes) {
@@ -4979,8 +5137,11 @@ Example output: [{"productName":"Chicken breast","quantity":null,"unit":null},{"
             console.debug(`[SmartSuggest] Hard restrictions: [${mergedExcludedIngredients.join(', ')}]`);
           }
         }
-      } catch {
-        // Non-fatal: if household lookup fails, use user prefs only
+      } catch (err) {
+        // Non-fatal for DIET TYPES (scoring influence only). The hard restrictions
+        // that gate the pool were already resolved above by the canonical resolver,
+        // which fails closed — so a failure here can soften scoring, never safety.
+        console.warn('[SmartSuggest] Eater diet-type enrichment failed — scoring only, hard restrictions unaffected', err);
       }
 
       // Build merged prefs: user prefs enriched with household eater constraints.
@@ -4993,14 +5154,20 @@ Example output: [{"productName":"Chicken breast","quantity":null,"unit":null},{"
       settings.hardExcludedIngredients = mergedExcludedIngredients;
 
       // Household strict diet enforcement — remove any diet already covered by the
-      // request user's own dietPattern (isDietExcluded already handles those), then
+      // request user's own dietPattern(s) (isDietExcluded already handles those), then
       // pass the remainder to the generator so it applies them as additional hard gates.
       // Vegan subsumes Vegetarian, so a Vegan request-user removes both from the set.
-      const userDietNorm = (settings.dietPattern ?? "").toLowerCase();
-      if (userDietNorm === "vegan") {
+      // 2026-11-22 — scans EVERY pattern the requester holds, not just the first
+      // (singular `dietPattern`): a requester who is Vegetarian AND Keto must still
+      // dedupe the Vegetarian household-strict-diet gate, even though "Vegetarian"
+      // is not necessarily the first entry in their pattern list.
+      const userDietNorms = new Set(
+        (settings.dietPatterns ?? (settings.dietPattern ? [settings.dietPattern] : [])).map((p) => p.toLowerCase()),
+      );
+      if (userDietNorms.has("vegan")) {
         householdEaterStrictDiets.delete("Vegan");
         householdEaterStrictDiets.delete("Vegetarian");
-      } else if (userDietNorm === "vegetarian") {
+      } else if (userDietNorms.has("vegetarian")) {
         householdEaterStrictDiets.delete("Vegetarian");
       }
       if (householdEaterStrictDiets.size > 0) {
@@ -5092,7 +5259,21 @@ Example output: [{"productName":"Chicken breast","quantity":null,"unit":null},{"
         );
         if (!result.compliant) {
           console.log(`[SmartApply] skipped non-compliant candidate "${externalCandidate.name}" (${result.reason})`);
-          return res.json({ skipped: true, reason: result.reason });
+          // PLAN2 — never present a withhold as a failure (PROD6). `reason` is
+          // MACHINE-readable by contract (`planner-compliance.ts:53` — "diet:Vegan",
+          // "household-hard-restriction"), so it is kept for callers that reason about
+          // it and a HUMAN note is composed here, beside it.
+          //
+          // The note is written on the SERVER because the client authors no prose about
+          // household data — the same seam `withheldNote` already uses for pairings and
+          // for ingredient suggestions. It deliberately does NOT name the restriction or
+          // the member who holds it: a toast is a broadcast surface, and whose allergy
+          // this is is not something to announce there.
+          return res.json({
+            skipped: true,
+            reason: result.reason,
+            withheldNote: withheldClause(1),
+          });
         }
       }
 
@@ -5254,24 +5435,23 @@ Example output: [{"productName":"Chicken breast","quantity":null,"unit":null},{"
     }
   });
 
-  app.get("/api/meals/recommended", async (req, res) => {
-    if (!req.isAuthenticated()) return res.sendStatus(401);
-    try {
-      const [meals, prefs] = await Promise.all([
-        storage.getMeals(req.user!.id),
-        storage.getUserPreferences(req.user!.id),
-      ]);
-      if (!prefs) {
-        res.json(meals.map(m => ({ meal: m, result: { compatible: true, score: 100, warnings: [], dietMatch: true, goalMatch: true } })));
-        return;
-      }
-      const ranked = rankMealsByPreferences(meals, prefs);
-      res.json(ranked);
-    } catch (err) {
-      console.error("Error getting recommendations:", err);
-      res.status(500).json({ message: "Failed to get recommendations" });
-    }
-  });
+  // NUTPLAN2 — GET /api/meals/recommended is RETIRED (Principle 8).
+  //
+  // It recommended meals to a household and reached NO dietary gate of any kind.
+  // Worse than ungated: when a household had no `user_preferences` row it returned
+  // every meal stamped `compatible: true, score: 100, warnings: []` — an explicit
+  // safety claim that nothing had checked, about people with real allergies.
+  //
+  // It had ZERO consumers: the only occurrence of the path in the repository was
+  // its own registration. So it was dead but LIVE — authenticated, reachable, and
+  // one wire-up away from shipping an ungated recommender.
+  //
+  // Deleted rather than gated, because gating it would have preserved a third
+  // diet engine THA does not need: `recommendation-service.ts` (deleted with it)
+  // carried its own DIET_EXCLUDED_KEYWORDS table naming 15 keywords for
+  // "vegetarian", behind the canonical restriction library's thirteen resolved
+  // restrictions (NUTPLAN1 finding D4). Retiring the route retires that rival
+  // vocabulary with it.
 
   app.get("/api/user/preferences", async (req, res) => {
     if (!req.isAuthenticated()) return res.sendStatus(401);
@@ -5316,11 +5496,48 @@ Example output: [{"productName":"Chicken breast","quantity":null,"unit":null},{"
         const onboardingSchema = preferencesSchema.extend({
           firstName: z.string().nullable().optional(),
           dietPattern: z.string().nullable().optional(),
-          dietRestrictions: z.array(z.string()).optional(),
+          // SURF1B2: was `z.array(z.string())` — the free-text hole on the profile's
+          // authoritative restriction column.
+          dietRestrictions: hardRestrictionsSchema.optional(),
           eatingSchedule: z.string().nullable().optional(),
         });
         const parsed = onboardingSchema.parse(req.body);
         const { firstName, dietPattern, dietRestrictions, eatingSchedule, ...prefFields } = parsed;
+
+        // ── SURF1B3 — allergies are routed to their canonical owner, at the door ──
+        //
+        // Onboarding's `excludedIngredients` has exactly one upstream: the "Allergies
+        // or intolerances" screen. There is no dislikes input anywhere in the flow. So
+        // an enforceable restriction arriving in that field at THIS door is a declared
+        // allergy filed under the wrong heading — and the door corrects it rather than
+        // storing a safety fact as a preference.
+        //
+        // The check is here, and not only in the client, because the client is not the
+        // enforcement point: a browser still running the pre-SURF1B3 bundle sends its
+        // allergy chips as soft exclusions, and would otherwise keep doing so for as
+        // long as that tab stays open. The same function performs the live-data repair
+        // (`scripts/repair-onboarding-allergy-routing.ts`), so the migration and the
+        // runtime cannot disagree about what an allergy is.
+        //
+        // It applies to THIS door only. `PUT /api/user/preferences` collects genuine
+        // dislikes, and a dislike is never promoted however enforceable it happens to
+        // be: "I don't like eggs" is not "eggs will hurt me".
+        const declaredHard = dietRestrictions ?? [];
+        const routing = promoteSoftAllergies({
+          softExclusions: prefFields.excludedIngredients ?? [],
+          hardRestrictions: declaredHard,
+        });
+        if (routing.promote.length > 0) {
+          console.warn(
+            `[SURF1B3] user ${req.user!.id} submitted ${routing.promote.length} allergy value(s) ` +
+              `as soft exclusions (pre-SURF1B3 client). Routed to users.diet_restrictions: ` +
+              `${routing.promote.join(", ")}`,
+          );
+        }
+        // `promote` is already canonically disjoint from `declaredHard`, so an exact
+        // dedupe is enough to keep the stored array clean.
+        const hardRestrictions = Array.from(new Set([...declaredHard, ...routing.promote]));
+        prefFields.excludedIngredients = routing.remainingSoft;
 
         const goalsForGoalType: string[] = Array.isArray(prefFields.healthGoals) ? prefFields.healthGoals : [];
         const derivedGoalType = goalsForGoalType.includes("lose-weight") ? "lose"
@@ -5335,11 +5552,21 @@ Example output: [{"productName":"Chicken breast","quantity":null,"unit":null},{"
 
         const profileUpdate: any = {};
         if (firstName !== undefined && firstName !== null && firstName.trim()) profileUpdate.firstName = firstName.trim();
-        if (dietPattern !== undefined) profileUpdate.dietPattern = dietPattern ?? null;
-        if (dietRestrictions !== undefined) profileUpdate.dietRestrictions = dietRestrictions ?? [];
         if (eatingSchedule !== undefined) profileUpdate.eatingSchedule = eatingSchedule ?? null;
         if (Object.keys(profileUpdate).length > 0) {
           await storage.updateUserProfile(req.user!.id, profileUpdate);
+        }
+
+        // CONV1 P4 (WRITE-2) — diet declarations land on the eater row, the canonical
+        // owner. Restrictions are written when the submission carried them OR when the
+        // door routed some out of the soft list — a legacy client sends no
+        // `dietRestrictions` at all, and its allergies must still reach the owner.
+        const writeRestrictions = dietRestrictions !== undefined || routing.promote.length > 0;
+        if (dietPattern !== undefined || writeRestrictions) {
+          await storage.updatePersonDiet(req.user!.id, {
+            ...(dietPattern !== undefined ? { dietPattern: dietPattern ?? null } : {}),
+            ...(writeRestrictions ? { hardRestrictions } : {}),
+          });
         }
       }
       const user = await storage.completeOnboarding(req.user!.id);
@@ -5391,15 +5618,22 @@ Example output: [{"productName":"Chicken breast","quantity":null,"unit":null},{"
       const template = await storage.getMealTemplate(parseInt(req.params.id));
       if (!template) return res.status(404).json({ message: "Template not found" });
       const implementations = await storage.getMealsForTemplate(template.id);
-      const products = await storage.getMealTemplateProducts(template.id);
-      res.json({ ...template, implementations, products });
+      // RM3: `products` (meal_template_products) retired — the canonical meal identity
+      // is the `meals` row itself, resolved via implementations above.
+      res.json({ ...template, implementations });
     } catch (err) {
       console.error("Error fetching meal template:", err);
       res.status(500).json({ message: "Failed to fetch meal template" });
     }
   });
 
+  // TRUST1-S3: authenticated, not admin — generic meal-template (shell) creation on
+  // the live `meal_templates` catalogue. Its original household caller, the Analyser's
+  // "Link to template" flow, was retired under RM3 (it wrote the duplicate
+  // `meal_template_products` representation); the route stays authenticated so any
+  // future household-facing template authoring keeps working without an admin gate.
   app.post("/api/meal-templates", async (req, res) => {
+    if (!req.isAuthenticated()) return res.sendStatus(401);
     try {
       const data = insertMealTemplateSchema.parse(req.body);
       const template = await storage.createMealTemplate(data);
@@ -5411,7 +5645,9 @@ Example output: [{"productName":"Chicken breast","quantity":null,"unit":null},{"
     }
   });
 
-  app.patch("/api/meal-templates/:id", async (req, res) => {
+  // TRUST1-S3: meal_templates is global platform content (no userId column,
+  // shared/schema.ts:49). Mutating or destroying an existing row is an admin act.
+  app.patch("/api/meal-templates/:id", assertAdmin, async (req, res) => {
     try {
       const updateSchema = z.object({
         name: z.string().min(1).optional(),
@@ -5419,7 +5655,10 @@ Example output: [{"productName":"Chicken breast","quantity":null,"unit":null},{"
         description: z.string().nullable().optional(),
       });
       const data = updateSchema.parse(req.body);
-      const template = await storage.updateMealTemplate(parseInt(req.params.id), data);
+      // String(): adding the middleware argument widens Express's inferred `req.params` to
+      // ParamsDictionary | ParamsArray. Same idiom as every other assertAdmin route with an :id
+      // (routes.ts:7150, :7430) — the guard is what changed the overload, not the parameter.
+      const template = await storage.updateMealTemplate(parseInt(String(req.params.id), 10), data);
       if (!template) return res.status(404).json({ message: "Template not found" });
       res.json(template);
     } catch (err) {
@@ -5429,9 +5668,9 @@ Example output: [{"productName":"Chicken breast","quantity":null,"unit":null},{"
     }
   });
 
-  app.delete("/api/meal-templates/:id", async (req, res) => {
+  app.delete("/api/meal-templates/:id", assertAdmin, async (req, res) => {
     try {
-      await storage.deleteMealTemplate(parseInt(req.params.id));
+      await storage.deleteMealTemplate(parseInt(String(req.params.id), 10));
       res.sendStatus(204);
     } catch (err) {
       console.error("Error deleting meal template:", err);
@@ -5439,66 +5678,38 @@ Example output: [{"productName":"Chicken breast","quantity":null,"unit":null},{"
     }
   });
 
-  app.get("/api/meal-templates/:id/products", async (req, res) => {
-    try {
-      const products = await storage.getMealTemplateProducts(parseInt(req.params.id));
-      res.json(products);
-    } catch (err) {
-      console.error("Error fetching template products:", err);
-      res.status(500).json({ message: "Failed to fetch template products" });
-    }
-  });
+  // RM3 (2026-07-15): the meal_template_products routes —
+  //   GET    /api/meal-templates/:id/products
+  //   POST   /api/meal-templates/:id/products
+  //   DELETE /api/meal-template-products/:id
+  //   POST   /api/meal-templates/:id/resolve   (meal-resolution-service, now deleted)
+  // were retired here. They were the read/write/scoring surface of the duplicate
+  // ready-meal product representation, which had no live consumer (RM1 §3.3, §8).
+  // Ready meals converge onto the canonical `meals` identity; the Analyser→Planner
+  // journey (RM2A) uses resolve-or-create by barcode over `meals`, not these routes.
 
-  app.post("/api/meal-templates/:id/products", async (req, res) => {
-    try {
-      const data = insertMealTemplateProductSchema.parse({ ...req.body, mealTemplateId: parseInt(req.params.id) });
-      const product = await storage.addMealTemplateProduct(data);
-      res.status(201).json(product);
-    } catch (err) {
-      if (err instanceof z.ZodError) return res.status(400).json({ message: "Invalid data", errors: err.errors });
-      console.error("Error adding template product:", err);
-      res.status(500).json({ message: "Failed to add template product" });
-    }
-  });
-
-  app.delete("/api/meal-template-products/:id", async (req, res) => {
-    try {
-      await storage.removeMealTemplateProduct(parseInt(req.params.id));
-      res.sendStatus(204);
-    } catch (err) {
-      console.error("Error removing template product:", err);
-      res.status(500).json({ message: "Failed to remove template product" });
-    }
-  });
-
-  app.post("/api/meal-templates/:id/resolve", async (req, res) => {
-    try {
-      const resolveSchema = z.object({
-        sourceType: z.enum(['scratch', 'ready_meal', 'hybrid']).optional(),
-      });
-      const body = resolveSchema.parse(req.body);
-      const { resolveTemplate } = await import("./meal-resolution-service");
-      const userId = req.isAuthenticated() ? req.user!.id : undefined;
-      const resolved = await resolveTemplate(parseInt(req.params.id), userId, body.sourceType);
-      if (!resolved) return res.status(404).json({ message: "Template not found" });
-      res.json(resolved);
-    } catch (err) {
-      if (err instanceof z.ZodError) return res.status(400).json({ message: "Invalid data", errors: err.errors });
-      console.error("Error resolving template:", err);
-      res.status(500).json({ message: "Failed to resolve template" });
-    }
-  });
-
+  // TRUST1-S3A: `meals` is user-owned (shared/schema.ts:98, userId NOT NULL), and this route
+  // took a meal by sequential integer id with no session and no ownership check — so any
+  // anonymous caller could mutate any household's meal by counting upwards. The guard is the
+  // codebase's canonical ownership idiom, unchanged from its three sibling meal routes
+  // (routes.ts:1251, :9983, :10420): authenticate, then require ownership.
+  //
+  // The non-owner case returns 404, NOT 403 — deliberately, and this is the whole
+  // anti-enumeration property. A 403 would confirm the row exists, turning the guard into an
+  // oracle that still leaks which meal ids are real. "Not yours" and "not there" must be
+  // indistinguishable from outside.
   app.post("/api/meals/:id/link-template", async (req, res) => {
+    if (!req.isAuthenticated()) return res.sendStatus(401);
     try {
       const linkSchema = z.object({
         templateId: z.number().int().positive().optional(),
         sourceType: z.enum(['scratch', 'ready_meal', 'hybrid']).optional(),
       });
       const body = linkSchema.parse(req.body);
-      const mealId = parseInt(req.params.id);
+      const mealId = Number(req.params.id);
+      if (!Number.isInteger(mealId)) return res.status(400).json({ message: "Invalid meal ID" });
       const meal = await storage.getMeal(mealId);
-      if (!meal) return res.status(404).json({ message: "Meal not found" });
+      if (!meal || meal.userId !== req.user!.id) return res.status(404).json({ message: "Meal not found" });
 
       let templateId = body.templateId;
       if (!templateId) {
@@ -5536,12 +5747,73 @@ Example output: [{"productName":"Chicken breast","quantity":null,"unit":null},{"
       const body = bodySchema.parse(req.body);
       const mealId = parseInt(req.params.id);
       const meal = await storage.getMeal(mealId);
-      if (!meal) return res.status(404).json({ message: "Meal not found" });
+      // TRUST1-S3A ownership idiom, matching this route's three siblings (:1251, :9983,
+      // :10420) and its immediate neighbour link-template above. 404 not 403 — "not
+      // yours" and "not there" must be indistinguishable from outside.
+      if (!meal || meal.userId !== req.user!.id) return res.status(404).json({ message: "Meal not found" });
+
+      // PROD6 — this route was restriction-blind by construction.
+      //
+      // Exclusions arrived as `req.body.memberExclusions`, i.e. the CLIENT decided what
+      // the household must avoid — and the live client (meal-detail-page.tsx) sends only
+      // `{ goal }`, so in practice the list was empty on every real call. Meanwhile the
+      // swap tables in recipe-swap-engine.ts propose smoked tofu (soy), soy sauce (soy +
+      // gluten) and almond flour (tree nut) with no reference to any restriction.
+      //
+      // The household is now resolved SERVER-SIDE from the canonical owner. The client's
+      // `memberExclusions` is still honoured, but only ADDITIVELY — it can narrow what is
+      // offered, never widen it. A safety input that the caller can set is not a safety
+      // input; it is a suggestion, and it is treated as one.
+      const swapSafetyCtx = await resolveHouseholdSafetyContext(req.user!.id);
+      if (swapSafetyCtx.status === "unavailable") {
+        return res.status(503).json({
+          message: safetyUnavailableNote({
+            subject: "these swaps",
+            consequence: "we haven't suggested any",
+          }),
+          code: "HOUSEHOLD_SAFETY_UNAVAILABLE",
+        });
+      }
+      const swapRestrictions = swapSafetyCtx.hardRestrictions;
+
       const result = await applyRecipeSwaps(
         { name: meal.name, ingredients: meal.ingredients },
         body.goal,
-        { memberExclusions: body.memberExclusions }
+        {
+          // Server-resolved restrictions are unioned in, so the engine can no longer
+          // propose a replacement the household cannot eat.
+          hardRestrictions: swapRestrictions,
+          memberExclusions: [...(body.memberExclusions ?? []), ...swapRestrictions],
+        }
       );
+
+      // Belt and braces: whatever survived the engine's own filter is re-checked
+      // through the canonical gate before it is shown, so the engine's rule tables can
+      // never be the last word on safety.
+      const swapVerdict = validateAdaptationSafety(
+        { ingredients: result.changedIngredients.map((c) => c.replacement) },
+        swapRestrictions,
+      );
+      if (!swapVerdict.safe) {
+        console.error(
+          `[ADAPT_SAFETY] recipe-swap produced unsafe replacement(s) for meal ${mealId} —`,
+          swapVerdict.violations.map((v) => `"${v.value}" → [${v.restrictionIds.join(", ") || "custom-restriction"}]`),
+        );
+        const unsafe = new Set(swapVerdict.violations.map((v) => v.value));
+        const safeChanges = result.changedIngredients.filter((c) => !unsafe.has(c.replacement));
+        return res.json({
+          ...result,
+          changedIngredients: safeChanges,
+          basketChanges: safeChanges.map((c) => `Replace "${c.original}" with "${c.replacement}"`),
+          explanation:
+            safeChanges.length === 0
+              ? nothingSuitableNote({
+                  attempt: "suggest swaps for this recipe",
+                  subjectIsPlural: true,
+                })
+              : result.explanation,
+        });
+      }
       res.json(result);
     } catch (err) {
       if (err instanceof z.ZodError) return res.status(400).json({ message: "Invalid goal", errors: err.errors });
@@ -5588,6 +5860,133 @@ Example output: [{"productName":"Chicken breast","quantity":null,"unit":null},{"
     } catch (err) {
       console.error("[WX1A] meal-intelligence error:", err);
       res.status(500).json({ message: "Failed to assemble meal intelligence" });
+    }
+  });
+
+  // ── FI20: Food Comparison (activates COMP1) ───────────────────────────────────
+  // Read-only projection of the already-built Food Comparison Engine
+  // (server/intelligence/food-intelligence/comparison-engine.ts). Answers
+  // "which of these foods is the better choice for us, and why?" from existing
+  // owners only — canonical seed, the evidence-gated Food Knowledge Registry, the
+  // caller's OWN scan history, and their household's restrictions/planner
+  // familiarity. Owns nothing, writes nothing, adds no new nutrition knowledge
+  // (Rule FI1). The engine was reachable via a Companion utterance but had no
+  // HTTP surface and no UI; this route gives the built intelligence a way in.
+  // Items are the caller's own two-to-four food/product names or canonical slugs,
+  // taken as-said and passed verbatim to the engine (it resolves + gaps honestly).
+  app.get("/api/foods/compare", async (req, res) => {
+    if (!req.isAuthenticated()) return res.sendStatus(401);
+    const raw = req.query.items;
+    const items = (Array.isArray(raw) ? raw : String(raw ?? "").split(","))
+      .map((i) => String(i).trim())
+      .filter((i) => i.length > 0);
+    if (items.length < 2) {
+      return res.status(400).json({
+        message: "A comparison needs at least two items (e.g. ?items=broccoli,spinach).",
+      });
+    }
+    try {
+      const { assembleFoodComparison } = await import(
+        "./intelligence/food-intelligence/comparison-engine"
+      );
+      const bundle = await assembleFoodComparison({ items, userId: req.user!.id });
+      res.json(bundle);
+    } catch (err) {
+      // The engine throws only for a structurally invalid request (fewer than two
+      // non-empty items) — already guarded above — so this is an unexpected fault.
+      console.error("[FI20] food-comparison error:", err);
+      res.status(500).json({ message: "Failed to assemble food comparison" });
+    }
+  });
+
+  // ── FOODUI7: Food Page search — foods OR nutrients ────────────────────────────
+  // Backs the Food page's "Look up a food" search box. A query resolves to
+  // AT MOST ONE of a nutrient match (with the foods that notably contribute
+  // it) or a food match (with foods of similar nutrient makeup) — never both,
+  // so the result is never ambiguous about what was found. Every knowledge-
+  // space food is bridged to its canonical /foods/:slug page where one exists
+  // (`canonicalSlugForKnowledgeSlug`); `canonicalSlug: null` means no page to
+  // link to yet, never a broken link.
+  app.get("/api/foods/lookup", async (req, res) => {
+    if (!req.isAuthenticated()) return res.sendStatus(401);
+    const q = String(req.query.q ?? "").trim();
+    if (!q) return res.json({ query: q, nutrient: null, food: null });
+    try {
+      const { canonicalSlugForKnowledgeSlug } = await import("@shared/canonical/food-report-adapter");
+      const results = await searchKnowledgeRegistry(q);
+
+      if (results.nutrients.length > 0) {
+        const match = results.nutrients[0];
+        const foods = await getFoodsForNutrient(match.slug);
+        return res.json({
+          query: q,
+          nutrient: {
+            slug: match.slug,
+            name: match.name,
+            foods: foods.map((f) => ({
+              knowledgeSlug: f.slug,
+              name: f.name,
+              canonicalSlug: canonicalSlugForKnowledgeSlug(f.slug),
+            })),
+          },
+          food: null,
+        });
+      }
+
+      const match = await findBestFoodMatch(q);
+      if (match) {
+        const similar = await getSimilarFoodsByNutrients(match.slug);
+        return res.json({
+          query: q,
+          nutrient: null,
+          food: {
+            knowledgeSlug: match.slug,
+            name: match.name,
+            canonicalSlug: canonicalSlugForKnowledgeSlug(match.slug),
+            similar: similar.map(({ food }) => ({
+              knowledgeSlug: food.slug,
+              name: food.name,
+              canonicalSlug: canonicalSlugForKnowledgeSlug(food.slug),
+            })),
+          },
+        });
+      }
+
+      res.json({ query: q, nutrient: null, food: null });
+    } catch (err) {
+      console.error("[FOODUI7] food-lookup error:", err);
+      res.status(500).json({ message: "Failed to look up food" });
+    }
+  });
+
+  // ── 2026-10-31: Food Page — foods with ALL of several selected nutrients ──────
+  // "I want foods that have vitamin C AND vitamin K AND calcium", not "any one
+  // of these" — intersection, via getFoodsForNutrients. Takes real nutrient
+  // slugs directly (the client already resolves a display name to its slug via
+  // the existing nutrientSlugForDisplayName helper before calling this), so no
+  // search/matching happens here — just the lookup and the canonical bridge,
+  // same posture as FOODUI7 just above.
+  app.get("/api/foods/lookup-nutrients", async (req, res) => {
+    if (!req.isAuthenticated()) return res.sendStatus(401);
+    const slugs = String(req.query.slugs ?? "")
+      .split(",")
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0);
+    if (slugs.length === 0) return res.json({ slugs: [], foods: [] });
+    try {
+      const { canonicalSlugForKnowledgeSlug } = await import("@shared/canonical/food-report-adapter");
+      const foods = await getFoodsForNutrients(slugs);
+      res.json({
+        slugs,
+        foods: foods.map((f) => ({
+          knowledgeSlug: f.slug,
+          name: f.name,
+          canonicalSlug: canonicalSlugForKnowledgeSlug(f.slug),
+        })),
+      });
+    } catch (err) {
+      console.error("[2026-10-31] lookup-nutrients error:", err);
+      res.status(500).json({ message: "Failed to look up foods for these nutrients" });
     }
   });
 
@@ -5723,12 +6122,7 @@ Example output: [{"productName":"Chicken breast","quantity":null,"unit":null},{"
       const upliftSuggestion = upliftMatch?.suggestions?.[0] ?? null;
       const simplyBetter = upliftSuggestion
         ? {
-            suggestion:
-              upliftSuggestion.action === "swap"
-                ? `Swap in ${upliftSuggestion.ingredient}`
-                : upliftSuggestion.action === "boost"
-                  ? `Add more ${upliftSuggestion.ingredient}`
-                  : `Add ${upliftSuggestion.ingredient}`,
+            suggestion: upliftSuggestionText(upliftSuggestion),
             why: upliftSuggestion.why,
           }
         : null;
@@ -5845,12 +6239,7 @@ Example output: [{"productName":"Chicken breast","quantity":null,"unit":null},{"
       const upliftSuggestion = upliftMatch?.suggestions?.[0] ?? null;
       const simplyBetter = upliftSuggestion
         ? {
-            suggestion:
-              upliftSuggestion.action === "swap"
-                ? `Swap in ${upliftSuggestion.ingredient}`
-                : upliftSuggestion.action === "boost"
-                  ? `Add more ${upliftSuggestion.ingredient}`
-                  : `Add ${upliftSuggestion.ingredient}`,
+            suggestion: upliftSuggestionText(upliftSuggestion),
             why: upliftSuggestion.why,
           }
         : null;
@@ -6005,11 +6394,15 @@ Example output: [{"productName":"Chicken breast","quantity":null,"unit":null},{"
   // so the Food panel search can match by food, benefit, nutrient, attribute and
   // season — not just by name. This OWNS NOTHING and is NOT a second search engine:
   // it is an index projection of the same canonical knowledge the Food page reads.
+  //
+  // KNOW4 — the benefit terms come from the evidence-gated report, so a user can
+  // never find a food by a claim the platform is not allowed to make about it.
+  // One gated read per DISTINCT canonical food, not one per pantry item.
   app.get("/api/pantry/search-index", async (req, res) => {
     if (!req.isAuthenticated()) return res.sendStatus(401);
     try {
       const { resolveCanonicalFood } = await import("@shared/canonical/resolver");
-      const { buildFoodReport } = await import("@shared/canonical/food-report-adapter");
+      const { getEvidenceBackedFoodReport } = await import("./lib/food-report-evidence");
       const { CANONICAL_SEED } = await import("@shared/canonical/foods");
       const { seasonForDate, SEASON_SEED, SEASON_LABEL } = await import(
         "@shared/discovery/seasonal-map"
@@ -6022,17 +6415,32 @@ Example output: [{"productName":"Chicken breast","quantity":null,"unit":null},{"
       const items = await storage.getPantryItems(req.user!.id);
       const index: Array<{ ingredientKey: string; terms: string[] }> = [];
 
-      for (const it of items) {
-        if (it.isDeleted) continue;
-        const display = it.displayName || it.ingredientKey;
-        const r = resolveCanonicalFood(display);
+      // Resolve every live item once, then fetch each distinct food's gated
+      // report concurrently. A pantry of 200 items over 40 foods costs 40 reads.
+      const resolved = items
+        .filter((it) => !it.isDeleted)
+        .map((it) => ({
+          item: it,
+          slug: resolveCanonicalFood(it.displayName || it.ingredientKey).canonicalSlug,
+        }));
+      const distinctSlugs = Array.from(
+        new Set(resolved.map((r) => r.slug).filter((s): s is string => !!s)),
+      );
+      const reports = new Map(
+        await Promise.all(
+          distinctSlugs.map(
+            async (slug) => [slug, await getEvidenceBackedFoodReport(slug)] as const,
+          ),
+        ),
+      );
+
+      for (const { item: it, slug } of resolved) {
         const terms = new Set<string>();
-        if (!r.canonicalSlug) {
+        if (!slug) {
           index.push({ ingredientKey: it.ingredientKey, terms: [] });
           continue;
         }
-        const slug = r.canonicalSlug;
-        const report = buildFoodReport(slug);
+        const report = reports.get(slug) ?? null;
         if (report) {
           for (const b of report.healthBenefits) terms.add(b.toLowerCase());
           for (const n of report.keyNutrients) terms.add(n.toLowerCase());
@@ -6110,6 +6518,104 @@ Example output: [{"productName":"Chicken breast","quantity":null,"unit":null},{"
     } catch (err) {
       console.error("Error fetching planner weeks:", err);
       res.status(500).json({ message: "Failed to fetch planner weeks" });
+    }
+  });
+
+  // ── The household's current planner week — CONV1 P8 / READ-3 ────────────────
+  //
+  // THE ONE DOOR to "which planner week is this household living in?", and the only
+  // projection of that fact. Home and the Dashboard both read it through
+  // `useCurrentPlannerWeek()`; nothing else may answer the question.
+  //
+  // It creates no fact and stores nothing: it is `resolvePlannerWeek` over the two
+  // canonical facts (households.timeZone, planner_weeks.weekStartDate), composed by
+  // server/lib/household-planner-week.ts.
+  //
+  // `anchored: false` is a 200, not a 404 (HT6). It is not an error and not an empty
+  // result — it is THA saying truthfully "I do not know which week this is", which is
+  // the honest answer for the 192 of 195 households whose weeks predate the anchor and
+  // can never be back-filled (HT7). The client renders that state; it never fills it in.
+  app.get("/api/planner/current-week", async (req, res) => {
+    if (!req.isAuthenticated()) return res.sendStatus(401);
+    try {
+      const userId = req.user!.id;
+      const weeks = await storage.getPlannerWeeks(userId);
+      const resolved = await resolveHouseholdPlannerWeek(userId, weeks);
+      res.json(
+        resolved.anchored
+          ? {
+              anchored: true,
+              weekId: resolved.week.id,
+              weekNumber: resolved.week.weekNumber,
+              weekName: resolved.week.weekName,
+              weekStartDate: resolved.week.weekStartDate,
+              relation: resolved.relation,
+              // HT11 — all of it, or none of it. The day ships ONLY with the week, from
+              // the SAME resolution, so a consumer cannot take the household's week and
+              // then pick the day off the device (HT12). Home did exactly that with
+              // `new Date().getDay()`. 0 = Sunday — the planner's declared key space
+              // (HT8/R9), never renumbered.
+              todayDayOfWeek: householdDayOfWeek(resolved.today),
+            }
+          : { anchored: false, reason: resolved.reason },
+      );
+    } catch (err) {
+      console.error("[Planner] current-week error:", err);
+      res.status(500).json({ message: "Failed to resolve the current planner week" });
+    }
+  });
+
+  // ── The Continuous Timeline — PLANNER1 (2026-07-22) ─────────────────────────
+  //
+  // Governing architecture: THA_HOUSEHOLD_TIME_ARCHITECTURE.md § 13 (migration principle 3,
+  // as amended); docs/implementation/PLANNER_CONTINUOUS_TIMELINE.md.
+  //
+  // `/timeline/current` is the Planner's LANDING view: the household's real current dated
+  // week, CREATED on demand if it does not yet exist. It is distinct from `/current-week`
+  // above — that one answers "which week is the household living in, honestly?" and may say
+  // `anchored: false`; this one guarantees a dated week to plan in, by creating the present
+  // one (an observation of NOW, never a back-fill of the past — HT7). The Monday it creates
+  // comes from the owner's civil-week arithmetic, so it is not a rival "current week"
+  // derivation (HT1); it is the ensure/declare write path.
+  app.get("/api/planner/timeline/current", async (req, res) => {
+    if (!req.isAuthenticated()) return res.sendStatus(401);
+    try {
+      const week = await storage.getCurrentDatedPlannerWeek(req.user!.id);
+      res.json({
+        weekId: week.id,
+        weekNumber: week.weekNumber,
+        weekName: week.weekName,
+        weekStartDate: week.weekStartDate,
+      });
+    } catch (err) {
+      console.error("[Planner] timeline/current error:", err);
+      res.status(500).json({ message: "Failed to resolve the current planner week" });
+    }
+  });
+
+  // `/timeline/week` — navigate the dated timeline to a specific Monday, creating that week
+  // on demand (the household DECLARING that week — TIME1 § 6.2). Unbounded in both directions:
+  // any real Monday is a valid target. The input is normalised to its week's Monday so the
+  // anchor convention holds, and the anchor is INSERTed, never a back-fill of an existing row.
+  app.post("/api/planner/timeline/week", async (req, res) => {
+    if (!req.isAuthenticated()) return res.sendStatus(401);
+    try {
+      const parsed = parseCivilDate((req.body ?? {}).weekStartDate);
+      if (parsed === null) {
+        return res.status(400).json({ message: "weekStartDate must be a civil date (YYYY-MM-DD)" });
+      }
+      // Normalise any date to the Monday that opens its household week (the anchor convention).
+      const monday = formatCivilDate(householdWeekOf(parsed).start);
+      const week = await storage.ensureDatedPlannerWeek(req.user!.id, monday);
+      res.json({
+        weekId: week.id,
+        weekNumber: week.weekNumber,
+        weekName: week.weekName,
+        weekStartDate: week.weekStartDate,
+      });
+    } catch (err) {
+      console.error("[Planner] timeline/week error:", err);
+      res.status(500).json({ message: "Failed to open the requested planner week" });
     }
   });
 
@@ -6225,7 +6731,7 @@ Example output: [{"productName":"Chicken breast","quantity":null,"unit":null},{"
         id: z.string().min(1),
         displayName: z.string().min(1),
         dietTypes: z.array(z.string()).default([]),
-        hardRestrictions: z.array(z.string()).default([]),
+        hardRestrictions: hardRestrictionsSchema.default([]),   // SURF1B2
       });
       const bodySchema = z.object({
         mealSlot: z.enum(["breakfast", "lunch", "dinner", "snacks"]),
@@ -6564,25 +7070,98 @@ Example output: [{"productName":"Chicken breast","quantity":null,"unit":null},{"
   app.get("/api/planner/full", async (req, res) => {
     if (!req.isAuthenticated()) return res.sendStatus(401);
     try {
-      let weeks = await storage.getPlannerWeeks(req.user!.id);
-      if (weeks.length === 0) {
-        weeks = await storage.createPlannerWeeks(req.user!.id);
+      const userId = req.user!.id;
+      const windowMode = typeof req.query.window === "string" ? req.query.window : "all";
+      if (!["all", "current", "recent"].includes(windowMode)) {
+        return res.status(400).json({ message: "window must be all, current, or recent" });
       }
-      const result = await Promise.all(
-        weeks.map(async (week) => {
-          const days = await storage.getPlannerDays(week.id);
-          const entries = await storage.getPlannerEntriesForWeek(week.id);
-          const daysWithEntries = days.map(day => ({
-            ...day,
-            entries: entries.filter(e => e.dayId === day.id),
-          }));
-          return { ...week, days: daysWithEntries };
-        })
-      );
+      let weeks = await storage.getPlannerWeeks(userId);
+      if (weeks.length === 0) {
+        weeks = await storage.createPlannerWeeks(userId);
+      }
+      // PLANNER1 — guarantee the household's real current dated week exists, so the timeline
+      // always has a present to land on and the six-slot window can never silently expire
+      // (created on demand, an observation of now — never a back-fill; HT7). Idempotent: a
+      // household whose current week already exists gets it back unchanged.
+      const currentWeek = await storage.getCurrentDatedPlannerWeek(userId);
+      weeks = await storage.getPlannerWeeks(userId);
+
+      if (windowMode === "current") {
+        weeks = [currentWeek];
+      } else if (windowMode === "recent") {
+        // The Planner's default view contains the current dated week and its three
+        // latest predecessors. Older and undated weeks remain stored and are loaded
+        // on demand from the archive menu; no planner state is pruned.
+        const currentStart = currentWeek.weekStartDate ?? "";
+        weeks = weeks
+          .filter((week) => !!week.weekStartDate && week.weekStartDate <= currentStart)
+          .sort((a, b) =>
+            (b.weekStartDate ?? "").localeCompare(a.weekStartDate ?? "") || b.weekNumber - a.weekNumber,
+          )
+          .slice(0, 4)
+          .sort((a, b) =>
+            (a.weekStartDate ?? "").localeCompare(b.weekStartDate ?? "") || a.weekNumber - b.weekNumber,
+          );
+
+        if (!weeks.some((week) => week.id === currentWeek.id)) weeks.push(currentWeek);
+
+        const includeWeekIdRaw = req.query.includeWeekId;
+        if (includeWeekIdRaw !== undefined) {
+          const includeWeekId = Number(includeWeekIdRaw);
+          if (!Number.isSafeInteger(includeWeekId) || includeWeekId <= 0) {
+            return res.status(400).json({ message: "includeWeekId must be a positive integer" });
+          }
+          const requestedWeek = await storage.getPlannerWeek(includeWeekId);
+          const householdId = await getHouseholdForUser(userId);
+          if (!requestedWeek || requestedWeek.householdId !== householdId) {
+            return res.status(404).json({ message: "Week not found" });
+          }
+          if (!weeks.some((week) => week.id === requestedWeek.id)) weeks.push(requestedWeek);
+        }
+      }
+
+      // PLANNER1 — batched, not one-query-per-week. A household's weeks now accrue
+      // indefinitely (no history is pruned), so days + entries are fetched in two queries
+      // total and stitched in memory, keeping `/full` flat regardless of timeline depth.
+      const weekIds = weeks.map((w) => w.id);
+      const allDays = await storage.getPlannerDaysByWeekIds(weekIds);
+      const allEntries = await storage.getPlannerEntriesByDayIds(allDays.map((d) => d.id));
+      const daysByWeek = new Map<number, typeof allDays>();
+      for (const day of allDays) {
+        const list = daysByWeek.get(day.weekId) ?? [];
+        list.push(day);
+        daysByWeek.set(day.weekId, list);
+      }
+      const entriesByDay = new Map<number, typeof allEntries>();
+      for (const entry of allEntries) {
+        const list = entriesByDay.get(entry.dayId) ?? [];
+        list.push(entry);
+        entriesByDay.set(entry.dayId, list);
+      }
+      const result = weeks.map((week) => ({
+        ...week,
+        days: (daysByWeek.get(week.id) ?? []).map((day) => ({
+          ...day,
+          entries: entriesByDay.get(day.id) ?? [],
+        })),
+      }));
       res.json(result);
     } catch (err) {
       console.error("Error fetching full planner:", err);
       res.status(500).json({ message: "Failed to fetch planner" });
+    }
+  });
+
+  // RM4 — Planner Ready Meal Library: the member's previously added ready meals
+  // (their existing `meals` identities), ordered most-recently-planned then
+  // most-frequently-used, for one-tap reuse in the Planner. Read-only.
+  app.get("/api/planner/ready-meal-library", async (req, res) => {
+    if (!req.isAuthenticated()) return res.sendStatus(401);
+    try {
+      res.json(await storage.getReadyMealLibrary(req.user!.id));
+    } catch (err) {
+      console.error("Error fetching ready meal library:", err);
+      res.status(500).json({ message: "Failed to fetch ready meal library" });
     }
   });
 
@@ -6643,12 +7222,12 @@ Example output: [{"productName":"Chicken breast","quantity":null,"unit":null},{"
     console.log(`[SCAN-BACKEND] received="${rawBarcode}" normalised="${barcode}" sent_to_off="${barcode}"`);
 
     const OFF_FIELDS = 'code,product_name,product_name_en,brands,image_front_url,image_url,ingredients_text,ingredients_text_en,nutriments,nova_group,categories_tags,nutriscore_grade,countries_tags,stores_tags,stores,purchase_places_tags';
-    const offUrl = `https://world.openfoodfacts.net/api/v0/product/${barcode}.json?fields=${OFF_FIELDS}`;
+    const offUrl = `https://world.openfoodfacts.org/api/v0/product/${barcode}.json?fields=${OFF_FIELDS}`;
 
     try {
       const response = await axios.get(offUrl, {
         timeout: 15000,
-        headers: { 'User-Agent': 'SmartMealPlanner/1.0 (contact: smartmealplanner@replit.app)' },
+        headers: { 'User-Agent': 'TheHealthyApples/1.0 (+https://thehealthyapples.com; support@thehealthyapples.com)' },
       });
 
       const offHttpStatus = response.status;
@@ -6949,6 +7528,41 @@ Example output: [{"productName":"Chicken breast","quantity":null,"unit":null},{"
     }
   });
 
+  // 2026-12-01 (owner-reported) — the remembered choice behind the recipe
+  // edit Save prompt's "Remember my choice" checkbox, surfaced separately in
+  // Profile so it can be reviewed/changed without re-triggering the prompt.
+  app.get("/api/user/meal-edit-settings", async (req, res) => {
+    if (!req.isAuthenticated()) return res.sendStatus(401);
+    try {
+      const prefs = await storage.getUserPreferences(req.user!.id);
+      res.json({ saveBehavior: prefs?.mealEditSaveBehavior ?? "ask" });
+    } catch (err) {
+      console.error("Error fetching meal edit settings:", err);
+      res.status(500).json({ message: "Failed to fetch settings" });
+    }
+  });
+
+  const mealEditSettingsSchema = z.object({
+    saveBehavior: z.enum(["ask", "overwrite", "save-as"]),
+  });
+
+  app.patch("/api/user/meal-edit-settings", async (req, res) => {
+    if (!req.isAuthenticated()) return res.sendStatus(401);
+    try {
+      const parsed = mealEditSettingsSchema.parse(req.body);
+      const existing = await storage.getUserPreferences(req.user!.id);
+      const merged = { ...(existing || {}), mealEditSaveBehavior: parsed.saveBehavior };
+      const result = await storage.upsertUserPreferences(req.user!.id, merged as any);
+      res.json({ saveBehavior: result.mealEditSaveBehavior });
+    } catch (err) {
+      if (err instanceof z.ZodError) {
+        return res.status(400).json({ message: "Invalid settings" });
+      }
+      console.error("Error updating meal edit settings:", err);
+      res.status(500).json({ message: "Failed to update settings" });
+    }
+  });
+
   app.get("/api/user/planner-settings", async (req, res) => {
     if (!req.isAuthenticated()) return res.sendStatus(401);
     try {
@@ -7078,11 +7692,21 @@ Example output: [{"productName":"Chicken breast","quantity":null,"unit":null},{"
   app.post("/api/freezer", async (req, res) => {
     if (!req.isAuthenticated()) return res.sendStatus(401);
     try {
-      const data = insertFreezerMealSchema.parse(req.body);
+      // CONV1 P6 / BEH-6 — `frozenDate` is omitted from the accepted body and
+      // stamped by the write funnel from the household's own clock (HT12: the
+      // device may supply the instant, never the day). Zod strips it, so a client
+      // that still sends its UTC guess is not broken — it is simply not believed.
+      const data = insertFreezerMealSchema.omit({ frozenDate: true }).parse(req.body);
       const meal = await storage.getMeal(data.mealId);
       if (!meal) return res.status(404).json({ message: "Meal not found" });
+      if (meal.userId !== req.user!.id && !meal.isSystemMeal) return res.status(404).json({ message: "Meal not found" });
       if (!meal.isFreezerEligible) return res.status(400).json({ message: "This meal is not marked as freezer eligible" });
-      const item = await storage.addFreezerMeal(req.user!.id, data);
+      const totalPortions = data.totalPortions ?? 1;
+      const remainingPortions = data.remainingPortions ?? totalPortions;
+      if (!Number.isInteger(totalPortions) || totalPortions < 1 || !Number.isInteger(remainingPortions) || remainingPortions < 1 || remainingPortions > totalPortions) {
+        return res.status(400).json({ message: "Freezer portions must be positive person servings" });
+      }
+      const item = await storage.addFreezerMeal(req.user!.id, { ...data, totalPortions, remainingPortions });
       res.json(item);
 
       const _fzUserId = req.user!.id;
@@ -7218,11 +7842,22 @@ Example output: [{"productName":"Chicken breast","quantity":null,"unit":null},{"
     if (!req.isAuthenticated()) return res.sendStatus(401);
     try {
       const user = req.user!;
-      const MAX_FREE = parseInt(process.env.MAX_PRIVATE_TEMPLATES_FREE || "4");
-      if (!hasPremiumAccess(user)) {
+      // BUS2A — converged onto the plan catalogue. The ceiling was previously
+      // `process.env.MAX_PRIVATE_TEMPLATES_FREE || "4"`: the free plan's own
+      // limit was settable by an environment variable with no review, and was
+      // written down nowhere a person could read. Same number (4), one owner.
+      // The count is only fetched when a ceiling actually exists, so plans with
+      // no limit do not pay for a query that cannot change the answer.
+      const templateCeiling = limitFor(
+        entitlementsFromUser(user),
+        "max-private-plan-templates",
+      );
+      if (templateCeiling !== null) {
         const count = await storage.countUserPrivateTemplates(user.id);
-        if (count >= MAX_FREE) {
-          return res.status(403).json({ message: `Free plan limit is ${MAX_FREE} saved templates. Upgrade to Premium for unlimited.` });
+        if (count >= templateCeiling) {
+          return res.status(403).json({
+            message: `Free plan limit is ${templateCeiling} saved templates. Upgrade to Premium for unlimited.`,
+          });
         }
       }
       const { name, season, description } = z.object({
@@ -7310,7 +7945,10 @@ Example output: [{"productName":"Chicken breast","quantity":null,"unit":null},{"
         if (template.status !== "published" && !isAdmin(user)) {
           return res.status(404).json({ message: "Template not found" });
         }
-        if (template.isPremium && !hasPremiumAccess(user) && !isAdmin(user)) {
+        // BUS2A — names the capability being protected rather than the tier.
+        // The explicit isAdmin bypass stays at the call site, visibly, because
+        // an operator bypass is a fact about a role and never about a plan.
+        if (template.isPremium && !hasFeatureAccess(user, "premium-meal-templates") && !isAdmin(user)) {
           return res.status(403).json({ message: "Premium required to import this plan" });
         }
       } else {
@@ -7345,15 +7983,20 @@ Example output: [{"productName":"Chicken breast","quantity":null,"unit":null},{"
     const user = req.user!;
     const templateId = req.params.id;
     try {
-      const tier = user.subscriptionTier as string;
-      const hasPremium = tier === "premium" || tier === "friends_family";
-      if (!hasPremium) {
+      // BUS2A — converged. This block previously re-derived the tier by hand
+      // (`tier === "premium" || tier === "friends_family"`), a copy of
+      // server/lib/access.ts's rule living in a route handler, and compared
+      // against the integer literal 1. Both now come from the plan catalogue.
+      const shareCeiling = limitFor(entitlementsFromUser(user), "max-shared-plans");
+      if (shareCeiling !== null) {
         const sharedCount = await storage.countSharedTemplates(user.id);
         const templates = await storage.getUserPrivateTemplates(user.id);
         const thisTemplate = templates.find(t => t.id === templateId);
         const alreadyShared = thisTemplate?.visibility === "shared";
-        if (!alreadyShared && sharedCount >= 1) {
-          return res.status(403).json({ message: "Free accounts can share 1 plan at a time. Upgrade to Premium to share more." });
+        if (!alreadyShared && sharedCount >= shareCeiling) {
+          return res.status(403).json({
+            message: `Free accounts can share ${shareCeiling} plan at a time. Upgrade to Premium to share more.`,
+          });
         }
       }
       const token = await storage.sharePlanTemplate(templateId, user.id);
@@ -7685,6 +8328,15 @@ Example output: [{"productName":"Chicken breast","quantity":null,"unit":null},{"
 
   // ── Admin User Management ────────────────────────────────────────────────────
 
+  app.get("/api/admin/activity", assertAdmin, async (req, res) => {
+    const result = await fetchBridgeActivity();
+    if (result.ok) {
+      res.json(result.data);
+    } else {
+      res.status(502).json({ message: result.error });
+    }
+  });
+
   app.get("/api/admin/users", assertAdmin, async (req, res) => {
     try {
       const query = typeof req.query.query === "string" ? req.query.query.trim() : "";
@@ -7956,18 +8608,65 @@ Example output: [{"productName":"Chicken breast","quantity":null,"unit":null},{"
     try {
       const id = parseInt(req.params.id);
       if (isNaN(id)) return res.status(400).json({ message: "Invalid id" });
+      // LARDER1 §4 — the same PATCH now also moves a staple's storage location
+      // (`category`). Every field is optional so the existing need-quantity
+      // contract is preserved verbatim, and a category-only move never touches
+      // the need fields (and vice versa). The category set matches the POST enum
+      // and the DB CHECK constraint.
       const schema = z.object({
-        needQuantityValue: z.number().positive().finite().nullable(),
-        needUnit: z.string().max(32).nullable(),
+        needQuantityValue: z.number().positive().finite().nullable().optional(),
+        needUnit: z.string().max(32).nullable().optional(),
+        category: z.enum(["larder", "fridge", "freezer", "household", "fruit", "pet"]).optional(),
       });
-      const { needQuantityValue, needUnit } = schema.parse(req.body);
-      const updated = await storage.updatePantryItemQuantity(req.user!.id, id, needQuantityValue, needUnit);
+      const body = schema.parse(req.body);
+      let updated: Awaited<ReturnType<typeof storage.updatePantryItemQuantity>> = null;
+      if (body.category !== undefined) {
+        updated = await storage.updatePantryItemCategory(req.user!.id, id, body.category);
+      }
+      if (body.needQuantityValue !== undefined || body.needUnit !== undefined) {
+        updated = await storage.updatePantryItemQuantity(req.user!.id, id, body.needQuantityValue ?? null, body.needUnit ?? null);
+      }
       if (!updated) return res.status(404).json({ message: "Item not found" });
       res.json(updated);
     } catch (err) {
       if (err instanceof z.ZodError) return res.status(400).json({ message: err.errors[0].message });
       console.error("[Pantry] PATCH error:", err);
       res.status(500).json({ message: "Failed to update pantry item" });
+    }
+  });
+
+  // LARDER1 §4.3 — put a staple back after it was taken out of the Larder (Undo
+  // of the Bin gesture). Restores the SAME canonical record via the Domain 30
+  // owner; a rare unique clash (an identically-keyed active staple already
+  // exists) is surfaced as `already_exists` — the staple is already back — never
+  // as a failure.
+  app.post("/api/pantry/:id/restore", async (req, res) => {
+    if (!req.isAuthenticated()) return res.sendStatus(401);
+    try {
+      const id = parseInt(req.params.id);
+      if (isNaN(id)) return res.status(400).json({ message: "Invalid id" });
+      const restored = await storage.restorePantryItem(req.user!.id, id);
+      if (!restored) return res.status(404).json({ message: "Item not found" });
+      res.json(restored);
+
+      // Trigger activity_summary refresh for all household members
+      const _restoreUserId = req.user!.id;
+      const _restoreItemId = id;
+      getHouseholdForUser(_restoreUserId).then(hid =>
+        logProductEvent({
+          eventType: EventTypes.PANTRY_ITEM_ADDED,
+          userId: _restoreUserId,
+          householdId: hid,
+          pantryItemId: _restoreItemId,
+        })
+      ).catch(() => {});
+    } catch (err) {
+      const msg = String((err as any)?.message ?? "");
+      if (msg.includes("unique") || msg.includes("duplicate") || msg.includes("UNIQUE")) {
+        return res.status(409).json({ error: "already_exists" });
+      }
+      console.error("[Pantry] RESTORE error:", err);
+      res.status(500).json({ message: "Failed to restore pantry item" });
     }
   });
 
@@ -7978,6 +8677,18 @@ Example output: [{"productName":"Chicken breast","quantity":null,"unit":null},{"
       if (isNaN(id)) return res.status(400).json({ message: "Invalid id" });
       await storage.deletePantryItem(req.user!.id, id);
       res.sendStatus(204);
+
+      // Trigger activity_summary refresh for all household members
+      const _deleteUserId = req.user!.id;
+      const _deleteItemId = id;
+      getHouseholdForUser(_deleteUserId).then(hid =>
+        logProductEvent({
+          eventType: EventTypes.PANTRY_ITEM_ADDED,
+          userId: _deleteUserId,
+          householdId: hid,
+          pantryItemId: _deleteItemId,
+        })
+      ).catch(() => {});
     } catch (err) {
       console.error("[Pantry] DELETE error:", err);
       res.status(500).json({ message: "Failed to delete pantry item" });
@@ -8076,13 +8787,53 @@ Example output: [{"productName":"Chicken breast","quantity":null,"unit":null},{"
   });
 
   // ── Meal Pairings ─────────────────────────────────────────────────────────
+  // NUTPLAN2 — meal pairings reach the canonical Household Dietary Safety Gate.
+  //
+  // `getMealPairings` joins `meal_pairings.suggested_meal_id` to `meals` and
+  // returns FULL meal rows: THA choosing food and putting it in front of a
+  // household, immediately after they add a meal. It reached no gate at all.
+  //
+  // It was invisible to PROD6's coverage suite for two compounding reasons: the
+  // suite enumerated routes BY HAND, and its list held only `app.post`
+  // signatures, so no `app.get` route could ever have been checked even if
+  // somebody had added one. §1 of that suite is rebuilt in this workstream so a
+  // route like this is discovered rather than remembered.
   app.get("/api/meal-pairings/:mealId", async (req, res) => {
     if (!req.isAuthenticated()) return res.sendStatus(401);
     try {
       const mealId = parseInt(req.params.mealId);
       if (isNaN(mealId)) return res.status(400).json({ message: "Invalid mealId" });
       const results = await storage.getMealPairings(mealId);
-      res.json(results);
+
+      // Resolved server-side, never from the request (PROD5 §10.2).
+      const safety = await resolveHouseholdSafetyContext(req.user!.id);
+      if (safety.status === "unavailable") {
+        // Fails CLOSED. Returning an empty list instead would read to the
+        // household as "there are no pairings", which is a different and false
+        // statement from "we could not check".
+        return res.status(503).json({
+          code: "HOUSEHOLD_SAFETY_UNAVAILABLE",
+          message: safetyUnavailableNote({
+            subject: "this",
+            consequence: "we're not suggesting anything to go with it",
+          }),
+        });
+      }
+
+      const pairings = results.filter((r) => isMealSafeForHousehold(r.meal, safety).safe);
+      const withheldForSafety = results.length - pairings.length;
+
+      // Never present a filtered list as the whole answer (PROD6). Without this
+      // count, withholding every pairing is indistinguishable from there being
+      // none — the silent shortening the rule exists to prevent.
+      res.json({
+        pairings,
+        withheldForSafety,
+        withheldNote:
+          withheldForSafety > 0
+            ? withheldNote({ count: withheldForSafety, noun: "suggestion" })
+            : null,
+      });
     } catch (err) {
       console.error("[Pairings] GET error:", err);
       res.status(500).json({ message: "Failed to fetch pairings" });
@@ -8303,6 +9054,934 @@ Example output: [{"productName":"Chicken breast","quantity":null,"unit":null},{"
     }
   });
 
+  // ─── Admin: Knowledge Review Workbench (KQ1C — Phase 1) ────────────────────
+  // Triage workspace over the governed review queue: browse, inline & bulk edit
+  // of editorial review fields, and export for external LLM review (JSON/CSV).
+  // Phase 1 does NOT import, approve, apply aliases, change canonical data, or
+  // roll back — those remain later phases behind a human gate (KQ1A §8/§10).
+
+  // Parse the shared list/filter params from a query object.
+  const parseReviewQueueParams = (q: any) => {
+    const sortByRaw = q.sortBy as string | undefined;
+    const sortBy = (["lastSeenAt", "firstSeenAt", "occurrenceCount", "label", "priority", "status"] as const)
+      .includes(sortByRaw as any)
+      ? (sortByRaw as any)
+      : undefined;
+    return {
+      reviewType: (q.reviewType as string) || undefined,
+      domain: (q.domain as string) || undefined,
+      status: (q.status as string) || undefined,
+      source: (q.source as string) || undefined,
+      priority: (q.priority as string) || undefined,
+      knowledgeOrigin: (q.knowledgeOrigin as string) || undefined,
+      hasSuggestion: q.hasSuggestion === "true" || q.hasSuggestion === true,
+      search: (q.search as string) || undefined,
+      sortBy,
+      sortDir: q.sortDir === "asc" ? ("asc" as const) : ("desc" as const),
+      limit: q.limit ? parseInt(q.limit as string, 10) : undefined,
+      offset: q.offset ? parseInt(q.offset as string, 10) : undefined,
+    };
+  };
+
+  app.get("/api/admin/knowledge-review/queue", assertAdmin, async (req, res) => {
+    try {
+      const { listReviewQueue } = await import("./lib/knowledge-review-store");
+      const result = await listReviewQueue(parseReviewQueueParams(req.query));
+      res.json(result);
+    } catch (err) {
+      console.error("[AdminKnowledgeReview] queue GET error:", err);
+      res.status(500).json({ message: "Failed to load knowledge review queue" });
+    }
+  });
+
+  // Vocabulary for the review-field editors (priorities, editable statuses,
+  // origin presets, and the canonical slugs a suggested match may point at).
+  app.get("/api/admin/knowledge-review/options", assertAdmin, async (_req, res) => {
+    try {
+      const store = await import("./lib/knowledge-review-store");
+      const { NUTRIENT_SEED, HEALTH_BENEFIT_SEED } = await import("@shared/knowledge");
+      res.json({
+        priorities: store.REVIEW_PRIORITIES,
+        statuses: store.EDITABLE_REVIEW_STATUSES,
+        origins: store.KNOWLEDGE_ORIGIN_PRESETS,
+        canonical: {
+          nutrient: NUTRIENT_SEED.map((n) => ({ slug: n.slug, name: n.name })),
+          benefit: HEALTH_BENEFIT_SEED.map((b) => ({ slug: b.slug, name: b.name })),
+        },
+      });
+    } catch (err) {
+      console.error("[AdminKnowledgeReview] options GET error:", err);
+      res.status(500).json({ message: "Failed to load review options" });
+    }
+  });
+
+  // Bulk edit — registered BEFORE the ":id" route so "bulk" is not read as an id.
+  app.patch("/api/admin/knowledge-review/terms/bulk", assertAdmin, async (req, res) => {
+    try {
+      const { bulkUpdateReviewItems } = await import("./lib/knowledge-review-store");
+      const body = req.body ?? {};
+      const ids: number[] = Array.isArray(body.ids)
+        ? body.ids.map((n: any) => parseInt(String(n), 10)).filter((n: number) => Number.isInteger(n))
+        : [];
+      if (ids.length === 0) return res.status(400).json({ message: "No item ids provided" });
+      const updated = await bulkUpdateReviewItems(ids, body.patch ?? {});
+      res.json({ updated });
+    } catch (err: any) {
+      console.error("[AdminKnowledgeReview] bulk PATCH error:", err);
+      res.status(400).json({ message: err?.message || "Failed to bulk edit review items" });
+    }
+  });
+
+  // Inline edit of a single item's review fields.
+  app.patch("/api/admin/knowledge-review/terms/:id", assertAdmin, async (req, res) => {
+    try {
+      const id = parseInt(String(req.params.id), 10);
+      if (!Number.isInteger(id) || id <= 0) return res.status(400).json({ message: "Invalid id" });
+      const { updateReviewItem } = await import("./lib/knowledge-review-store");
+      const row = await updateReviewItem(id, req.body ?? {});
+      if (!row) return res.status(404).json({ message: "Review item not found" });
+      res.json(row);
+    } catch (err: any) {
+      console.error("[AdminKnowledgeReview] term PATCH error:", err);
+      res.status(400).json({ message: err?.message || "Failed to edit review item" });
+    }
+  });
+
+  // Export for external LLM review. scope: selected | filtered | all; format:
+  // json | csv. Stateless read — creates no batch and mutates nothing.
+  app.post("/api/admin/knowledge-review/export", assertAdmin, async (req, res) => {
+    try {
+      const { buildReviewExport, exportToCsv } = await import("./lib/knowledge-review-store");
+      const body = req.body ?? {};
+      const scope = (["selected", "filtered", "all"] as const).includes(body.scope) ? body.scope : "all";
+      const format = body.format === "csv" ? "csv" : "json";
+      const ids: number[] = Array.isArray(body.ids)
+        ? body.ids.map((n: any) => parseInt(String(n), 10)).filter((n: number) => Number.isInteger(n))
+        : [];
+      const filters = scope === "filtered" ? parseReviewQueueParams(body.filters ?? {}) : undefined;
+      const pkg = await buildReviewExport({ scope, ids, filters, exportedAt: new Date().toISOString() });
+      const stamp = pkg.exportedAt.slice(0, 19).replace(/[:T]/g, "-");
+      const filename = `knowledge-review-${scope}-${stamp}.${format}`;
+      res.setHeader("Content-Disposition", `attachment; filename="${filename}"`);
+      if (format === "csv") {
+        res.setHeader("Content-Type", "text/csv; charset=utf-8");
+        res.send(exportToCsv(pkg));
+      } else {
+        res.setHeader("Content-Type", "application/json; charset=utf-8");
+        res.send(JSON.stringify(pkg, null, 2));
+      }
+    } catch (err: any) {
+      console.error("[AdminKnowledgeReview] export error:", err);
+      res.status(500).json({ message: err?.message || "Failed to export review items" });
+    }
+  });
+
+  // ── KQ1D — Phase 2: Knowledge Review Package import & proposals ────────────
+  // Import a reviewed Knowledge Review Package (the exported JSON with each
+  // item's `decision` filled): validate checksum/provenance, then create
+  // `proposed` decision records LINKED to their queue terms. Applies NOTHING to
+  // canonical space — approval is a human gate that records intent only. No
+  // alias apply, no canonical vocabulary/entity change, no rollback (Phase 3+).
+
+  // Import a reviewed package. Body: the package JSON directly, or
+  // { filename?, package: <the package> }.
+  app.post("/api/admin/knowledge-review/import", assertAdmin, async (req, res) => {
+    try {
+      const { importReviewPackage, ReviewPackageError } = await import("./lib/knowledge-review-store");
+      const body = req.body ?? {};
+      const raw = body && typeof body === "object" && "package" in body ? (body as any).package : body;
+      const filename = typeof (body as any)?.filename === "string" ? (body as any).filename : null;
+      const userId = (req.user as any)?.id ?? null;
+      try {
+        const result = await importReviewPackage({ raw, filename, userId, importedAt: new Date().toISOString() });
+        res.json(result);
+      } catch (e: any) {
+        // Validation / provenance failures are client errors (400).
+        if (e instanceof ReviewPackageError) return res.status(400).json({ message: e.message });
+        throw e;
+      }
+    } catch (err: any) {
+      console.error("[AdminKnowledgeReview] import error:", err);
+      res.status(500).json({ message: err?.message || "Failed to import review package" });
+    }
+  });
+
+  // List import batches (provenance records), newest first.
+  app.get("/api/admin/knowledge-review/batches", assertAdmin, async (_req, res) => {
+    try {
+      const { listImportBatches } = await import("./lib/knowledge-review-store");
+      res.json({ batches: await listImportBatches() });
+    } catch (err: any) {
+      console.error("[AdminKnowledgeReview] batches GET error:", err);
+      res.status(500).json({ message: "Failed to load import batches" });
+    }
+  });
+
+  // Batch detail: the batch plus its proposals (with linked term state).
+  app.get("/api/admin/knowledge-review/batches/:id", assertAdmin, async (req, res) => {
+    try {
+      const id = parseInt(String(req.params.id), 10);
+      if (!Number.isInteger(id) || id <= 0) return res.status(400).json({ message: "Invalid id" });
+      const { getBatchDetail } = await import("./lib/knowledge-review-store");
+      const detail = await getBatchDetail(id);
+      if (!detail) return res.status(404).json({ message: "Batch not found" });
+      res.json(detail);
+    } catch (err: any) {
+      console.error("[AdminKnowledgeReview] batch detail GET error:", err);
+      res.status(500).json({ message: "Failed to load batch detail" });
+    }
+  });
+
+  // List proposals across batches (filter by batchId / status).
+  app.get("/api/admin/knowledge-review/decisions", assertAdmin, async (req, res) => {
+    try {
+      const { listDecisions } = await import("./lib/knowledge-review-store");
+      const batchId = req.query.batchId ? parseInt(String(req.query.batchId), 10) : undefined;
+      const status = (req.query.status as string) || undefined;
+      res.json({ decisions: await listDecisions({ batchId: batchId || undefined, status }) });
+    } catch (err: any) {
+      console.error("[AdminKnowledgeReview] decisions GET error:", err);
+      res.status(500).json({ message: "Failed to load proposals" });
+    }
+  });
+
+  // Human gate — approve a single proposal. Records intent; applies nothing.
+  app.post("/api/admin/knowledge-review/decisions/:id/approve", assertAdmin, async (req, res) => {
+    try {
+      const id = parseInt(String(req.params.id), 10);
+      if (!Number.isInteger(id) || id <= 0) return res.status(400).json({ message: "Invalid id" });
+      const { approveDecision, ReviewPackageError } = await import("./lib/knowledge-review-store");
+      const userId = (req.user as any)?.id ?? null;
+      try {
+        res.json(await approveDecision(id, userId));
+      } catch (e: any) {
+        if (e instanceof ReviewPackageError) return res.status(400).json({ message: e.message });
+        throw e;
+      }
+    } catch (err: any) {
+      console.error("[AdminKnowledgeReview] approve error:", err);
+      res.status(500).json({ message: err?.message || "Failed to approve proposal" });
+    }
+  });
+
+  // Human gate — reject a single proposal.
+  app.post("/api/admin/knowledge-review/decisions/:id/reject", assertAdmin, async (req, res) => {
+    try {
+      const id = parseInt(String(req.params.id), 10);
+      if (!Number.isInteger(id) || id <= 0) return res.status(400).json({ message: "Invalid id" });
+      const { rejectDecision, ReviewPackageError } = await import("./lib/knowledge-review-store");
+      const userId = (req.user as any)?.id ?? null;
+      try {
+        res.json(await rejectDecision(id, userId));
+      } catch (e: any) {
+        if (e instanceof ReviewPackageError) return res.status(400).json({ message: e.message });
+        throw e;
+      }
+    } catch (err: any) {
+      console.error("[AdminKnowledgeReview] reject error:", err);
+      res.status(500).json({ message: err?.message || "Failed to reject proposal" });
+    }
+  });
+
+  // ── KQ1E — Phase 3: Consensus & Comparison ─────────────────────────────────
+  // Group proposals BY review item so a human can compare every reviewer/model's
+  // proposal before approving. Returns the four backlog counts (Awaiting Review /
+  // Awaiting Consensus / Conflicting Reviews / Awaiting Approval) plus the per-
+  // term comparison groups with a computed consensus verdict (agreement only, not
+  // truth). Pure read — applies nothing to canonical space.
+  app.get("/api/admin/knowledge-review/consensus", assertAdmin, async (_req, res) => {
+    try {
+      const { getConsensusDashboard } = await import("./lib/knowledge-review-store");
+      res.json(await getConsensusDashboard());
+    } catch (err: any) {
+      console.error("[AdminKnowledgeReview] consensus GET error:", err);
+      res.status(500).json({ message: "Failed to load consensus dashboard" });
+    }
+  });
+
+  // ── KQ1F — Phase 4: Publish, Release Notes, Rollback & Knowledge Health ──────
+  // PUBLISH is the final governed workflow and the ONLY canonical-knowledge write.
+  // It publishes approved proposals (alias → governed overlay the single resolver
+  // reads; new_identity → hand-off artifact, never auto-minted), auto-creates a
+  // Knowledge Release + rollback point, and audits everything. GOV2 ownership is
+  // preserved: no duplicate vocabularies, no minted entity, single resolver.
+
+  // Publish all approved proposals (or a given subset). Creates one release.
+  app.post("/api/admin/knowledge-review/publish", assertAdmin, async (req, res) => {
+    try {
+      const { publishApprovedDecisions, ReviewPackageError } = await import("./lib/knowledge-review-store");
+      const userId = (req.user as any)?.id ?? null;
+      const body = req.body ?? {};
+      const decisionIds = Array.isArray(body.decisionIds)
+        ? body.decisionIds.map((n: any) => parseInt(String(n), 10)).filter((n: number) => Number.isInteger(n) && n > 0)
+        : undefined;
+      const notes = typeof body.notes === "string" ? body.notes : null;
+      try {
+        res.json(await publishApprovedDecisions({ decisionIds, userId, notes, publishedAt: new Date() }));
+      } catch (e: any) {
+        if (e instanceof ReviewPackageError) return res.status(400).json({ message: e.message });
+        throw e;
+      }
+    } catch (err: any) {
+      console.error("[AdminKnowledgeReview] publish error:", err);
+      res.status(500).json({ message: err?.message || "Failed to publish" });
+    }
+  });
+
+  // List Knowledge Releases (newest first).
+  app.get("/api/admin/knowledge-review/releases", assertAdmin, async (_req, res) => {
+    try {
+      const { listReleases } = await import("./lib/knowledge-review-store");
+      res.json(await listReleases());
+    } catch (err: any) {
+      console.error("[AdminKnowledgeReview] releases GET error:", err);
+      res.status(500).json({ message: "Failed to load releases" });
+    }
+  });
+
+  // One release with its aliases, linked proposals, and audit trail.
+  app.get("/api/admin/knowledge-review/releases/:id", assertAdmin, async (req, res) => {
+    try {
+      const id = parseInt(String(req.params.id), 10);
+      if (!Number.isInteger(id) || id <= 0) return res.status(400).json({ message: "Invalid id" });
+      const { getReleaseDetail } = await import("./lib/knowledge-review-store");
+      const detail = await getReleaseDetail(id);
+      if (!detail) return res.status(404).json({ message: "Release not found" });
+      res.json(detail);
+    } catch (err: any) {
+      console.error("[AdminKnowledgeReview] release detail error:", err);
+      res.status(500).json({ message: "Failed to load release" });
+    }
+  });
+
+  // Roll a release back (non-destructive; reverts overlay + proposal states).
+  app.post("/api/admin/knowledge-review/releases/:id/rollback", assertAdmin, async (req, res) => {
+    try {
+      const id = parseInt(String(req.params.id), 10);
+      if (!Number.isInteger(id) || id <= 0) return res.status(400).json({ message: "Invalid id" });
+      const { rollbackRelease, ReviewPackageError } = await import("./lib/knowledge-review-store");
+      const userId = (req.user as any)?.id ?? null;
+      try {
+        res.json(await rollbackRelease(id, userId, new Date()));
+      } catch (e: any) {
+        if (e instanceof ReviewPackageError) return res.status(400).json({ message: e.message });
+        throw e;
+      }
+    } catch (err: any) {
+      console.error("[AdminKnowledgeReview] rollback error:", err);
+      res.status(500).json({ message: err?.message || "Failed to roll back release" });
+    }
+  });
+
+  // Knowledge Health dashboard metrics.
+  app.get("/api/admin/knowledge-review/health", assertAdmin, async (_req, res) => {
+    try {
+      const { getKnowledgeHealth } = await import("./lib/knowledge-review-store");
+      res.json(await getKnowledgeHealth());
+    } catch (err: any) {
+      console.error("[AdminKnowledgeReview] health GET error:", err);
+      res.status(500).json({ message: "Failed to load knowledge health" });
+    }
+  });
+
+  // ── KNOW2 — Nutrition claim evidence review ────────────────────────────────
+  //
+  // The per-claim approve/reject surface for nutrition health claims. Distinct
+  // from the Knowledge Review Workbench above, which governs VOCABULARY ALIASES
+  // and never touches claim evidence — KNOW1 finding F6 records that the two
+  // lifecycles are easily mistaken for one, so they are kept on separate routes
+  // with separate stores.
+  //
+  // Every write goes through knowledge-claim-review-store, the single authorised
+  // writer of the review columns. These routes validate and attribute; they
+  // contain no publication logic of their own.
+
+  app.get("/api/admin/knowledge-claims/summary", assertAdmin, async (_req, res) => {
+    try {
+      const { claimReviewSummary } = await import("./lib/knowledge-claim-review-store");
+      res.json({ summary: await claimReviewSummary() });
+    } catch (err: any) {
+      console.error("[AdminKnowledgeClaims] summary GET error:", err);
+      res.status(500).json({ message: "Failed to load claim review summary" });
+    }
+  });
+
+  // ANR1 review workbench: source and calculation review only. Decisions are
+  // appended to the existing Nutrition Knowledge evidence ledger; they do not
+  // activate or publish Companion runtime guidance.
+  app.get("/api/admin/nutrient-reference-review", assertAdmin, async (_req, res) => {
+    try {
+      const { listReferenceMethodCandidates, getReferenceMethodReviewHistory } = await import(
+        "./lib/knowledge-claim-review-store"
+      );
+      const [candidates, history] = await Promise.all([
+        Promise.resolve(listReferenceMethodCandidates()),
+        getReferenceMethodReviewHistory(),
+      ]);
+      const latestByMethod = new Map<string, any>();
+      for (const row of history) {
+        const methodId = (row.after as any)?.methodId;
+        const version = (row.after as any)?.version;
+        const key = typeof methodId === "string" && typeof version === "string" ? `${methodId}:${version}` : "";
+        if (key && !latestByMethod.has(key)) latestByMethod.set(key, row);
+      }
+      res.json({ methods: candidates.map(candidate => ({
+        ...candidate,
+        latestDecision: latestByMethod.get(`${candidate.method.id}:${candidate.method.version}`) ?? null,
+      })), history });
+    } catch (err: any) {
+      console.error("[AdminNutrientReferenceReview] list GET error:", err);
+      res.status(500).json({ message: "Failed to load nutrient reference review" });
+    }
+  });
+
+  app.post("/api/admin/nutrient-reference-review/:methodId/preview", assertAdmin, async (req, res) => {
+    try {
+      const { previewNutrientReferenceMethod } = await import("./intelligence/food-intelligence/nutrient-reference-engine");
+      if (req.body?.bodyMassUnit !== undefined && req.body.bodyMassUnit !== "kg" && req.body.bodyMassUnit !== "lb") {
+        return res.status(400).json({ message: "bodyMassUnit must be kg or lb when provided" });
+      }
+      if (req.body?.sourceSex !== undefined && req.body.sourceSex !== "male" && req.body.sourceSex !== "female") {
+        return res.status(400).json({ message: "sourceSex must match the method's source category" });
+      }
+      const result = previewNutrientReferenceMethod(String(req.params.methodId), {
+        ageYears: Number(req.body?.ageYears),
+        ...(req.body?.bodyMass === undefined ? {} : { bodyMass: Number(req.body.bodyMass) }),
+        ...(req.body?.bodyMassUnit === undefined ? {} : { bodyMassUnit: req.body.bodyMassUnit }),
+        exerciseConfirmed: req.body?.exerciseConfirmed === true,
+        muscleStrengthGoal: req.body?.muscleStrengthGoal === true,
+        ...(req.body?.sourceSex === undefined ? {} : { sourceSex: req.body.sourceSex }),
+      });
+      res.json(result);
+    } catch (err: any) {
+      console.error("[AdminNutrientReferenceReview] preview POST error:", err);
+      res.status(500).json({ message: "Failed to preview candidate method" });
+    }
+  });
+
+  app.post("/api/admin/nutrient-reference-review/:methodId/decision", assertAdmin, async (req, res) => {
+    try {
+      const { recordReferenceMethodDecision, ClaimReviewError } = await import("./lib/knowledge-claim-review-store");
+      const action = String(req.body?.action ?? "");
+      if (action !== "approve" && action !== "reject") return res.status(400).json({ message: "action must be approve or reject" });
+      const user = req.user as any;
+      const reviewer: string = user?.displayName?.trim() || user?.firstName?.trim() || user?.username?.trim() || "";
+      if (!reviewer) return res.status(400).json({ message: "Your account needs a name to attribute this review." });
+      try {
+        const decision = await recordReferenceMethodDecision({
+          methodId: String(req.params.methodId),
+          action,
+          reviewer,
+          reviewerUserId: user?.id ?? null,
+          reason: typeof req.body?.reason === "string" ? req.body.reason : null,
+          confirmations: req.body?.confirmations,
+        });
+        res.json(decision);
+      } catch (e: any) {
+        if (e instanceof ClaimReviewError) return res.status(e.status).json({ message: e.message });
+        throw e;
+      }
+    } catch (err: any) {
+      console.error("[AdminNutrientReferenceReview] decision POST error:", err);
+      res.status(500).json({ message: "Failed to record nutrient reference review" });
+    }
+  });
+
+  app.get("/api/admin/knowledge-claims", assertAdmin, async (req, res) => {
+    try {
+      const { listClaimsPage, isClaimEdge, CLAIM_EDGE_LABELS, CLAIM_EDGE_MEANINGS } = await import(
+        "./lib/knowledge-claim-review-store"
+      );
+      const edgeParam = req.query.edge ? String(req.query.edge) : undefined;
+      if (edgeParam && !isClaimEdge(edgeParam)) return res.status(400).json({ message: "Unknown claim edge" });
+
+      const statusParam = req.query.status ? String(req.query.status) : undefined;
+      if (statusParam && !["pending", "approved", "rejected"].includes(statusParam)) {
+        return res.status(400).json({ message: "Unknown status" });
+      }
+
+      const sourceStatusParam = req.query.sourceStatus ? String(req.query.sourceStatus) : undefined;
+      if (sourceStatusParam && !["all", "cited", "missing"].includes(sourceStatusParam)) {
+        return res.status(400).json({ message: "Unknown source status" });
+      }
+
+      const limitParam = req.query.limit === undefined ? 50 : Number.parseInt(String(req.query.limit), 10);
+      const offsetParam = req.query.offset === undefined ? 0 : Number.parseInt(String(req.query.offset), 10);
+      if (!Number.isInteger(limitParam) || limitParam < 1 || limitParam > 100) {
+        return res.status(400).json({ message: "Limit must be between 1 and 100" });
+      }
+      if (!Number.isInteger(offsetParam) || offsetParam < 0) {
+        return res.status(400).json({ message: "Offset must be zero or greater" });
+      }
+
+      const page = await listClaimsPage({
+        edge: edgeParam as any,
+        status: statusParam as any,
+        sourceStatus: sourceStatusParam as any,
+        citedOnly: req.query.citedOnly === "true",
+        limit: limitParam,
+        offset: offsetParam,
+      });
+      res.json({ ...page, labels: CLAIM_EDGE_LABELS, meanings: CLAIM_EDGE_MEANINGS });
+    } catch (err: any) {
+      console.error("[AdminKnowledgeClaims] list GET error:", err);
+      res.status(500).json({ message: "Failed to load claims" });
+    }
+  });
+
+  app.get("/api/admin/knowledge-claims/:edge/:id/history", assertAdmin, async (req, res) => {
+    try {
+      const { getClaim, getClaimHistory, isClaimEdge } = await import("./lib/knowledge-claim-review-store");
+      const edge = String(req.params.edge);
+      const id = parseInt(String(req.params.id), 10);
+      if (!isClaimEdge(edge)) return res.status(400).json({ message: "Unknown claim edge" });
+      if (!Number.isInteger(id) || id <= 0) return res.status(400).json({ message: "Invalid id" });
+
+      const claim = await getClaim(edge, id);
+      if (!claim) return res.status(404).json({ message: "Claim not found" });
+      res.json({ claim, history: await getClaimHistory(edge, id) });
+    } catch (err: any) {
+      console.error("[AdminKnowledgeClaims] history GET error:", err);
+      res.status(500).json({ message: "Failed to load claim history" });
+    }
+  });
+
+  app.get("/api/admin/knowledge-claims/decisions", assertAdmin, async (req, res) => {
+    try {
+      const { listRecentClaimDecisions } = await import("./lib/knowledge-claim-review-store");
+      const limit = req.query.limit ? parseInt(String(req.query.limit), 10) : 100;
+      res.json({ decisions: await listRecentClaimDecisions(limit) });
+    } catch (err: any) {
+      console.error("[AdminKnowledgeClaims] decisions GET error:", err);
+      res.status(500).json({ message: "Failed to load decision log" });
+    }
+  });
+
+  /**
+   * Record ONE reviewer's decision on ONE claim.
+   *
+   * There is deliberately no bulk endpoint. Approve-all-valid still exists, but
+   * only behind `npm run knowledge:signoff` — where a reviewer must read a
+   * printed list and type a confirmation flag. A bulk button on a web page is
+   * the rubber stamp KNOW1 finding F5 warns about at import scale, and a health
+   * claim approved by a mis-click is exactly what this workflow exists to
+   * prevent.
+   *
+   * THE REVIEWER'S NAME IS TAKEN FROM THEIR SESSION, NEVER FROM THE REQUEST
+   * BODY. A client-supplied reviewer name would let one operator sign a health
+   * claim in a colleague's name, which would make the attribution KNOW5
+   * established worthless precisely when it mattered.
+   */
+  app.post("/api/admin/knowledge-claims/:edge/:id/decision", assertAdmin, async (req, res) => {
+    try {
+      const { recordClaimDecision, ClaimReviewError, isClaimEdge } = await import(
+        "./lib/knowledge-claim-review-store"
+      );
+      const edge = String(req.params.edge);
+      const id = parseInt(String(req.params.id), 10);
+      const action = String(req.body?.action ?? "");
+
+      if (!isClaimEdge(edge)) return res.status(400).json({ message: "Unknown claim edge" });
+      if (!Number.isInteger(id) || id <= 0) return res.status(400).json({ message: "Invalid id" });
+      if (!["approve", "reject", "reopen"].includes(action)) {
+        return res.status(400).json({ message: "action must be approve, reject or reopen" });
+      }
+
+      const user = req.user as any;
+      const reviewer: string = user?.displayName?.trim() || user?.firstName?.trim() || user?.username?.trim() || "";
+      if (!reviewer) {
+        return res.status(400).json({
+          message:
+            "Your account has no name to attribute this decision to. A health claim decision must name its reviewer.",
+        });
+      }
+
+      try {
+        res.json(
+          await recordClaimDecision({
+            edge,
+            claimId: id,
+            action: action as any,
+            reviewer,
+            reviewerUserId: user?.id ?? null,
+            reason: typeof req.body?.reason === "string" ? req.body.reason : null,
+          }),
+        );
+      } catch (e: any) {
+        if (e instanceof ClaimReviewError) return res.status(e.status).json({ message: e.message });
+        throw e;
+      }
+    } catch (err: any) {
+      console.error("[AdminKnowledgeClaims] decision error:", err);
+      res.status(500).json({ message: err?.message || "Failed to record decision" });
+    }
+  });
+
+  app.post("/api/admin/knowledge-claims/:edge/:id/source", assertAdmin, async (req, res) => {
+    try {
+      const { recordClaimSourceChange, ClaimReviewError, isClaimEdge } = await import("./lib/knowledge-claim-review-store");
+      const edge = String(req.params.edge);
+      const id = parseInt(String(req.params.id), 10);
+      if (!isClaimEdge(edge)) return res.status(400).json({ message: "Unknown claim edge" });
+      if (!Number.isInteger(id) || id <= 0) return res.status(400).json({ message: "Invalid id" });
+      const user = req.user as any;
+      const reviewer: string = user?.displayName?.trim() || user?.firstName?.trim() || user?.username?.trim() || "";
+      try {
+        res.json(await recordClaimSourceChange({
+          edge, claimId: id, reviewer, reviewerUserId: user?.id ?? null,
+          sourceRef: req.body?.action === "attach" ? req.body?.sourceRef : undefined,
+          removeUrl: req.body?.action === "remove" && typeof req.body?.url === "string" ? req.body.url : undefined,
+        }));
+      } catch (e: any) {
+        if (e instanceof ClaimReviewError) return res.status(e.status).json({ message: e.message });
+        throw e;
+      }
+    } catch (err: any) {
+      console.error("[AdminKnowledgeClaims] source change error:", err);
+      res.status(500).json({ message: "Failed to record source change" });
+    }
+  });
+
+  // ── Canonical Publication Integrity (CPV1) — Platform verification ──────────
+  // Runs the continuous verification of the platform's canonical publication
+  // declarations against reality. The Admin → Publication Integrity page renders
+  // the report; the CLI script (npm run verify:publication) runs in CI/CD.
+
+  app.get("/api/admin/canonical-publication-integrity", assertAdmin, async (_req, res) => {
+    try {
+      const { runPublicationVerification } = await import("./verification/publication-verifier.js");
+      const report = await runPublicationVerification();
+      res.json(report);
+    } catch (err: any) {
+      console.error("[CanonicalPublicationIntegrity] verification error:", err);
+      res.status(500).json({ message: "Failed to run publication verification" });
+    }
+  });
+
+  // ── Benchmark Household World (INTQ6) — DEV-only admin operator API ───────────
+  // Wires the existing server/benchmark/ module (fixtures + deterministic seeder)
+  // to the Admin → Benchmark Households page. These routes own no benchmark logic:
+  // they read/reset canonical fixtures and execute runs through the one Companion
+  // seam (server/tests/benchmark/). Every entry point re-asserts the DEV-only guard.
+  // (BENCH1 — restores the missing route registration; see docs/implementation.)
+
+  app.get("/api/admin/benchmark-households", assertAdmin, async (_req, res) => {
+    try {
+      const { assertBenchmarkWorldAllowed, listBenchmarkHouseholdStates, BENCHMARK_WORLD_VERSION } =
+        await import("./benchmark/index.js");
+      assertBenchmarkWorldAllowed();
+      const households = await listBenchmarkHouseholdStates();
+      res.json({ version: BENCHMARK_WORLD_VERSION, households });
+    } catch (err: any) {
+      console.error("[BenchmarkWorld] list error:", err);
+      res.status(500).json({ message: err?.message ?? "Failed to load benchmark households" });
+    }
+  });
+
+  app.get("/api/admin/benchmark-households/:id", assertAdmin, async (req, res) => {
+    try {
+      const { assertBenchmarkWorldAllowed, getBenchmarkHouseholdDetail } =
+        await import("./benchmark/index.js");
+      assertBenchmarkWorldAllowed();
+      res.json(await getBenchmarkHouseholdDetail(String(req.params.id)));
+    } catch (err: any) {
+      console.error("[BenchmarkWorld] detail error:", err);
+      res.status(500).json({ message: err?.message ?? "Failed to load household detail" });
+    }
+  });
+
+  app.post("/api/admin/benchmark-households/seed", assertAdmin, async (_req, res) => {
+    try {
+      const { assertBenchmarkWorldAllowed, seedBenchmarkWorld } = await import("./benchmark/index.js");
+      assertBenchmarkWorldAllowed();
+      const results = await seedBenchmarkWorld();
+      res.json({ results });
+    } catch (err: any) {
+      console.error("[BenchmarkWorld] seed error:", err);
+      res.status(500).json({ message: err?.message ?? "Failed to seed benchmark world" });
+    }
+  });
+
+  app.post("/api/admin/benchmark-households/run-benchmark", assertAdmin, async (req, res) => {
+    try {
+      const { assertBenchmarkWorldAllowed, benchmarkHouseholdIds, resolveBenchmarkOwner, resetBenchmarkHousehold } =
+        await import("./benchmark/index.js");
+      assertBenchmarkWorldAllowed();
+      const { runBenchmark, makeCompanionTurnRunner, saveRun, compareHouseholds } =
+        await import("./tests/benchmark/index.js");
+
+      const mode = req.body?.mode === "full" ? "full" : "quick";
+      const requested = req.body?.households;
+      const ids: string[] = requested === "all" || !Array.isArray(requested)
+        ? [...benchmarkHouseholdIds()]
+        : requested;
+
+      const runs: Array<{
+        benchmarkHouseholdId: string; runId: string; headline: number;
+        honestGapRate: number; gatesFired: number; verdict: string; questionsScored: number;
+      }> = [];
+      const results: Awaited<ReturnType<typeof runBenchmark>>[] = [];
+
+      for (const id of ids) {
+        await resetBenchmarkHousehold(id);
+        const owner = await resolveBenchmarkOwner(id);
+        if (!owner) continue;
+        const prefs = await storage.getUserPreferences(owner.id).catch(() => undefined);
+        const personality = prefs?.companionPersonality ?? "default";
+        const runTurn = makeCompanionTurnRunner(owner, personality);
+        const result = await runBenchmark({
+          mode, runTurn, worldMode: "benchmark-world", householdLabel: id, baseline: null,
+        });
+        saveRun(result);
+        results.push(result);
+        runs.push({
+          benchmarkHouseholdId: id,
+          runId: result.runId,
+          headline: result.headline.score,
+          honestGapRate: result.headline.honestGapRate,
+          gatesFired: result.headline.gatesFired,
+          verdict: result.releaseReadiness.verdict,
+          questionsScored: result.headline.questionsScored,
+        });
+      }
+      // BENCH-COMPARE — the SAME pure merge the standalone /compare route uses, built here
+      // for free from the results this action already produced (no second run, no extra I/O).
+      const comparison = results.length > 1 ? compareHouseholds(results) : null;
+      res.json({ runs, comparison });
+    } catch (err: any) {
+      console.error("[BenchmarkWorld] run-benchmark error:", err);
+      res.status(500).json({ message: err?.message ?? "Benchmark run failed" });
+    }
+  });
+
+  // BENCH-COMPARE — merges already-saved run artifacts into one side-by-side view.
+  // Pure read: no household is reset and no benchmark is re-run.
+  app.get("/api/admin/benchmark-households/compare", assertAdmin, async (req, res) => {
+    try {
+      const { loadRun, compareHouseholds } = await import("./tests/benchmark/index.js");
+      const raw = req.query.runIds;
+      const runIds = (typeof raw === "string" ? raw.split(",") : Array.isArray(raw) ? raw.map(String) : [])
+        .map((id) => id.trim())
+        .filter(Boolean);
+      if (runIds.length === 0) {
+        return res.status(400).json({ message: "Provide runIds as a comma-separated query param." });
+      }
+      const results = runIds.map((id) => loadRun(id)).filter((r): r is NonNullable<typeof r> => r !== null);
+      res.json(compareHouseholds(results));
+    } catch (err: any) {
+      console.error("[BenchmarkWorld] compare error:", err);
+      res.status(500).json({ message: err?.message ?? "Failed to compare households" });
+    }
+  });
+
+  // BENCH-PROGRESS — real-time progress tracking for running benchmarks
+  app.get("/api/admin/benchmark-progress", assertAdmin, async (_req, res) => {
+    try {
+      const { benchmarkProgress } = await import("./intelligence/observation/benchmark-progress.js");
+      const progress = benchmarkProgress.getProgress();
+      res.json({
+        ...progress,
+        estimatedCompletionTime: progress.startTime && progress.isRunning
+          ? new Date(Date.now() + progress.estimatedRemainingMs).toISOString()
+          : null,
+      });
+    } catch (err: any) {
+      console.error("[BenchmarkProgress] read error:", err);
+      res.status(500).json({ message: err?.message ?? "Failed to read benchmark progress" });
+    }
+  });
+
+  app.post("/api/admin/benchmark-households/:id/reset", assertAdmin, async (req, res) => {
+    try {
+      const { assertBenchmarkWorldAllowed, resetBenchmarkHousehold } = await import("./benchmark/index.js");
+      assertBenchmarkWorldAllowed();
+      res.json(await resetBenchmarkHousehold(String(req.params.id)));
+    } catch (err: any) {
+      console.error("[BenchmarkWorld] reset error:", err);
+      res.status(500).json({ message: err?.message ?? "Failed to reset household" });
+    }
+  });
+
+  app.post("/api/admin/benchmark-households/:id/impersonate", assertAdmin, async (req, res) => {
+    try {
+      const { assertBenchmarkWorldAllowed, resolveBenchmarkOwner } = await import("./benchmark/index.js");
+      assertBenchmarkWorldAllowed();
+      const id = String(req.params.id);
+      const owner = await resolveBenchmarkOwner(id);
+      if (!owner) return res.status(404).json({ message: "Benchmark household not seeded — seed it first." });
+      const adminUserId = (req.user as any).id;
+      req.login(owner, { keepSessionInfo: true } as any, (err: any) => {
+        if (err) {
+          console.error("[BenchmarkWorld] impersonate login error:", err);
+          return res.status(500).json({ message: "Impersonation failed" });
+        }
+        (req.session as any).benchmarkImpersonation = { adminUserId, benchmarkHouseholdId: id };
+        req.session.save((saveErr) => {
+          if (saveErr) return res.status(500).json({ message: "Impersonation failed" });
+          res.json({ ok: true, benchmarkHouseholdId: id });
+        });
+      });
+    } catch (err: any) {
+      console.error("[BenchmarkWorld] impersonate error:", err);
+      res.status(500).json({ message: err?.message ?? "Impersonation failed" });
+    }
+  });
+
+  // ── Development World (DEVWORLD3) — DEV-only, READ-ONLY admin view ───────────
+  // Displays the 50 Development World households DEVWORLD2 imported. These routes
+  // own no world logic and no write path: GET-only, no seed / reset / impersonate.
+  // Each re-asserts the DEV-only guard. See server/development-world/ and
+  // docs/implementation/development_world/DEVWORLD3_DEVELOPMENT_WORLD_ADMIN_HOUSEHOLDS.md.
+
+  app.get("/api/admin/development-world", assertAdmin, async (_req, res) => {
+    try {
+      const { assertDevelopmentWorldAllowed, listDevelopmentWorldHouseholdStates, DEVELOPMENT_WORLD_VERSION, developmentWorldValidation } =
+        await import("./development-world/index.js");
+      assertDevelopmentWorldAllowed();
+      const households = await listDevelopmentWorldHouseholdStates();
+      res.json({ version: DEVELOPMENT_WORLD_VERSION(), validation: developmentWorldValidation(), households });
+    } catch (err: any) {
+      console.error("[DevelopmentWorld] list error:", err);
+      res.status(500).json({ message: err?.message ?? "Failed to load development world households" });
+    }
+  });
+
+  app.get("/api/admin/development-world/:id", assertAdmin, async (req, res) => {
+    try {
+      const { assertDevelopmentWorldAllowed, getDevelopmentWorldHouseholdDetail } =
+        await import("./development-world/index.js");
+      assertDevelopmentWorldAllowed();
+      res.json(await getDevelopmentWorldHouseholdDetail(String(req.params.id)));
+    } catch (err: any) {
+      console.error("[DevelopmentWorld] detail error:", err);
+      res.status(500).json({ message: err?.message ?? "Failed to load household detail" });
+    }
+  });
+
+  // Session-scoped impersonation status + return-to-admin (the current session may
+  // be the benchmark user, whose role is "user" — so these are not assertAdmin).
+  app.get("/api/benchmark-impersonation", (req, res) => {
+    const imp = (req.session as any)?.benchmarkImpersonation;
+    res.json({ impersonating: Boolean(imp), benchmarkHouseholdId: imp?.benchmarkHouseholdId });
+  });
+
+  app.post("/api/benchmark-impersonation/stop", async (req, res) => {
+    try {
+      const imp = (req.session as any)?.benchmarkImpersonation;
+      if (!imp) return res.json({ ok: true });
+      const admin = await storage.getUser(imp.adminUserId);
+      if (!admin) return res.status(500).json({ message: "Original admin session could not be restored" });
+      req.login(admin, { keepSessionInfo: true } as any, (err: any) => {
+        if (err) {
+          console.error("[BenchmarkWorld] stop-impersonation login error:", err);
+          return res.status(500).json({ message: "Failed to return to admin" });
+        }
+        delete (req.session as any).benchmarkImpersonation;
+        req.session.save((saveErr) => {
+          if (saveErr) return res.status(500).json({ message: "Failed to return to admin" });
+          res.json({ ok: true });
+        });
+      });
+    } catch (err: any) {
+      console.error("[BenchmarkWorld] stop-impersonation error:", err);
+      res.status(500).json({ message: err?.message ?? "Failed to return to admin" });
+    }
+  });
+
+  // ── Intelligence → Benchmark dashboard (INTQ4/INTQ5) — admin-only ─────────────
+  // Wires the Admin → Intelligence page (admin-intelligence-page.tsx) to the
+  // already-existing benchmark engine + append-only history (server/tests/benchmark/).
+  // Unlike the Benchmark Household World routes above, this runs a single-world
+  // benchmark against the acting admin's OWN live household through the one Companion
+  // seam; it seeds nothing, so it carries no DEV-only world guard — only assertAdmin.
+  // These routes own no benchmark logic and change no scoring: they resolve bundle
+  // provenance, serve saved run artefacts/reports, and execute runs via the engine.
+  // (BENCH1B — restores the missing route registration; see docs/implementation.)
+
+  app.get("/api/intelligence/benchmark/bundle", assertAdmin, async (_req, res) => {
+    try {
+      const { resolveBundle, resolveProvenance, bundleVersionLabel } = await import("./tests/benchmark/index.js");
+      const bundle = resolveBundle();
+      res.json({ bundleVersion: bundleVersionLabel(bundle), bundle, subject: resolveProvenance() });
+    } catch (err: any) {
+      console.error("[Benchmark] bundle error:", err);
+      res.status(500).json({ message: err?.message ?? "Failed to resolve benchmark bundle" });
+    }
+  });
+
+  app.get("/api/intelligence/benchmark/runs", assertAdmin, async (_req, res) => {
+    try {
+      const { listRuns } = await import("./tests/benchmark/index.js");
+      res.json({ runs: listRuns() });
+    } catch (err: any) {
+      console.error("[Benchmark] runs error:", err);
+      res.status(500).json({ message: err?.message ?? "Failed to load benchmark runs" });
+    }
+  });
+
+  app.get("/api/intelligence/benchmark/runs/:id/report", assertAdmin, async (req, res) => {
+    try {
+      const { loadReport } = await import("./tests/benchmark/index.js");
+      const runId = String(req.params.id);
+      const report = loadReport(runId);
+      if (report === null) return res.status(404).json({ message: "Run report not found" });
+      // Correct, safe artefact filename derived from the run id (already dash-delimited).
+      const safeId = runId.replace(/[^A-Za-z0-9._-]/g, "_");
+      const filename = `benchmark-report-${safeId}.md`;
+      // Default is inline (view in a tab, unchanged). `?download` forces a save with the
+      // named file — the same artefact bytes either way (no content change).
+      const disposition = req.query.download !== undefined ? "attachment" : "inline";
+      res.setHeader("Content-Disposition", `${disposition}; filename="${filename}"`);
+      res.type("text/markdown").send(report);
+    } catch (err: any) {
+      console.error("[Benchmark] report error:", err);
+      res.status(500).json({ message: err?.message ?? "Failed to load benchmark report" });
+    }
+  });
+
+  app.get("/api/intelligence/benchmark/runs/:id", assertAdmin, async (req, res) => {
+    try {
+      const { loadRun } = await import("./tests/benchmark/index.js");
+      const run = loadRun(String(req.params.id));
+      if (!run) return res.status(404).json({ message: "Run not found" });
+      res.json(run);
+    } catch (err: any) {
+      console.error("[Benchmark] run detail error:", err);
+      res.status(500).json({ message: err?.message ?? "Failed to load benchmark run" });
+    }
+  });
+
+  app.post("/api/intelligence/benchmark/run", assertAdmin, async (req, res) => {
+    try {
+      const { runBenchmark, makeCompanionTurnRunner, saveRun, resolveBundle, bundleVersionLabel, selectBaseline } =
+        await import("./tests/benchmark/index.js");
+
+      const requested = req.body?.mode;
+      const mode = requested === "full" || requested === "certification" ? requested : "quick";
+
+      const user = req.user as any;
+      const prefs = await storage.getUserPreferences(user.id).catch(() => undefined);
+      const personality = prefs?.companionPersonality ?? "default";
+
+      // Compare a single-world run against the most recent comparable scored run — the
+      // trend/movement panels are the page's whole point (engine handles a null baseline).
+      const baseline = mode === "certification" ? null : selectBaseline(bundleVersionLabel(resolveBundle()));
+
+      const runTurn = makeCompanionTurnRunner(user, personality);
+      const result = await runBenchmark({ mode, runTurn, worldMode: "single-world", householdLabel: "live", baseline });
+      saveRun(result);
+      res.json(result);
+    } catch (err: any) {
+      console.error("[Benchmark] run error:", err);
+      res.status(500).json({ message: err?.message ?? "Benchmark run failed" });
+    }
+  });
+
+  app.get("/api/intelligence/benchmark/progress", assertAdmin, async (_req, res) => {
+    const { benchmarkProgress } = await import("./intelligence/observation/benchmark-progress.js");
+    res.json(benchmarkProgress.getProgress());
+  });
+
   // ── Scan (OCR + Parse) ───────────────────────────────────────────────────────
 
   const scanUpload = multer({
@@ -8374,6 +10053,342 @@ Example output: [{"productName":"Chicken breast","quantity":null,"unit":null},{"
 
   // ── Household Management API ─────────────────────────────────────────────────
 
+  // ─── COMM1 — Community Foundation (SoT D37) ────────────────────────────
+  //
+  // Every route below resolves the acting household from the SESSION via
+  // `getHouseholdForUser`. No route accepts a household id from the client, so
+  // acting-as-another-household has no code path. Authorisation beyond
+  // membership (who may invite, who may revoke) is enforced inside the owning
+  // service, not here — the route is a thin transport over `server/lib/community.ts`.
+
+  /** The communities this household belongs to. */
+  app.get("/api/community", async (req, res) => {
+    if (!req.isAuthenticated()) return res.sendStatus(401);
+    try {
+      const householdId = await getHouseholdForUser(req.user!.id);
+      const communities = await community.getCommunitiesForHousehold(householdId);
+      res.json(communities.map(c => ({ id: c.id, name: c.name, kind: c.kind })));
+    } catch (error) {
+      console.error("[COMM1] list communities failed:", error);
+      res.status(500).json({ error: "Could not load communities" });
+    }
+  });
+
+  /** Create a community. The creating household becomes its owner. */
+  app.post("/api/community", async (req, res) => {
+    if (!req.isAuthenticated()) return res.sendStatus(401);
+    try {
+      const name = typeof req.body?.name === "string" ? req.body.name.trim() : "";
+      if (!name) return res.status(400).json({ error: "A community needs a name" });
+      const householdId = await getHouseholdForUser(req.user!.id);
+      const created = await community.createCommunity(name, householdId);
+      res.status(201).json({ id: created.id, name: created.name, kind: created.kind });
+    } catch (error) {
+      console.error("[COMM1] create community failed:", error);
+      res.status(500).json({ error: "Could not create community" });
+    }
+  });
+
+  /**
+   * One community's members — IDS AND ROLES ONLY.
+   *
+   * A community this household is not in returns 404, the SAME response as one
+   * that does not exist. A distinguishable answer would let any household probe
+   * for the existence of communities it does not belong to.
+   */
+  app.get("/api/community/:id/members", async (req, res) => {
+    if (!req.isAuthenticated()) return res.sendStatus(401);
+    try {
+      const communityId = Number(req.params.id);
+      if (!Number.isInteger(communityId)) return res.status(400).json({ error: "Invalid community" });
+      const householdId = await getHouseholdForUser(req.user!.id);
+      const found = await community.getCommunityForMember(communityId, householdId);
+      if (!found) return res.status(404).json({ error: "Not found" });
+      const members = await community.getMemberHouseholds(communityId, householdId);
+      res.json({
+        communityId,
+        memberCount: members.length,
+        members: members.map(m => ({ householdId: m.householdId, role: m.role })),
+      });
+    } catch (error) {
+      console.error("[COMM1] list members failed:", error);
+      res.status(500).json({ error: "Could not load members" });
+    }
+  });
+
+  /** Invite a household. Requires community role 'admin' (enforced in the owner). */
+  app.post("/api/community/:id/invitations", async (req, res) => {
+    if (!req.isAuthenticated()) return res.sendStatus(401);
+    try {
+      const communityId = Number(req.params.id);
+      const invitedHouseholdId = Number(req.body?.householdId);
+      if (!Number.isInteger(communityId) || !Number.isInteger(invitedHouseholdId)) {
+        return res.status(400).json({ error: "Invalid request" });
+      }
+      const householdId = await getHouseholdForUser(req.user!.id);
+      const result = await community.inviteHousehold(communityId, invitedHouseholdId, householdId);
+      if (!result.ok) return res.status(403).json({ error: result.reason });
+      res.status(201).json({
+        id: result.invitation.id,
+        // The token is returned ONCE, to the inviter, so they can pass it on.
+        // It is never readable again from any list endpoint.
+        token: result.invitation.token,
+        expiresAt: result.invitation.expiresAt,
+      });
+    } catch (error) {
+      console.error("[COMM1] invite failed:", error);
+      res.status(500).json({ error: "Could not create invitation" });
+    }
+  });
+
+  /** Pending invitations addressed to this household. Never returns tokens. */
+  app.get("/api/community/invitations", async (req, res) => {
+    if (!req.isAuthenticated()) return res.sendStatus(401);
+    try {
+      const householdId = await getHouseholdForUser(req.user!.id);
+      const invitations = await community.getPendingInvitations(householdId);
+      res.json(invitations.map(i => ({ id: i.id, communityId: i.communityId, expiresAt: i.expiresAt })));
+    } catch (error) {
+      console.error("[COMM1] list invitations failed:", error);
+      res.status(500).json({ error: "Could not load invitations" });
+    }
+  });
+
+  /** Accept an invitation. The token alone is not sufficient — see the owner. */
+  app.post("/api/community/invitations/accept", async (req, res) => {
+    if (!req.isAuthenticated()) return res.sendStatus(401);
+    try {
+      const token = typeof req.body?.token === "string" ? req.body.token : "";
+      if (!token) return res.status(400).json({ error: "Invalid invitation" });
+      const householdId = await getHouseholdForUser(req.user!.id);
+      const result = await community.acceptInvitation(token, householdId);
+      if (!result.ok) return res.status(403).json({ error: result.reason });
+      res.json({ communityId: result.membership.communityId, role: result.membership.role });
+    } catch (error) {
+      console.error("[COMM1] accept invitation failed:", error);
+      res.status(500).json({ error: "Could not accept invitation" });
+    }
+  });
+
+  /** Decline an invitation. */
+  app.post("/api/community/invitations/decline", async (req, res) => {
+    if (!req.isAuthenticated()) return res.sendStatus(401);
+    try {
+      const token = typeof req.body?.token === "string" ? req.body.token : "";
+      if (!token) return res.status(400).json({ error: "Invalid invitation" });
+      const householdId = await getHouseholdForUser(req.user!.id);
+      const result = await community.declineInvitation(token, householdId);
+      if (!result.ok) return res.status(403).json({ error: result.reason });
+      res.json({ ok: true });
+    } catch (error) {
+      console.error("[COMM1] decline invitation failed:", error);
+      res.status(500).json({ error: "Could not decline invitation" });
+    }
+  });
+
+  /** Revoke a pending invitation. Requires community role 'admin'. */
+  app.delete("/api/community/invitations/:invitationId", async (req, res) => {
+    if (!req.isAuthenticated()) return res.sendStatus(401);
+    try {
+      const invitationId = Number(req.params.invitationId);
+      if (!Number.isInteger(invitationId)) return res.status(400).json({ error: "Invalid invitation" });
+      const householdId = await getHouseholdForUser(req.user!.id);
+      const result = await community.revokeInvitation(invitationId, householdId);
+      if (!result.ok) return res.status(403).json({ error: result.reason });
+      res.json({ ok: true });
+    } catch (error) {
+      console.error("[COMM1] revoke invitation failed:", error);
+      res.status(500).json({ error: "Could not revoke invitation" });
+    }
+  });
+
+  /** Leave a community. Soft departure; refuses to strand a community with no owner. */
+  app.post("/api/community/:id/leave", async (req, res) => {
+    if (!req.isAuthenticated()) return res.sendStatus(401);
+    try {
+      const communityId = Number(req.params.id);
+      if (!Number.isInteger(communityId)) return res.status(400).json({ error: "Invalid community" });
+      const householdId = await getHouseholdForUser(req.user!.id);
+      const result = await community.leaveCommunity(communityId, householdId);
+      if (!result.ok) return res.status(400).json({ error: result.reason });
+      res.json({ ok: true });
+    } catch (error) {
+      console.error("[COMM1] leave community failed:", error);
+      res.status(500).json({ error: "Could not leave community" });
+    }
+  });
+
+  // ═══════════════════════════════════════════════════════════════════════
+  // COMM1A — HOUSEHOLD INVITATION & REFERRAL (SoT Domain 38)
+  // ═══════════════════════════════════════════════════════════════════════
+  //
+  // Six routes. None of them accepts or returns a household id, and none of
+  // them returns an invitation token: the token exists only in the email sent
+  // to the invited address (see server/email/index.ts).
+  //
+  // Exactly one is public — the preview — because the person holding a link
+  // has no account yet, which is the entire problem COMM1A exists to solve.
+
+  /**
+   * Invite an email address to THA, and optionally to one of the caller's
+   * communities.
+   *
+   * ⚠️ THE RESPONSE IS IDENTICAL whether or not that address already belongs to
+   * a THA household. Anything else would turn this route into an oracle for
+   * "is this person a customer?", which is household enumeration wearing a
+   * different hat.
+   */
+  app.post("/api/invitations", async (req, res) => {
+    if (!req.isAuthenticated()) return res.sendStatus(401);
+    try {
+      const email = typeof req.body?.email === "string" ? req.body.email : "";
+      const rawCommunity = req.body?.communityId;
+      const communityId =
+        rawCommunity === undefined || rawCommunity === null ? null : Number(rawCommunity);
+      if (communityId !== null && !Number.isInteger(communityId)) {
+        return res.status(400).json({ error: "Invalid request" });
+      }
+
+      const householdId = await getHouseholdForUser(req.user!.id);
+      const result = await householdInvitation.createInvitation({
+        invitedByHouseholdId: householdId,
+        inviterEmail: req.user!.username,
+        email,
+        communityId,
+      });
+
+      if (!result.ok) return res.status(400).json({ error: result.reason });
+
+      // The token leaves the building exactly once, addressed to the invited
+      // party. If SMTP is unconfigured the send fails soft (dev), and the
+      // invitation still exists — but the household is told plainly rather
+      // than being left to believe a link went out that did not.
+      const sent = await sendHouseholdInvitationEmail(email, result.token, {
+        communityName:
+          communityId !== null
+            ? (await community.getCommunityForMember(communityId, householdId))?.name ?? null
+            : null,
+      });
+
+      res.status(201).json({
+        id: result.invitation.id,
+        invitedEmail: result.invitation.invitedEmail,
+        kind: result.invitation.kind,
+        expiresAt: result.invitation.expiresAt,
+        delivered: sent.success,
+      });
+    } catch (error) {
+      console.error("[COMM1A] create invitation failed:", error);
+      res.status(500).json({ error: "Could not send that invitation" });
+    }
+  });
+
+  /** The caller's own sent invitations. No tokens. */
+  app.get("/api/invitations", async (req, res) => {
+    if (!req.isAuthenticated()) return res.sendStatus(401);
+    try {
+      const householdId = await getHouseholdForUser(req.user!.id);
+      res.json(await householdInvitation.getInvitationsSent(householdId));
+    } catch (error) {
+      console.error("[COMM1A] list invitations failed:", error);
+      res.status(500).json({ error: "Could not load invitations" });
+    }
+  });
+
+  /**
+   * PUBLIC — what the holder of a link may see before they have an account.
+   *
+   * Returns 404 for invalid, expired, revoked, declined and already-spent
+   * alike: one answer, so this cannot be used as an oracle. The email is
+   * MASKED — enough to know which address to sign up with, not enough to be a
+   * contact harvested from a forwarded link.
+   */
+  app.get("/api/invitations/:token/preview", async (req, res) => {
+    try {
+      const preview = await householdInvitation.previewByToken(String(req.params.token));
+      if (!preview) return res.status(404).json({ error: "Not found" });
+      res.json(preview);
+    } catch (error) {
+      console.error("[COMM1A] preview invitation failed:", error);
+      res.status(500).json({ error: "Could not load that invitation" });
+    }
+  });
+
+  /**
+   * Accept as an ALREADY-EXISTING household.
+   *
+   * A household that was already here is NOT a referral — no attribution is
+   * recorded on this path. They were not referred; they were already using
+   * THA, and paying a reward for them later would be attribution THA invented.
+   *
+   * For a community invitation this returns the COMM1 token, which the Orchard
+   * then presents as its gate. Membership is completed by that explicit
+   * acceptance, never by this call.
+   */
+  app.post("/api/invitations/:token/accept", async (req, res) => {
+    if (!req.isAuthenticated()) return res.sendStatus(401);
+    try {
+      const householdId = await getHouseholdForUser(req.user!.id);
+      const redeemed = await householdInvitation.redeemInvitation({
+        token: String(req.params.token),
+        acceptingHouseholdId: householdId,
+        acceptingEmail: req.user!.username,
+      });
+      if (!redeemed.ok) return res.status(403).json({ error: redeemed.reason });
+
+      if (redeemed.redeemed.kind === "community") {
+        const issued = await householdInvitation.issueCommunityInvitationFor(redeemed.redeemed, householdId);
+        if (!issued.ok) return res.status(409).json({ error: issued.reason });
+        return res.json({ kind: "community", communityToken: issued.communityToken });
+      }
+
+      res.json({ kind: "tha" });
+    } catch (error) {
+      console.error("[COMM1A] accept invitation failed:", error);
+      res.status(500).json({ error: "Could not accept that invitation" });
+    }
+  });
+
+  /** Withdraw one you sent. "Not yours" and "does not exist" answer alike. */
+  app.delete("/api/invitations/:id", async (req, res) => {
+    if (!req.isAuthenticated()) return res.sendStatus(401);
+    try {
+      const invitationId = Number(req.params.id);
+      if (!Number.isInteger(invitationId)) return res.status(400).json({ error: "Invalid invitation" });
+      const householdId = await getHouseholdForUser(req.user!.id);
+      const result = await householdInvitation.revokeInvitation(invitationId, householdId);
+      if (!result.ok) return res.status(403).json({ error: result.reason });
+      res.json({ ok: true });
+    } catch (error) {
+      console.error("[COMM1A] revoke invitation failed:", error);
+      res.status(500).json({ error: "Could not withdraw that invitation" });
+    }
+  });
+
+  /**
+   * The caller's own referral standing — COUNTS AND STATUSES ONLY.
+   *
+   * No referred household's id, name or address is returned, because a
+   * household learning that its invitations landed must not thereby gain a
+   * directory of the homes that accepted them.
+   *
+   * ⚠️ NO COMMERCIAL FIGURE APPEARS HERE. No amount, percentage, saving, term
+   * or discount — Commercial Rule C3 forbids a price claim without configured
+   * pricing, and pricing is unconfigured platform-wide. This route reports that
+   * a referral happened; it says nothing about what it is worth, because
+   * nothing in THA can currently answer that.
+   */
+  app.get("/api/referrals/summary", async (req, res) => {
+    if (!req.isAuthenticated()) return res.sendStatus(401);
+    try {
+      const householdId = await getHouseholdForUser(req.user!.id);
+      res.json(await referral.getReferralSummary(householdId));
+    } catch (error) {
+      console.error("[COMM1A] referral summary failed:", error);
+      res.status(500).json({ error: "Could not load referrals" });
+    }
+  });
+
   app.get("/api/household", async (req, res) => {
     if (!req.isAuthenticated()) return res.sendStatus(401);
     try {
@@ -8386,6 +10401,12 @@ Example output: [{"productName":"Chicken breast","quantity":null,"unit":null},{"
         name: household.name,
         inviteCode: household.inviteCode,
         myRole: myMembership?.member.role ?? "member",
+        // CONV1 P5 / SCH-1: the household's own zone, surfaced so the household can
+        // SEE what THA believes and correct it (PATCH /api/household/time-zone).
+        // A correction path nobody can read is not a correction path. `null` is
+        // shown as null — THA never presents its declared default as though the
+        // household had stated it (CP8).
+        timeZone: household.timeZone,
         members: members.map(({ member, user }) => ({
           userId: member.userId,
           displayName: user.displayName || user.username,
@@ -8402,12 +10423,18 @@ Example output: [{"productName":"Chicken breast","quantity":null,"unit":null},{"
   app.post("/api/household", async (req, res) => {
     if (!req.isAuthenticated()) return res.sendStatus(401);
     try {
-      const { name } = z.object({ name: z.string().min(1).max(100) }).parse(req.body);
+      // CONV1 P5 / SCH-1: the device may DETECT the household's zone at signup
+      // (HT12 — the client may detect the zone and supply the instant; it may
+      // never decide the day). It is optional and unvalidated ids are dropped to
+      // NULL by the write door, never stored and never defaulted.
+      const { name, timeZone } = z
+        .object({ name: z.string().min(1).max(100), timeZone: z.string().max(64).optional() })
+        .parse(req.body);
       const existing = await storage.getHouseholdByUser(req.user!.id);
       if (existing) {
         return res.status(400).json({ message: "You already have an active household." });
       }
-      const household = await storage.createHouseholdForUser(req.user!.id, name);
+      const household = await storage.createHouseholdForUser(req.user!.id, name, timeZone ?? null);
       res.status(201).json(household);
     } catch (err) {
       if (err instanceof z.ZodError) return res.status(400).json({ message: err.errors[0].message });
@@ -8465,6 +10492,32 @@ Example output: [{"productName":"Chicken breast","quantity":null,"unit":null},{"
     }
   });
 
+  // CONV1 P5 / SCH-1 — the household's correction path for its own zone.
+  //
+  // A zone detected at signup is a DEVICE'S GUESS; the household is always
+  // believed over it. Without this door the column would be a fact THA inferred
+  // and nobody could correct — which is the shape CP8 forbids, with a schema.
+  // No consumer reads the zone yet: converging them is Phase 3 (CONV1 P6).
+  app.patch("/api/household/time-zone", async (req, res) => {
+    if (!req.isAuthenticated()) return res.sendStatus(401);
+    try {
+      const { timeZone } = z.object({ timeZone: z.string().min(1).max(64) }).parse(req.body);
+      const householdId = await getHouseholdForUser(req.user!.id);
+      const updated = await storage.setHouseholdTimeZone(req.user!.id, householdId, timeZone);
+      res.json({ id: updated.id, timeZone: updated.timeZone });
+    } catch (err: any) {
+      if (err instanceof z.ZodError) return res.status(400).json({ message: err.errors[0].message });
+      if (err?.message === "UNKNOWN_ZONE") {
+        return res.status(400).json({ message: "Not a recognised time zone." });
+      }
+      if (err?.message === "NOT_OWNER") {
+        return res.status(403).json({ message: "Only the household owner can change the household's time zone." });
+      }
+      console.error("[Household] TIME ZONE error:", err);
+      res.status(500).json({ message: "Failed to update the household's time zone" });
+    }
+  });
+
   app.delete("/api/household/members/:userId", async (req, res) => {
     if (!req.isAuthenticated()) return res.sendStatus(401);
     try {
@@ -8508,40 +10561,31 @@ Example output: [{"productName":"Chicken breast","quantity":null,"unit":null},{"
   // ── Household Eaters (Phase 2) ────────────────────────────────────────────────
 
   // List all eaters in the current user's household.
-  // Lazily syncs adult household members into household_eaters on every read.
+  // CONV1 P4 (WRITE-3): this is a pure read. Eater rows are created at the membership
+  // events (signup, join, leave, removal) — no longer lazily inside this GET.
   app.get("/api/household/eaters", async (req, res) => {
     if (!req.isAuthenticated()) return res.sendStatus(401);
     try {
       const householdId = await getHouseholdForUser(req.user!.id);
-      await storage.syncMembersAsEaters(householdId);
       const rows = await storage.getHouseholdEaters(householdId);
       const { dbEaterToHouseholdEater } = await import("@shared/household-eater.js");
-      const eaters = rows.map(dbEaterToHouseholdEater);
-
-      // Enrich adult rows with profile-derived dietary data at read time.
-      // Adult rows in household_eaters store empty arrays by design; the authoritative
-      // source is the user's profile (users table only). Nothing is written.
-      // defaultDietTypes ← users.diet_pattern only (no user_preferences lookup)
-      // hardRestrictions ← users.diet_restrictions only
-      const enriched = await Promise.all(eaters.map(async (eater) => {
-        if (eater.userId == null) return eater; // child — use stored values unchanged
-
-        const userRow = await storage.getUser(eater.userId);
-
-        let defaultDietTypes: string[];
-        if (userRow?.dietPattern) {
-          const mapped = DIET_PATTERN_TO_DIET_TYPE[userRow.dietPattern];
-          defaultDietTypes = mapped ? [mapped] : [userRow.dietPattern];
-        } else {
-          defaultDietTypes = [];
-        }
-
-        const hardRestrictions: string[] = userRow?.dietRestrictions ?? [];
-
-        return { ...eater, defaultDietTypes, hardRestrictions };
-      }));
-
-      res.json(enriched);
+      const { hasCurrentHealthContextConsent } = await import("./privacy/health-context-consent.js");
+      const mayReadReportedHealthContext = await hasCurrentHealthContextConsent(req.user!.id);
+      // CONV1 P4 (READ-1): the read-time profile enrichment is deleted. Every eater
+      // row — account-backed or not — stores its own diets and restrictions; it IS
+      // the canonical owner (OWN-1), so the stored values are served unchanged.
+      res.json(rows.map((row) => ({
+        ...dbEaterToHouseholdEater(row),
+        // Child/dependent reports are shared with active household adults under
+        // the consent wording. An adult's own context remains private to their
+        // /api/profile response and is never exposed through this shared list.
+        reportedHealthContext: mayReadReportedHealthContext && row.userId == null
+          ? (row.reportedHealthContext ?? []).map(({ id, fact, reportedAt }) => ({ id, fact, reportedAt }))
+          : [],
+        nutritionFocuses: mayReadReportedHealthContext && row.userId == null
+          ? (row.nutritionFocuses ?? []).map(({ id, focus, reportedAt }) => ({ id, focus, reportedAt }))
+          : [],
+      })));
     } catch (err) {
       console.error("[HouseholdEaters] GET error:", err);
       res.status(500).json({ message: "Failed to fetch household eaters" });
@@ -8556,8 +10600,23 @@ Example output: [{"productName":"Chicken breast","quantity":null,"unit":null},{"
       const parsed = z.object({
         displayName: z.string().min(1).max(100),
         defaultDietTypes: z.array(z.string()).optional(),
-        hardRestrictions: z.array(z.string()).optional(),
+        // SURF1B2 — a child's eater row is the canonical owner of their allergens.
+        hardRestrictions: hardRestrictionsSchema.optional(),
+        // Household-member-age categorization — gated behind its own consent, below.
+        dateOfBirth: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).nullable().optional(),
+        ageYears: z.number().int().min(0).max(130).nullable().optional(),
+        manualCategory: z.enum(["adult", "child", "baby"]).nullable().optional(),
+      }).refine(d => !(d.dateOfBirth != null && d.ageYears != null), {
+        message: "Provide at most one of dateOfBirth or ageYears, not both",
       }).parse(req.body);
+
+      if (parsed.dateOfBirth !== undefined || parsed.ageYears !== undefined || parsed.manualCategory !== undefined) {
+        const { hasHouseholdMemberAgeConsent } = await import("./privacy/household-member-age-consent.js");
+        if (!(await hasHouseholdMemberAgeConsent(req.user!.id))) {
+          return res.status(403).json({ message: "household-member-age consent required" });
+        }
+      }
+
       const row = await storage.createHouseholdEater(householdId, parsed);
       const { dbEaterToHouseholdEater } = await import("@shared/household-eater.js");
       res.status(201).json(dbEaterToHouseholdEater(row));
@@ -8568,7 +10627,11 @@ Example output: [{"productName":"Chicken breast","quantity":null,"unit":null},{"
     }
   });
 
-  // Edit an existing child eater (kind === "child") — adults are synced from accounts.
+  // Edit an eater. CONV1 P4 (WRITE-2): the 403 that blocked account-backed rows is
+  // lifted — the eater row is the canonical owner of EVERY member's diet (Register
+  // Domain 16; Principle 2), and a household may now correct any member's declared
+  // diets and restrictions on the row that owns them. The old 403 existed to enforce
+  // the retired ownership inversion ("the profile is authoritative for adults").
   app.patch("/api/household/eaters/:eaterId", async (req, res) => {
     if (!req.isAuthenticated()) return res.sendStatus(401);
     try {
@@ -8577,13 +10640,25 @@ Example output: [{"productName":"Chicken breast","quantity":null,"unit":null},{"
       const allEaters = await storage.getHouseholdEaters(householdId);
       const target = allEaters.find(e => e.id === eaterId);
       if (!target) return res.status(404).json({ message: "Eater not found" });
-      if (target.userId !== null) return res.status(403).json({ message: "Adult eaters cannot be edited here" });
 
       const parsed = z.object({
         displayName: z.string().min(1).max(100).optional(),
         defaultDietTypes: z.array(z.string()).optional(),
-        hardRestrictions: z.array(z.string()).optional(),
+        hardRestrictions: hardRestrictionsSchema.optional(),   // SURF1B2
+        // Household-member-age categorization — gated behind its own consent, below.
+        dateOfBirth: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).nullable().optional(),
+        ageYears: z.number().int().min(0).max(130).nullable().optional(),
+        manualCategory: z.enum(["adult", "child", "baby"]).nullable().optional(),
+      }).refine(d => !(d.dateOfBirth != null && d.ageYears != null), {
+        message: "Provide at most one of dateOfBirth or ageYears, not both",
       }).parse(req.body);
+
+      if (parsed.dateOfBirth !== undefined || parsed.ageYears !== undefined || parsed.manualCategory !== undefined) {
+        const { hasHouseholdMemberAgeConsent } = await import("./privacy/household-member-age-consent.js");
+        if (!(await hasHouseholdMemberAgeConsent(req.user!.id))) {
+          return res.status(403).json({ message: "household-member-age consent required" });
+        }
+      }
 
       const row = await storage.updateHouseholdEater(eaterId, parsed);
       if (!row) return res.status(404).json({ message: "Eater not found" });
@@ -8710,7 +10785,7 @@ Example output: [{"productName":"Chicken breast","quantity":null,"unit":null},{"
         id: z.string().min(1).max(100),
         displayName: z.string().min(1).max(100),
         dietTypes: z.array(z.string()).default([]),
-        hardRestrictions: z.array(z.string()).default([]),
+        hardRestrictions: hardRestrictionsSchema.default([]),   // SURF1B2
       }).parse(req.body);
       console.log("[GUEST_DIAG] 6. payload validation passed — parsed =", JSON.stringify(parsed));
 
@@ -9098,12 +11173,12 @@ For ingredients NOT covered by a pre-determined substitution, you must still:
 - ALWAYS prefer substituting over removing
 - Only set replacement to null if there is genuinely no suitable substitute AND the ingredient violates a restriction${constraintBlock}
 
-HOUSEHOLD RESTRICTION REFERENCE (for ingredients not already handled above):
+DIET PATTERNS (owned by shared/dietRules.ts):
 - Vegetarian: ALL meat and fish must be substituted — beef, pork, chicken, lamb, turkey, bacon, ham, sausage, mince, lardons, anchovies, fish fillets, shellfish, and any meat/fish stock.
 - Vegan: same as Vegetarian PLUS all dairy and eggs must be substituted.
-- Dairy-Free: ALL dairy must be substituted — milk, cream, creme fraiche, double cream, single cream, butter, all cheeses, yoghurt, sour cream.
-- Gluten-Free: ALL gluten-containing ingredients must be substituted — wheat flour, pasta, lasagne sheets, noodles, bread, breadcrumbs, soy sauce (unless tamari), barley, rye.
-- Nut-Free: remove or substitute all tree nuts and peanuts.
+
+THIS HOUSEHOLD'S DECLARED RESTRICTIONS (rendered from the canonical restriction library — PROD6):
+${renderRestrictionReferenceForPrompt(allRestrictionKeywords)}
 
 CRITICAL — METHOD REWRITE:
 Think about what each SUBSTITUTE ingredient physically IS — never just rename the original inside its steps.
@@ -9161,6 +11236,44 @@ Keep each string short and concrete. Return [] for any array with no entries.`;
               allRestrictionKeywords,
               ruleProhibitedPhrases
             );
+            // PROD6 — THE SAFETY GATE ON AI OUTPUT.
+            //
+            // `detectImpossibleMethodPairings` above is a CULINARY-COHERENCE check
+            // (de-veining a substitute, shell references, animal stock). It was the
+            // only validation on this path, and it is not a safety check: it would
+            // pass "stir through the tahini" for a sesame household without comment.
+            //
+            // The model was told to substitute anything the rule engine missed
+            // "using best culinary judgement", against a prompt-embedded reference
+            // that names five restrictions while the canonical library carries thirteen.
+            // So every ingredient it INVENTS, and every method step it rewrites,
+            // is unvalidated free text until it passes through here.
+            //
+            // Restrictions are re-resolved from the CANONICAL owner rather than
+            // reused from the prompt-building profiles above — the prompt's job is
+            // to inform the model, and it must never also be the thing that decides
+            // whether the answer is safe.
+            const adaptSafetyCtx = await resolveHouseholdSafetyContext(req.user!.id);
+            const boundRestrictions = unionHardRestrictions(adaptSafetyCtx, guestEaters);
+            const safetyVerdict =
+              adaptSafetyCtx.status === "unavailable"
+                ? refuseAdaptation()
+                : validateAdaptationSafety(
+                    {
+                      // Everything the model proposes the household will EAT.
+                      ingredients: [
+                        ...hspParsed.ingredientChanges.map((c: any) => c?.replacement),
+                        ...(Array.isArray(hspParsed.householdExtraIngredients)
+                          ? hspParsed.householdExtraIngredients
+                          : []),
+                      ],
+                      // And everything it proposes they DO — where an allergen can
+                      // appear without ever being listed as an ingredient.
+                      instructions: updatedInstructions,
+                    },
+                    boundRestrictions,
+                  );
+
             const validationFailed = validationIssues.length > 0;
             if (validationFailed) {
               console.error(
@@ -9170,7 +11283,29 @@ Keep each string short and concrete. Return [] for any array with no entries.`;
                 JSON.stringify(updatedInstructions)
               );
             }
+            if (!safetyVerdict.safe) {
+              console.error(
+                "[ADAPT_SAFETY] REFUSED — AI adaptation violates household restrictions.",
+                safetyVerdict.unavailable
+                  ? "Safety context unavailable; refusing rather than guessing."
+                  : safetyVerdict.violations.map(
+                      (v) => `${v.field}: "${v.value}" → [${v.restrictionIds.join(", ") || "custom-restriction"}]`,
+                    ),
+              );
+            }
 
+            // A preview that fails the safety gate is NOT attached. There is no
+            // "show it with a warning" branch, deliberately: this object is the
+            // sole input to accept-household-safe-variant, so anything reachable
+            // here is one tap from being persisted as household-safe. Rule T0 —
+            // safety supersedes everything; an unsafe candidate is EXCLUDED
+            // outright, never merely flagged.
+            if (!safetyVerdict.safe) {
+              adaptationResult.householdSafePreview = undefined;
+              adaptationResult.householdSafeUnavailableReason = safetyVerdict.unavailable
+                ? "safety-context-unavailable"
+                : "adaptation-violates-restrictions";
+            } else {
             adaptationResult.householdSafePreview = {
               accommodates: hspParsed.accommodates,
               ingredientChanges: hspParsed.ingredientChanges,
@@ -9179,6 +11314,7 @@ Keep each string short and concrete. Return [] for any array with no entries.`;
               tradeoffs: hspParsed.tradeoffs,
               ...(validationFailed && { validationFailed: true, validationIssues }),
             };
+            }
             console.log(
               "[ADAPT_DIAG] 12c. household-safe preview attached, updatedInstructions =",
               updatedInstructions.length,
@@ -9559,6 +11695,48 @@ Keep each string short and concrete. Return [] for any array with no entries.`;
       const eaterRows = await storage.getHouseholdEaters(householdId);
       const guestEaters = (entry.guestEaters as import("@shared/household-eater").GuestEater[] | null) ?? [];
 
+      // PROD6 — THE PERSISTENCE GATE. Re-validated here, not trusted from the preview.
+      //
+      // The preview was gated when it was generated, and that is not sufficient on its
+      // own for three reasons: `userEditedInstructions` arrives from the client and was
+      // never gated at all; `isUpdate` applies changes against the VARIANT's current
+      // ingredients rather than the original, so the composed result differs from what
+      // was previewed; and the restriction set can change between preview and accept.
+      //
+      // What is written here is labelled `household-safe-variant` and carries a
+      // `householdSafeFor` snapshot — the row asserts a safety claim about real people.
+      // It must be true at the moment of the write, so the FINAL composed ingredients
+      // and instructions are what gets checked, not the diff that produced them.
+      const acceptSafetyCtx = await resolveHouseholdSafetyContext(req.user!.id);
+      const acceptRestrictions = unionHardRestrictions(acceptSafetyCtx, guestEaters);
+      const acceptVerdict =
+        acceptSafetyCtx.status === "unavailable"
+          ? refuseAdaptation()
+          : validateAdaptationSafety(
+              { ingredients: variantIngredients, instructions: variantInstructions },
+              acceptRestrictions,
+            );
+      if (!acceptVerdict.safe) {
+        console.error(
+          `[ADAPT_SAFETY] REFUSED PERSIST — entry ${entryId} variant violates household restrictions.`,
+          acceptVerdict.unavailable
+            ? "Safety context unavailable."
+            : acceptVerdict.violations.map(
+                (v) => `${v.field}: "${v.value}" → [${v.restrictionIds.join(", ") || "custom-restriction"}]`,
+              ),
+        );
+        return res.status(422).json({
+          message: acceptVerdict.unavailable
+            ? safetyUnavailableNote({
+                subject: "this version",
+                consequence: "we haven't saved it",
+              })
+            : "This version still contains something your household can't eat, so we haven't saved it.",
+          code: acceptVerdict.unavailable ? "HOUSEHOLD_SAFETY_UNAVAILABLE" : "ADAPTATION_VIOLATES_RESTRICTIONS",
+          violations: acceptVerdict.violations,
+        });
+      }
+
       const householdSafeFor: import("@shared/meal-adaptation").HouseholdSafeForSnapshot = {
         eaters: [
           ...eaterRows.map(e => ({
@@ -9710,16 +11888,6 @@ Keep each string short and concrete. Return [] for any array with no entries.`;
       return res.status(404).json({ message: "Meal not found" });
     }
     const result = await storage.logMealToDiary(req.user!.id, date, mealId, mealSlot);
-    // Savings: one takeaway_avoided per meal log action (deduped by mealId+date via unique index)
-    storage.createSavingsEvent(req.user!.id, {
-      userId: req.user!.id,
-      date,
-      type: 'takeaway_avoided',
-      amount: SAVINGS_RATES.takeaway_avoided,
-      sourceId: mealId,
-      sourceType: 'meal_log',
-      note: null,
-    }).catch(() => {});
     res.status(201).json(result);
   });
 
@@ -9743,16 +11911,6 @@ Keep each string short and concrete. Return [] for any array with no entries.`;
     });
     // Track usage for recent/frequent (Epic 3)
     storage.recordItemUsage(req.user!.id, 'manual', name).catch(() => {});
-    // Savings: one takeaway_avoided event per logged entry (fire-and-forget)
-    storage.createSavingsEvent(req.user!.id, {
-      userId: req.user!.id,
-      date,
-      type: 'takeaway_avoided',
-      amount: SAVINGS_RATES.takeaway_avoided,
-      sourceId: entry.id,
-      sourceType: 'diary_entry',
-      note: null,
-    }).catch(() => {});
     res.status(201).json(entry);
   });
 
@@ -9971,6 +12129,30 @@ Keep each string short and concrete. Return [] for any array with no entries.`;
     }
   });
 
+  // Resolve the existing image from the knowledge owner first. Only selected
+  // foods without a canonical image fall through to transient Unsplash search.
+  app.get("/api/foods/:canonicalSlug/image", async (req, res) => {
+    if (!req.isAuthenticated()) return res.sendStatus(401);
+    const canonicalSlug = req.params.canonicalSlug;
+    try {
+      const { knowledgeSlugForCanonicalSlug } = await import("@shared/canonical/food-report-adapter");
+      const knowledgeSlug = knowledgeSlugForCanonicalSlug(canonicalSlug);
+      if (knowledgeSlug) {
+        const detail = await getFoodDetailView(knowledgeSlug);
+        if (detail?.food.imageUrl) {
+          res.setHeader("Cache-Control", "private, max-age=3600");
+          return res.json({ image: { imageUrl: detail.food.imageUrl, alt: detail.food.name, source: "knowledge" } });
+        }
+      }
+      const searchName = typeof req.query.q === "string" ? req.query.q.trim() : "";
+      if (searchName.length < 2 || searchName.length > 100) return res.json({ image: null });
+      res.setHeader("Cache-Control", "private, max-age=3600");
+      return res.json({ image: await searchPixabayFoodImage(searchName) });
+    } catch {
+      return res.json({ image: null });
+    }
+  });
+
   app.get("/api/knowledge/nutrients/:slug", async (req, res) => {
     try {
       const detail = await getNutrientDetailView(req.params.slug);
@@ -10026,7 +12208,27 @@ Keep each string short and concrete. Return [] for any array with no entries.`;
       if (householdId == null) {
         return res.json({ available: false });
       }
-      const centre = await assembleNutritionCentre(householdId);
+      // NUTUI3 / FOODUI6 — "window" is the only accepted deviation from
+      // today's default; anything else (missing, misspelled, tampered) falls
+      // back to "all-time" rather than erroring, matching this route's
+      // existing total-read posture. "week" is only read for window ===
+      // "this-week", and only an honest planner week number is accepted.
+      const window =
+        req.query.window === "this-year"
+          ? "this-year"
+          : req.query.window === "this-week"
+            ? "this-week"
+            : "all-time";
+      const weekParam = Number(req.query.week);
+      const thisWeekNumber =
+        window === "this-week" && Number.isInteger(weekParam) && weekParam > 0
+          ? weekParam
+          : undefined;
+      // A "this-week" request with no resolvable week number has nothing to
+      // scope to — fall back to "all-time" rather than silently returning
+      // all-time figures mislabelled as one week's.
+      const effectiveWindow = window === "this-week" && thisWeekNumber === undefined ? "all-time" : window;
+      const centre = await assembleNutritionCentre(householdId, new Date(), effectiveWindow, thisWeekNumber);
       res.json(centre);
     } catch (err) {
       console.error("[WX8] nutrition-centre error:", err);
@@ -10141,7 +12343,10 @@ Keep each string short and concrete. Return [] for any array with no entries.`;
     const { ingredients } = z.object({ ingredients: z.string().min(1).max(2000) }).parse(req.body);
     if (!process.env.OPENAI_API_KEY) return res.status(503).json({ message: "AI not configured" });
 
-    // Load household safety context — must be resolved before AI prompt is built
+    // Load household safety context — must be resolved before the AI prompt is built.
+    // FAIL CLOSED (SURF1B): if we cannot resolve the household's allergens we refuse
+    // to suggest food. Previously this caught and continued with no safety context,
+    // producing suggestions for a household whose restrictions we could not see.
     let hardRestrictions: string[] = [];
     let excludedIngredients: string[] = [];
     try {
@@ -10152,7 +12357,15 @@ Keep each string short and concrete. Return [] for any array with no entries.`;
       hardRestrictions = restrictions;
       excludedIngredients = prefs?.excludedIngredients ?? [];
     } catch (err) {
-      console.warn('[suggest-from-ingredients] Could not load household restrictions — AI prompt will have no safety context', err);
+      console.error('[suggest-from-ingredients] Household safety context unresolved — refusing to suggest meals', err);
+      return res.status(503).json({
+        message: safetyUnavailableNote({
+          subject: "this",
+          consequence: "we're not going to guess",
+          retryable: true,
+        }),
+        code: "HOUSEHOLD_SAFETY_UNAVAILABLE",
+      });
     }
 
     // Build restriction block — only included when there are actual restrictions
@@ -10186,20 +12399,63 @@ Rules:
 - "extraIngredients" is an array of key additional ingredients not in the user's list (empty array if none needed)
 - Return exactly 3 suggestions, no duplicates
 - No markdown, no explanation, no extra keys${restrictionBlock}${preferenceBlock}`;
+      // 2026-12-01 — same gpt-6-luna param bug as import-recipe-from-text
+      // (rejects max_tokens and any temperature other than 1).
       const completion = await client.chat.completions.create({
-        model: 'gpt-4o-mini',
+        model: 'gpt-6-luna',
         messages: [
           { role: 'system', content: systemPrompt },
           { role: 'user', content: `Ingredients I have: ${ingredients}` },
         ],
-        temperature: 0.7,
-        max_tokens: 600,
+        temperature: 1,
+        max_completion_tokens: 600,
         response_format: { type: 'json_object' },
       });
       const raw = completion.choices[0]?.message?.content?.trim() ?? '{}';
       const parsed = JSON.parse(raw);
-      const suggestions = Array.isArray(parsed.suggestions) ? parsed.suggestions.slice(0, 3) : [];
-      res.json({ suggestions });
+      const rawSuggestions = Array.isArray(parsed.suggestions) ? parsed.suggestions.slice(0, 3) : [];
+
+      // PROD6 — VALIDATE THE ANSWER, not just the question.
+      //
+      // SURF1B made this route fail closed when the household could not be RESOLVED,
+      // and put the restrictions in the prompt. Neither checks what came back. A
+      // prompt is an instruction to a model, not a guarantee about its output — the
+      // same gap PROD5 found on the planner adapt path, in a route that also calls
+      // `new OpenAI()` directly.
+      //
+      // Each suggestion is checked on the text the household would act on: the dish
+      // title and the extras it says to buy. Unsafe ones are DROPPED rather than
+      // refusing the whole response — a tree-nut household asking what to cook should
+      // still get the two safe ideas, and must never see the third.
+      const suggestions = rawSuggestions.filter((s: any) => {
+        const verdict = validateAdaptationSafety(
+          {
+            ingredients: Array.isArray(s?.extraIngredients) ? s.extraIngredients : [],
+            instructions: [s?.title, s?.description],
+          },
+          hardRestrictions,
+        );
+        if (!verdict.safe) {
+          console.error(
+            `[ADAPT_SAFETY] suggest-from-ingredients dropped an unsafe suggestion "${s?.title}" —`,
+            verdict.violations.map((v) => `${v.field}: "${v.value}" → [${v.restrictionIds.join(", ") || "custom-restriction"}]`),
+          );
+        }
+        return verdict.safe;
+      });
+
+      // Never present a filtered list as if it were the whole answer.
+      const withheld = rawSuggestions.length - suggestions.length;
+      res.json({
+        suggestions,
+        ...(withheld > 0 && {
+          withheldForSafety: withheld,
+          withheldNote:
+            suggestions.length === 0
+              ? nothingSuitableNote({ attempt: "suggest anything from these ingredients" })
+              : withheldNote({ count: withheld, noun: "idea" }),
+        }),
+      });
     } catch (err) {
       console.error("[suggest-from-ingredients]", err);
       res.status(500).json({ message: "Failed to generate suggestions" });
@@ -10215,7 +12471,10 @@ Rules:
     }).parse(req.body);
     if (!process.env.OPENAI_API_KEY) return res.status(503).json({ message: "AI not configured" });
 
-    // Load household safety context — must be resolved before recipe generation
+    // Load household safety context — must be resolved before recipe generation.
+    // FAIL CLOSED (SURF1B): a recipe generated without the household's allergens in
+    // the prompt is not a degraded recipe, it is an unsafe one. Previously this
+    // caught and continued.
     let hardRestrictions: string[] = [];
     let excludedIngredients: string[] = [];
     try {
@@ -10226,7 +12485,15 @@ Rules:
       hardRestrictions = restrictions;
       excludedIngredients = prefs?.excludedIngredients ?? [];
     } catch (err) {
-      console.warn('[generate-recipe-from-suggestion] Could not load household restrictions — recipe will be generated without safety context', err);
+      console.error('[generate-recipe-from-suggestion] Household safety context unresolved — refusing to generate a recipe', err);
+      return res.status(503).json({
+        message: safetyUnavailableNote({
+          subject: "this",
+          consequence: "we're not going to guess",
+          retryable: true,
+        }),
+        code: "HOUSEHOLD_SAFETY_UNAVAILABLE",
+      });
     }
 
     const restrictionBlock = hardRestrictions.length > 0
@@ -10258,22 +12525,58 @@ Rules:
       const userMsg = `Recipe: "${title}"${description ? ` — ${description}` : ''}
 Base ingredients the user has: ${ingredients}
 Generate a complete recipe using these as the foundation.`;
+      // 2026-12-01 — same gpt-6-luna param bug as import-recipe-from-text
+      // (rejects max_tokens and any temperature other than 1).
       const completion = await client.chat.completions.create({
-        model: 'gpt-4o-mini',
+        model: 'gpt-6-luna',
         messages: [
           { role: 'system', content: systemPrompt },
           { role: 'user', content: userMsg },
         ],
-        temperature: 0.3,
-        max_tokens: 1200,
+        temperature: 1,
+        max_completion_tokens: 1200,
         response_format: { type: 'json_object' },
       });
       const raw = completion.choices[0]?.message?.content?.trim() ?? '{}';
       const parsed = JSON.parse(raw);
+      const genIngredients = Array.isArray(parsed.ingredients) ? parsed.ingredients : [];
+      const genInstructions = Array.isArray(parsed.instructions) ? parsed.instructions : [];
+
+      // PROD6 — VALIDATE THE ANSWER, not just the question.
+      //
+      // This route returns a COMPLETE recipe card the household cooks from and can
+      // save. The restrictions were in the prompt; nothing checked whether the model
+      // honoured them. Both halves are checked, because an allergen can enter as an
+      // ingredient OR appear only in a step ("finish with a spoon of tahini") — the
+      // method-blindness PROD5 logged as §10.5 and the reason `isMealSafeForHousehold`
+      // is the wrong gate here.
+      //
+      // Refused whole rather than filtered: dropping one ingredient from a recipe
+      // leaves instructions that still reference it, which is a broken recipe
+      // presented as a safe one. A partially repaired recipe is the more dangerous
+      // artefact.
+      const genVerdict = validateAdaptationSafety(
+        { ingredients: genIngredients, instructions: genInstructions },
+        hardRestrictions,
+      );
+      if (!genVerdict.safe) {
+        console.error(
+          `[ADAPT_SAFETY] REFUSED — generated recipe "${title}" violates household restrictions.`,
+          genVerdict.violations.map((v) => `${v.field}: "${v.value}" → [${v.restrictionIds.join(", ") || "custom-restriction"}]`),
+        );
+        return res.status(422).json({
+          message: nothingSuitableNote({
+            attempt: "generate a version of this recipe",
+            consequence: "so we haven't suggested one",
+          }),
+          code: "ADAPTATION_VIOLATES_RESTRICTIONS",
+        });
+      }
+
       res.json({
         title: typeof parsed.title === 'string' ? parsed.title : title,
-        ingredients: Array.isArray(parsed.ingredients) ? parsed.ingredients : [],
-        instructions: Array.isArray(parsed.instructions) ? parsed.instructions : [],
+        ingredients: genIngredients,
+        instructions: genInstructions,
         servings: typeof parsed.servings === 'number' && parsed.servings > 0 ? parsed.servings : 2,
         confidence: 'full',
       });
@@ -10318,6 +12621,40 @@ Generate a complete recipe using these as the foundation.`;
       storage.getSystemMeals(),
     ]);
 
+    // NUTPLAN1 — THE CANONICAL SAFETY GATE.
+    //
+    // This route produces food a household is invited to cook, and until now it
+    // reached NO dietary gate at all: `rankMealsByIngredients` has no dietary
+    // awareness of any kind (see `smart-meal-creation-engine.ts` — it scores
+    // ingredient overlap and nothing else), and the only filter below was a
+    // hardcoded drink-name regex. A tree-nut household typing "flour, butter,
+    // sugar" was offered whatever the cookbook matched, allergens included.
+    //
+    // It is the same defect PROD6 closed on the sibling `/api/suggest-from-ingredients`
+    // 150 lines above, in a route that was simply never enumerated. No new rule and
+    // no second engine is introduced here — this adopts the gate the platform
+    // already has, exactly as `meal-service.ts` does for starter meals.
+    //
+    // `isMealSafeForHousehold` is the correct gate: these are EXISTING meals being
+    // recommended, not an adaptation inventing new ingredients (which is what
+    // `validateAdaptationSafety` exists for — see that function's header).
+    const safety = await resolveHouseholdSafetyContext(req.user!.id);
+
+    // FAIL CLOSED. `resolveHouseholdSafetyContext` never throws; it reports
+    // `unavailable`, which every consumer must read as "refuse", not "unrestricted".
+    // Refusing explicitly is better than letting the gate drop every meal and
+    // returning a silent empty list that reads as "we found nothing".
+    if (safety.status === "unavailable") {
+      return res.status(503).json({
+        message: safetyUnavailableNote({
+          subject: "these",
+          consequence: "we're not going to guess",
+          retryable: true,
+        }),
+        code: "HOUSEHOLD_SAFETY_UNAVAILABLE",
+      });
+    }
+
     const ranked = rankMealsByIngredients(
       [...userMeals, ...systemMeals],
       ingredients,
@@ -10328,15 +12665,38 @@ Generate a complete recipe using these as the foundation.`;
     const drinkPattern = new RegExp(`\\b(${DRINK_KEYWORDS.join('|')})\\b`, 'i');
     const filtered = ranked.filter(({ meal }) => !drinkPattern.test(meal.name));
 
-    res.json(
-      filtered.map(({ meal, score, primaryMatches, stapleMatches }) => ({
+    // The gate runs over name + ingredients, matching the planner gate exactly.
+    const safe = filtered.filter(({ meal }) => {
+      const verdict = isMealSafeForHousehold(
+        { name: meal.name, ingredients: meal.ingredients ?? [] },
+        safety,
+      );
+      if (!verdict.safe) {
+        console.error(
+          `[ADAPT_SAFETY] smart-create-from-ingredients withheld "${meal.name}" — ${verdict.reason}`,
+        );
+      }
+      return verdict.safe;
+    });
+
+    // Never present a filtered list as if it were the whole answer (PROD6).
+    const withheld = filtered.length - safe.length;
+    res.json({
+      meals: safe.map(({ meal, score, primaryMatches, stapleMatches }) => ({
         id: meal.id,
         name: meal.name,
         score,
         primaryMatches,
         stapleMatches,
-      }))
-    );
+      })),
+      ...(withheld > 0 && {
+        withheldForSafety: withheld,
+        withheldNote:
+          safe.length === 0
+            ? nothingSuitableNote({ attempt: "find anything from these ingredients" })
+            : withheldNote({ count: withheld, noun: "meal" }),
+      }),
+    });
   });
 
   // ── Ingredient Classifications — Admin Review System ──────────────────────
@@ -10429,7 +12789,10 @@ Generate a complete recipe using these as the foundation.`;
     }
   });
 
-  app.post('/api/admin/backfill-classifications', (req, res, next) => next(), async (req, res) => {
+  // TRUST1-S3: the middleware slot held `(req, res, next) => next()` — a no-op
+  // where a guard belongs. Anonymous callers could rewrite every user's shopping
+  // list (dryRun defaults to false). Replaced with the canonical guard.
+  app.post('/api/admin/backfill-classifications', assertAdmin, async (req, res) => {
     try {
       const batchSize = Math.min(Number(req.body.batchSize) || 50, 200);
       const dryRun    = req.body.dryRun === true;
@@ -10447,7 +12810,7 @@ Generate a complete recipe using these as the foundation.`;
   // POST /api/admin/normalise-categories
   // Re-evaluates ALL shopping_list items using the current canonical resolver
   // and corrects any category that no longer matches.  Safe to run repeatedly.
-  app.post('/api/admin/normalise-categories', (req, res, next) => next(), async (req, res) => {
+  app.post('/api/admin/normalise-categories', assertAdmin, async (req, res) => {
     try {
       const dryRun = req.body.dryRun === true;
       const triggerUserId = req.user?.id ?? 0;
@@ -10460,7 +12823,7 @@ Generate a complete recipe using these as the foundation.`;
     }
   });
 
-  app.post('/api/admin/backfill-ambiguous-categories', (req, res, next) => next(), async (req, res) => {
+  app.post('/api/admin/backfill-ambiguous-categories', assertAdmin, async (req, res) => {
     try {
       const dryRun = req.body.dryRun === true;
       const triggerUserId = req.user?.id ?? 0;
@@ -10495,13 +12858,24 @@ Generate a complete recipe using these as the foundation.`;
         return res.status(400).json({ message: 'meals array exceeds limit of 200' });
       }
 
-      // Load household hard restrictions when authenticated — server-authoritative safety filtering
+      // Load household hard restrictions when authenticated — server-authoritative safety filtering.
+      // FAIL CLOSED (SURF1B): uplift suggestions add ingredients to a household's meals.
+      // An unfiltered suggestion can add the very allergen the household avoids, so an
+      // unresolved safety context suppresses the suggestions rather than shipping them
+      // unfiltered. Previously this caught and continued.
       let hardRestrictions: string[] = [];
       if (req.isAuthenticated()) {
         try {
           hardRestrictions = await collectHouseholdHardRestrictions(req.user!.id);
         } catch (err) {
-          console.warn('[uplift/batch] Could not load household restrictions — uplift suggestions will not be restriction-filtered', err);
+          console.error('[uplift/batch] Household safety context unresolved — suppressing uplift suggestions', err);
+          return res.status(503).json({
+            message: safetyUnavailableNote({
+              subject: "ingredient suggestions",
+              consequence: "we haven't suggested any",
+            }),
+            code: "HOUSEHOLD_SAFETY_UNAVAILABLE",
+          });
         }
       }
 
@@ -10564,6 +12938,15 @@ Generate a complete recipe using these as the foundation.`;
         return res.status(400).json({ message: 'suggestions array required' });
       }
 
+      // Resolve against the canonical owner and discard the caller's copy. Done
+      // BEFORE the fork below, so a rejected request never forks a system meal or
+      // mutates an ingredient list.
+      const resolution = resolveAcceptedSuggestions(suggestions, UPLIFT_RULES);
+      if (!resolution.ok) {
+        return res.status(400).json({ message: resolution.reason });
+      }
+      const resolved = resolution.resolved;
+
       const userId = req.user!.id;
       let meal = await storage.getMeal(mealId);
 
@@ -10607,7 +12990,7 @@ Generate a complete recipe using these as the foundation.`;
       }
 
       // Merge uplift ingredients (duplicate-safe)
-      const ingredientsToAdd = suggestions.map(s => s.ingredient);
+      const ingredientsToAdd = resolved.map(r => r.suggestion.ingredient);
       const { merged, added, skipped } = mergeUpliftIngredients(meal.ingredients, ingredientsToAdd);
 
       // Persist the updated ingredient list
@@ -10617,17 +13000,19 @@ Generate a complete recipe using these as the foundation.`;
 
       // Record provenance for every accepted suggestion (including skipped dupes)
       const applications = [];
-      for (const suggestion of suggestions) {
+      for (const { rule, suggestion } of resolved) {
         const wasAdded = added.includes(suggestion.ingredient);
         const application = await storage.createUpliftApplication({
           mealId: meal.id,
           userId,
-          ruleId: suggestion.ruleId,
-          ruleName: suggestion.ruleName,
+          // Every field below is the owner's, never the caller's — which is what
+          // makes the `tha_uplift` stamp on the next line true.
+          ruleId: rule.id,
+          ruleName: rule.name,
           ingredient: suggestion.ingredient,
           action: suggestion.action,
           quantity: suggestion.quantity ?? null,
-          explanation: suggestion.explanation,
+          explanation: suggestion.why,
           addedBy: 'tha_uplift',
           plannerEntryId: plannerEntryId ?? null,
           forkedFromMealId,
@@ -10823,48 +13208,20 @@ Generate a complete recipe using these as the foundation.`;
   // tables, call WS8–WS11 engines, strip internal signals before responding.
   // No writes. No business logic. No stored summaries.
 
-  async function buildHouseholdHistory(userId: number): Promise<HouseholdHistory> {
-    const weeks = await storage.getPlannerWeeks(userId);
-    if (!weeks.length) return { entries: [] };
+  // CONV1 P9 / BEH-5 — THE SECOND FABRICATOR IS RETIRED, AND SO IS THE DUPLICATE.
+  //
+  // A private `buildHouseholdHistory` closure lived here, byte-for-byte the same
+  // derivation as `server/lib/household-history.ts` — whose OWN docblock exists to
+  // explain why it was extracted: *"a canonical derivation that only one caller can reach
+  // grows a second copy the moment a second caller needs it… given a module of its own so
+  // it can have more than one honest caller."* The extraction happened; **the closure was
+  // never deleted**, so the platform carried two copies of one fabrication and the
+  // document explaining why that must not happen (TIME3 § 14 target 5 — "2 → 0", and
+  // Principle 8: retire on introduction).
+  //
+  // Both are gone. This file now imports the one owner, which no longer invents a date:
+  // an entry is dated from its week's anchor or it is not dated at all.
 
-    const now = new Date();
-    const maxWeek = Math.max(...weeks.map(w => w.weekNumber));
-    const entries: MealEntry[] = [];
-    const MS_PER_DAY = 24 * 60 * 60 * 1000;
-
-    for (const week of weeks) {
-      const days = await storage.getPlannerDays(week.id);
-      const weeksAgo = maxWeek - week.weekNumber;
-
-      for (const day of days) {
-        const dayEntries = await storage.getPlannerEntriesForDay(day.id);
-        // dayOfWeek: 0 = Monday in plannerDays convention; shift so recent days are closer to now
-        const approxDate = new Date(now.getTime() - (weeksAgo * 7 + Math.max(0, 6 - day.dayOfWeek)) * MS_PER_DAY);
-
-        for (const entry of dayEntries) {
-          const meal = await storage.getMeal(entry.mealId);
-          if (!meal) continue;
-          const slot = entry.mealType === "snacks" ? "snack"
-            : (["breakfast", "lunch", "dinner"].includes(entry.mealType) ? entry.mealType as "breakfast" | "lunch" | "dinner" : undefined);
-
-          for (const rawIng of meal.ingredients) {
-            const parsed = parseIngredientShared(rawIng);
-            const foodSlug = singularizeIngredientKey(parsed.normalizedName);
-            entries.push({
-              food: foodSlug,
-              foodName: parsed.productName,
-              mealName: meal.name,
-              date: approxDate,
-              mealSlot: slot,
-              source: "planned",
-            });
-          }
-        }
-      }
-    }
-
-    return { entries };
-  }
 
   app.get("/api/pantry/discover", async (req, res) => {
     if (!req.isAuthenticated()) return res.sendStatus(401);
@@ -10968,105 +13325,78 @@ Generate a complete recipe using these as the foundation.`;
         daysWithMeals: number;
       } | null = null;
 
+      // CONV1 P8 / READ-3 — rival #1 of five, retired.
+      //
+      // This was `weeks.reduce((a, b) => b.weekNumber > a.weekNumber ? b : a)` — which is
+      // not a computation, it is the constant 6 (TIME1 § 3.1): all six weeks are created
+      // eagerly at first touch and the API bounds them at 6. "The highest week that exists"
+      // is a fact about createPlannerWeeks, never about the household (HOME3 § 4).
+      //
+      // Now the household's own planner week, from the one owner. When it answers
+      // `anchored: false` there is NO FALLBACK — `weeklyProgress` stays null, which is the
+      // shape this route ALREADY had for "no weekly picture". Substituting week 6 here
+      // would re-create the rival (BEH-3: "do not pick a week to fix it").
       const weeks = await storage.getPlannerWeeks(userId);
-      if (weeks.length > 0) {
-        const currentWeek = weeks.reduce((a, b) =>
-          b.weekNumber > a.weekNumber ? b : a
-        );
+      const plannerWeek = await resolveHouseholdPlannerWeek(userId, weeks);
+      if (plannerWeek.anchored) {
+        const currentWeek = plannerWeek.week;
         const days = await storage.getPlannerDays(currentWeek.id);
-        const plantSlugs = new Set<string>();
+        // NUTPLAN2 — counted by the canonical owner. This loop and the one in
+        // /api/planner/weeks/:weekId/intelligence were written out identically;
+        // both now call `plantGroupsForIngredientLines`, so they cannot drift.
+        // PLANNERPERF2 — both are also now batched identically (one entries query,
+        // one meals query) instead of one getPlannerEntriesForDay/getMeal round
+        // trip per day/entry.
+        const homeIntelEntries = await storage.getPlannerEntriesByDayIds(days.map((d) => d.id));
+        const homeIntelMeals = await storage.getMealsByIds([...new Set(homeIntelEntries.map((e) => e.mealId))]);
+        const homeIntelMealById = new Map(homeIntelMeals.map((m) => [m.id, m]));
+        const homeIntelEntriesByDayId = new Map<number, typeof homeIntelEntries>();
+        for (const entry of homeIntelEntries) {
+          const list = homeIntelEntriesByDayId.get(entry.dayId) ?? [];
+          list.push(entry);
+          homeIntelEntriesByDayId.set(entry.dayId, list);
+        }
+
+        const plantGroups = new Set<string>();
         let mealsPlanned = 0;
         let daysWithMeals = 0;
 
         for (const day of days) {
-          const entries = await storage.getPlannerEntriesForDay(day.id);
+          const entries = homeIntelEntriesByDayId.get(day.id) ?? [];
           if (entries.length > 0) {
             daysWithMeals++;
             mealsPlanned += entries.length;
           }
           for (const entry of entries) {
-            const meal = await storage.getMeal(entry.mealId);
+            const meal = homeIntelMealById.get(entry.mealId);
             if (!meal) continue;
-            for (const rawIng of meal.ingredients) {
-              const parsed = parseIngredientShared(rawIng);
-              const slug = singularizeIngredientKey(parsed.normalizedName);
-              if (isPlantIngredient(slug)) plantSlugs.add(slug);
+            for (const group of Array.from(plantGroupsForIngredientLines(meal.ingredients))) {
+              plantGroups.add(group);
             }
           }
         }
 
         weeklyProgress = {
-          plantCount: plantSlugs.size,
+          plantCount: plantGroups.size,
           mealsPlanned,
           daysWithMeals,
         };
       }
 
-      // ── 2. Stories — celebration and household insight ──────────────────────
-      let celebration: { headline: string } | null = null;
-      let householdInsight: { headline: string } | null = null;
-
+      // ── 2. The four companion fields — one shared, pure derivation ──────────
+      // Celebration, seasonal highlight, gentle opportunity and household
+      // insight are derived identically here and by WX3's planner-week route
+      // below; PHASE5B collapsed the two copies into one owner.
       const history = await buildHouseholdHistory(userId);
-      if (history.entries.length > 0) {
-        const storiesResult = stories({ household: history, limitPerType: 2 });
+      const { celebration, seasonalHighlight, opportunity, householdInsight } =
+        deriveHouseholdCompanionFields(history);
 
-        const celebSection =
-          storiesResult.sections.find((s) => s.type === "discovery") ??
-          storiesResult.sections.find((s) => s.type === "favourite_foods");
-        if (celebSection?.cards[0]) {
-          celebration = { headline: celebSection.cards[0].headline };
-        }
-
-        const insightSection =
-          storiesResult.sections.find(
-            (s) =>
-              s.type === "family_traditions" ||
-              s.type === "seasonal_habits"
-          ) ??
-          storiesResult.sections.find((s) => s !== celebSection);
-        if (insightSection?.cards[0]) {
-          householdInsight = { headline: insightSection.cards[0].headline };
-        }
-      }
-
-      // ── 3. Seasonal highlight ───────────────────────────────────────────────
-      let seasonalHighlight: { headline: string } | null = null;
-
-      const enjoys = Array.from(new Set(history.entries.map((e) => e.food)));
-      const seasonal = seasonalStories({ household: history, enjoys, limitPerBlock: 3 });
-      const lookingAheadBlock = seasonal.blocks.find((b) => b.type === "looking_ahead");
-      const discoveriesBlock = seasonal.blocks.find((b) => b.type === "discoveries");
-
-      if (lookingAheadBlock?.cards[0]) {
-        seasonalHighlight = { headline: lookingAheadBlock.cards[0].headline };
-      } else if (discoveriesBlock?.cards[0]) {
-        seasonalHighlight = { headline: discoveriesBlock.cards[0].headline };
-      }
-
-      // ── 4. Gentle opportunity ───────────────────────────────────────────────
-      let opportunity: { text: string } | null = null;
-
-      const disc = discover({
-        household: { enjoys },
-        types: ["broaden_horizons", "seasonal"],
-        limitPerType: 1,
-      });
-      const oppSection =
-        disc.sections.find((s) => s.type === "seasonal") ??
-        disc.sections.find((s) => s.type === "broaden_horizons");
-      if (oppSection?.suggestions[0]) {
-        opportunity = { text: oppSection.suggestions[0].reason };
-      }
-
-      // Seasonal highlight fallback: use discover if WS11 yielded nothing
-      if (!seasonalHighlight) {
-        const seasonalSection = disc.sections.find((s) => s.type === "seasonal");
-        if (seasonalSection?.suggestions[0]) {
-          const sug = seasonalSection.suggestions[0];
-          seasonalHighlight = { headline: `${sug.name} is at its best right now.` };
-        }
-      }
-
+      // The resolution itself is NOT published here. It has one door
+      // (`GET /api/planner/current-week`) and two consumers (Home and the Dashboard);
+      // re-publishing it in this payload would make Home's copy a second projection of
+      // one fact, and the Dashboard would have to fetch Home's intelligence to read the
+      // planner's week. `weeklyProgress` above is this route USING the owner, not
+      // republishing it.
       res.json({
         weeklyProgress,
         celebration,
@@ -11102,24 +13432,36 @@ Generate a complete recipe using these as the foundation.`;
       }
 
       // ── 1. Weekly progress — scoped to THIS week ────────────────────────────
+      // PLANNERPERF2 — batched, not one-query-per-day-per-entry. Entries for every
+      // day in the week are fetched in one query, and their meals in one more,
+      // instead of one getPlannerEntriesForDay/getMeal round trip per day/entry.
       const days = await storage.getPlannerDays(weekId);
-      const plantSlugs = new Set<string>();
+      const weekEntries = await storage.getPlannerEntriesByDayIds(days.map((d) => d.id));
+      const weekMeals = await storage.getMealsByIds([...new Set(weekEntries.map((e) => e.mealId))]);
+      const weekMealById = new Map(weekMeals.map((m) => [m.id, m]));
+      const entriesByDayId = new Map<number, typeof weekEntries>();
+      for (const entry of weekEntries) {
+        const list = entriesByDayId.get(entry.dayId) ?? [];
+        list.push(entry);
+        entriesByDayId.set(entry.dayId, list);
+      }
+
+      // Same counter, same owner as /api/home/intelligence above (NUTPLAN2).
+      const plantGroups = new Set<string>();
       let mealsPlanned = 0;
       let daysWithMeals = 0;
 
       for (const day of days) {
-        const entries = await storage.getPlannerEntriesForDay(day.id);
+        const entries = entriesByDayId.get(day.id) ?? [];
         if (entries.length > 0) {
           daysWithMeals++;
           mealsPlanned += entries.length;
         }
         for (const entry of entries) {
-          const meal = await storage.getMeal(entry.mealId);
+          const meal = weekMealById.get(entry.mealId);
           if (!meal) continue;
-          for (const rawIng of meal.ingredients) {
-            const parsed = parseIngredientShared(rawIng);
-            const slug = singularizeIngredientKey(parsed.normalizedName);
-            if (isPlantIngredient(slug)) plantSlugs.add(slug);
+          for (const group of Array.from(plantGroupsForIngredientLines(meal.ingredients))) {
+            plantGroups.add(group);
           }
         }
       }
@@ -11127,71 +13469,20 @@ Generate a complete recipe using these as the foundation.`;
       const weeklyProgress =
         mealsPlanned > 0
           ? {
-              plantCount: plantSlugs.size,
+              plantCount: plantGroups.size,
               mealsPlanned,
               daysWithMeals,
             }
           : null;
 
-      // ── 2. Household-wide stories — celebration & household insight ──────────
-      let celebration: { headline: string } | null = null;
-      let householdInsight: { headline: string } | null = null;
-
+      // ── 2. The four companion fields — one shared, pure derivation ──────────
+      // The same four fields the Home Intelligence Companion shows, derived by
+      // the same owner. This route differs from `/api/home/intelligence` in
+      // exactly one thing — it reports progress for the REQUESTED week rather
+      // than the latest — and that difference lives in step 1 above, not here.
       const history = await buildHouseholdHistory(userId);
-      if (history.entries.length > 0) {
-        const storiesResult = stories({ household: history, limitPerType: 2 });
-
-        const celebSection =
-          storiesResult.sections.find((s) => s.type === "discovery") ??
-          storiesResult.sections.find((s) => s.type === "favourite_foods");
-        if (celebSection?.cards[0]) {
-          celebration = { headline: celebSection.cards[0].headline };
-        }
-
-        const insightSection =
-          storiesResult.sections.find(
-            (s) =>
-              s.type === "family_traditions" || s.type === "seasonal_habits"
-          ) ?? storiesResult.sections.find((s) => s !== celebSection);
-        if (insightSection?.cards[0]) {
-          householdInsight = { headline: insightSection.cards[0].headline };
-        }
-      }
-
-      // ── 3. Seasonal highlight ───────────────────────────────────────────────
-      let seasonalHighlight: { headline: string } | null = null;
-      const enjoys = Array.from(new Set(history.entries.map((e) => e.food)));
-      const seasonal = seasonalStories({ household: history, enjoys, limitPerBlock: 3 });
-      const lookingAheadBlock = seasonal.blocks.find((b) => b.type === "looking_ahead");
-      const discoveriesBlock = seasonal.blocks.find((b) => b.type === "discoveries");
-      if (lookingAheadBlock?.cards[0]) {
-        seasonalHighlight = { headline: lookingAheadBlock.cards[0].headline };
-      } else if (discoveriesBlock?.cards[0]) {
-        seasonalHighlight = { headline: discoveriesBlock.cards[0].headline };
-      }
-
-      // ── 4. Gentle opportunity ───────────────────────────────────────────────
-      let opportunity: { text: string } | null = null;
-      const disc = discover({
-        household: { enjoys },
-        types: ["broaden_horizons", "seasonal"],
-        limitPerType: 1,
-      });
-      const oppSection =
-        disc.sections.find((s) => s.type === "seasonal") ??
-        disc.sections.find((s) => s.type === "broaden_horizons");
-      if (oppSection?.suggestions[0]) {
-        opportunity = { text: oppSection.suggestions[0].reason };
-      }
-
-      // Seasonal highlight fallback: use discover if WS11 yielded nothing.
-      if (!seasonalHighlight) {
-        const seasonalSection = disc.sections.find((s) => s.type === "seasonal");
-        if (seasonalSection?.suggestions[0]) {
-          const sug = seasonalSection.suggestions[0];
-          seasonalHighlight = { headline: `${sug.name} is at its best right now.` };
-        }
-      }
+      const { celebration, seasonalHighlight, opportunity, householdInsight } =
+        deriveHouseholdCompanionFields(history);
 
       res.json({
         weeklyProgress,
@@ -11203,6 +13494,1302 @@ Generate a complete recipe using these as the foundation.`;
     } catch (err) {
       console.error("[PlannerIntelligence] error:", err);
       res.status(500).json({ message: "Failed to build planner intelligence" });
+    }
+  });
+
+  // ── COACH1 — Proactive Coaching ─────────────────────────────────────────────
+  //
+  // The ONE governed proactive channel. THA_COMPANION_NOTICE_ENGINE_ARCHITECTURE.md
+  // §7 records this route as the missing piece that left the Notice Engine
+  // "code-complete, pure, and tested — and dormant". This is that route, and it is
+  // deliberately the only thing COACH1 adds to the HTTP surface: §9's first stop rule
+  // forbids "any second ambient-notice channel", so coaching arrives here or not at all.
+  //
+  // This handler REASONS ABOUT NOTHING. It fetches from five existing owners, hands
+  // each to the Notice Engine's own pure producer, and lets `applySilenceRules` decide
+  // order and volume. It never re-sorts, re-slices, re-words, filters or scores —
+  // those belong to the engine, and the engine concludes nothing either. Every
+  // coaching moment a household ever sees is therefore a verbatim projection of a
+  // fact a named owner already computed.
+  //
+  // Read-only. Ownership-scoped: every read is keyed on the authenticated user's own
+  // id, never a client-supplied one. Persists nothing — a Notice is request-scoped.
+  //
+  // Each producer degrades independently (progressive enrichment, Principle 3): a
+  // household with no planner, no streak or no household row simply contributes no
+  // notice from that owner. It never blocks the others, and it never yields a
+  // fabricated stand-in. Silence is a first-class outcome — an empty `notices` array
+  // is a correct, complete answer, and the platform never pads it.
+  app.get("/api/intelligence/companion/notices", async (req, res) => {
+    if (!req.isAuthenticated()) return res.sendStatus(401);
+    const user = req.user as import("@shared/schema").User;
+    const userId = user.id;
+
+    const gathered: Notice[] = [];
+    const sources: string[] = [];
+
+    // PLANNERPERF2 — these four producers were already documented and implemented
+    // as independently-degrading ("each producer degrades independently... it never
+    // blocks the others"), but were awaited one after another, so their latencies
+    // summed instead of overlapping. Running them concurrently changes no producer's
+    // own try/catch semantics or error message, and gathered/sources below are filled
+    // in the same fixed 1→4 order every time, regardless of which promise settles
+    // first — so output order and content are unchanged, only wall-clock time.
+    const [opportunityResult, healthTrendResult, householdStoryResult, learningResult] = await Promise.allSettled([
+      // 1. Planner gaps, pantry usage and shopping opportunities — through the
+      //    registered `opportunity-delivery` capability, on the ordinary Intent Engine
+      //    path. Never by importing OD1's framework or its store directly, so the
+      //    delivery lifecycle, `mutedOpportunityTypes`, LEARN1's household learning and
+      //    COACH1's seen-yields-to-unseen ordering all apply exactly once, where they live.
+      (async () => {
+        const outcome = await intelligencePlatform.handle(
+          { capabilityId: "opportunity-delivery", verb: "report" },
+          intelligencePlatform.contextFor(user),
+        );
+        if (outcome.status === "ok") {
+          const opportunities =
+            (outcome.result as { opportunities?: readonly OpportunityLike[] } | null | undefined)?.opportunities ?? [];
+          return { notices: noticeOpportunities(opportunities), sources: ["opportunity-delivery"] };
+        }
+        return { notices: [] as Notice[], sources: [] as string[] };
+      })(),
+
+      // 2. Nutrition trend — the honest signal THA actually owns. NOT a "nutrition gap":
+      //    no reference intake, RDA or target value is stored anywhere in this codebase,
+      //    so no gap against a target can be computed without fabricating the target.
+      //    See docs/implementation/intelligence/COACH1_PROACTIVE_COACHING.md §2.
+      (async () => {
+        const trends = await storage.getUserHealthTrends(userId, 90);
+        return { notices: noticeNutritionTrend(trends), sources: ["user_health_trends"] };
+      })(),
+
+    // 3. PRESENCE2 — WHAT THIS HOUSEHOLD'S OWN EATING LOOKS LIKE, plus the seasonal
+    //    highlight, from ONE derivation.
+    //
+    //    This block replaces three things at once, and each replacement is a
+    //    convergence rather than an addition:
+    //
+    //    (a) THE TWO SCORING GATHERS ARE GONE. Steps 3 and 4 used to read
+    //        `storage.getUserStreak` and `assembleNutritionCentre().plantDiversity`
+    //        and hand them to `noticeStreak`/`noticeDiversity`, which the Behaviour
+    //        Engine voiced through `buildCelebration` — so the Companion told a
+    //        family "Target hit — a 7-day elite streak." GEA13 forbids streaks,
+    //        tiers and celebration effects for ordinary use by name. PRESENCE1
+    //        removed nineteen judgements from eight rooms; these were the last two,
+    //        and they were the Companion's own. Both underlying owners are
+    //        untouched — only these consumers are retired.
+    //
+    //    (b) A THIRD COPY OF THE SEASONAL DERIVATION IS RETIRED. The block below
+    //        used to re-implement `deriveHouseholdCompanionFields`'s
+    //        "looking_ahead ?? discoveries" selection byte-for-byte. PHASE5B exists
+    //        precisely because two routes each carried that copy; this route
+    //        quietly became the third. It now reads the one owner (Principle 2).
+    //
+    //    (c) THE HOUSEHOLD OBSERVATIONS FINALLY REACH SOMEBODY. The same call has
+    //        been computing `celebration` and `householdInsight` — real, date-gated,
+    //        trust-gated Story Engine headlines about how this family actually eats
+    //        — on every Home and Planner load since PHASE5B. `UX3` removed the grid
+    //        that rendered them, correctly (a room may not speak about a household
+    //        in that register — GEA8), and gave them to no one. They have been
+    //        derived, serialised and discarded ever since. The Companion is the
+    //        owner GEA8 names, and this is where it collects them.
+    //
+      //    The caller derives; the engine only shapes. Same discipline as before.
+      (async () => {
+        const history = await buildHouseholdHistory(userId);
+        if (history.entries.length === 0) return { notices: [] as Notice[], sources: [] as string[] };
+        const fields = deriveHouseholdCompanionFields(history);
+
+        const notices: Notice[] = [...noticeSeasonal(fields.seasonalHighlight?.headline ?? null)];
+        const blockSources: string[] = ["seasonal-stories"];
+
+        // Two observations at most, and both `low` priority — so they can never
+        // displace a safety signal or an actionable gap from the attention budget
+        // (`orderByAttention` ranks them last, by construction). The Silence Rules
+        // below remain the only place volume is decided; this route does not cap.
+        //
+        // `celebration` is the Story Engine's field NAME, not its content: it holds
+        // a headline like "Tomatoes became a household favourite." — a statement
+        // about what this family eats, carrying no praise and no verdict. It is
+        // surfaced here as an observation, which is what it always was.
+        const storyNotices = [
+          ...noticeHouseholdStory(fields.celebration?.headline ?? null, "favourite", "favourite"),
+          ...noticeHouseholdStory(fields.householdInsight?.headline ?? null, "pattern", "pattern"),
+        ];
+        if (storyNotices.length > 0) blockSources.push("household-stories");
+        notices.push(...storyNotices);
+        return { notices, sources: blockSources };
+      })(),
+
+      // 6. PHASE5E (NTC-P4) — what the household has CONFIRMED about itself.
+      //
+      //    The Notice Engine Architecture §2.2 names this as the natural eighth source and
+      //    fixes its shape: "a registered capability (`evidence-learning`) read via the
+      //    platform, adapted verbatim — and only for signals with `status = confirmed`. A
+      //    `pending_confirmation` signal is a question for the household, not a notice."
+      //
+      //    So this asks EL1 for CONFIRMED signals only. A pending signal stays where it
+      //    belongs: on the Profile's learning panel, where the household can answer it.
+      //    THA does not tell a household what it has learned about them until they have
+      //    agreed it is true.
+      (async () => {
+        const outcome = await intelligencePlatform.handle(
+          { capabilityId: "evidence-learning", verb: "search", parameters: { status: "confirmed" } },
+          intelligencePlatform.contextFor(user),
+        );
+        if (outcome.status === "ok") {
+          const signals =
+            (outcome.result as { signals?: readonly ConfirmedLearningLike[] } | null | undefined)?.signals ?? [];
+          return { notices: noticeLearning(signals), sources: ["household-learning"] };
+        }
+        return { notices: [] as Notice[], sources: [] as string[] };
+      })(),
+    ]);
+
+    const settledResults = [
+      { label: "[COACH1] opportunity-delivery unavailable:", result: opportunityResult },
+      { label: "[COACH1] health trends unavailable:", result: healthTrendResult },
+      { label: "[PRESENCE2] household stories unavailable:", result: householdStoryResult },
+      { label: "[PHASE5E] evidence-learning unavailable:", result: learningResult },
+    ] as const;
+    for (const { label, result } of settledResults) {
+      if (result.status === "fulfilled") {
+        gathered.push(...result.value.notices);
+        sources.push(...result.value.sources);
+      } else {
+        console.error(label, result.reason);
+      }
+    }
+
+    // The Silence Rules are the ONLY place order and volume are decided.
+    const notices = applySilenceRules(gathered);
+
+    // PHASE5E (NTC-P1) — THE VOICE SEAM. Until now this route returned raw `Notice`
+    // objects: `{ kind: "growth", signal: {...} }` — a fact with no sentence. The
+    // Behaviour Engine's `phraseNotice` has been code-complete and dormant since EWX1,
+    // and `BEHAVIOUR_SURFACES` deliberately did not claim a notice surface because "a
+    // surface there is a promise that a transform ran" and none did. This is the line
+    // that makes the promise true.
+    //
+    // Voicing happens AFTER selection, never before: the Silence Rules have already
+    // decided which notices survive and in what order, and this loop changes neither.
+    // The Behaviour Engine may change how a notice SOUNDS; it may never change which
+    // one is shown, nor what it says is true (CPA1 §0).
+    //
+    // The `fact` is still returned alongside the voiced sentence, deliberately — the
+    // surface renders the sentence, but the fact remains inspectable, so a notice can
+    // never become a claim whose underlying data has been thrown away.
+    const personalityId = resolveBehaviour(
+      (await storage.getUserPreferences(userId))?.companionPersonality ?? null,
+    ).personalityId;
+
+    const voiced = notices.map((notice) => ({
+      ...notice,
+      text: phraseNotice(notice, personalityId),
+    }));
+
+    res.json({
+      notices: voiced,
+      // `gathered` is what the owners honestly offered; `notices` is what the attention
+      // budget allowed through. Reporting both makes the silence auditable rather than
+      // indistinguishable from having nothing to say.
+      trust: { sources, gatheredCount: gathered.length, cap: MAX_NOTICES_PER_MOMENT, personalityId },
+    });
+  });
+
+  // ── PHASE5B — the Decision Engine's ACTION stage, and the loop's closing edge ──
+  //
+  // DEC1 §2 defines the canonical pipeline as EVIDENCE → ATTENTION → DECISION →
+  // ACTION, and names ACTION's terminal resolution as the edge that closes it:
+  // "terminal resolution emits Evidence (resolveOpportunity) → feeds the next
+  // cycle's EVIDENCE. The loop is closed, once, here."
+  //
+  // Before PHASE5B that edge did not exist in production. The `opportunity-delivery`
+  // capability has declared four executable verbs since OD1 (report/review/approve/
+  // delete), but only `report` had an HTTP route (via the notices route above). A
+  // household could be DELIVERED an opportunity and could never RESOLVE one — so no
+  // Evidence was ever emitted, no Pattern could ever reach MIN_EVIDENCE_COUNT, no
+  // Confirmed Understanding could ever exist, and LEARN1's re-weighting inside
+  // prioritiseAndGroup was structurally inert. The whole household-learning
+  // capability was dead code behind a missing route.
+  //
+  // These routes are TRANSPORT ONLY. Every one goes through the ordinary,
+  // registered Intent Engine path (intelligencePlatform.handle) — never by importing
+  // the Decision Engine's framework or its store directly — so the delivery
+  // lifecycle, mutedOpportunityTypes, LEARN1's re-weighting and COACH1's
+  // seen-yields-to-unseen ordering each apply exactly once, where they live. No
+  // route here ranks, scores, suppresses or prioritises anything: absorbing
+  // Selection is precisely what DEC1 §8 forbids.
+
+  /** The client's action vocabulary → the platform's closed verb taxonomy. No new verb is invented. */
+  const OPPORTUNITY_ACTION_VERBS = {
+    acknowledge: "review",   // non-terminal — "seen" is not an opinion, and emits NO Evidence
+    snooze: "review",        // Companion-only 24-hour notice snooze; does not resolve the opportunity
+    accept: "approve",       // terminal → positive Evidence
+    dismiss: "delete",       // terminal → negative Evidence
+  } as const;
+
+  /** Pattern decision → the platform's closed verb taxonomy. Both are terminal. */
+  const SIGNAL_DECISION_VERBS = {
+    confirm: "approve",   // Pattern → Confirmed Understanding (what LEARN1 actually reads)
+    decline: "delete",
+  } as const;
+
+  // DECISION (read). The same bundle the notices route already consumes, exposed to
+  // the surfaces that resolve against it. `resolved` is OD1's own trust flag — true
+  // only when at least one producer was actually reached — so an honestly empty
+  // bundle is distinguishable from a degraded one.
+  app.get("/api/intelligence/food-opportunities", async (req, res) => {
+    if (!req.isAuthenticated()) return res.sendStatus(401);
+    const user = req.user as import("@shared/schema").User;
+
+    try {
+      const outcome = await intelligencePlatform.handle(
+        { capabilityId: "opportunity-delivery", verb: "report" },
+        intelligencePlatform.contextFor(user),
+      );
+
+      // An honest gap stays a gap — never a fabricated empty success (Principle 6).
+      if (outcome.status !== "ok") {
+        return res.json({ resolved: false, opportunities: [], grouped: {}, message: outcome.message });
+      }
+
+      const bundle = outcome.result as {
+        readonly opportunities?: readonly unknown[];
+        readonly grouped?: Readonly<Record<string, readonly unknown[]>>;
+        readonly trust?: { readonly resolved?: boolean };
+      } | null;
+
+      // The sealed DeliveryDecision on the bundle is operator telemetry, already
+      // recorded as an observation by the capability handler. It is deliberately
+      // NOT serialised here (DEC1 §5 — never on the wire, never read back).
+      res.json({
+        resolved: bundle?.trust?.resolved === true,
+        opportunities: bundle?.opportunities ?? [],
+        grouped: bundle?.grouped ?? {},
+      });
+    } catch (err) {
+      console.error("[PHASE5B] food-opportunities report failed:", err);
+      res.status(500).json({ resolved: false, opportunities: [], grouped: {}, message: "Opportunities are unavailable right now." });
+    }
+  });
+
+  // ACTION → EVIDENCE. **This is the edge that closes the loop.**
+  //
+  // A terminal resolution (accept/dismiss) causes resolveOpportunity to report one
+  // Evidence event through Rule EL2's one door — the platform's only writer of
+  // household evidence. `acknowledge` deliberately emits none: "seen" is not an
+  // opinion (framework.ts TERMINAL_OUTCOME).
+  //
+  // Confirmation (DEC1 A7): review/approve/delete each carry the `strong`
+  // ConfirmationTier. `confirmed: true` is the documented contract of
+  // RouteOptions.confirmed — "the caller asserts confirmation, the engine decides
+  // whether confirmation was required". An explicit, per-item POST naming one
+  // opportunity id IS that assent. The tier is unchanged and the engine still
+  // decides: surfacing never softened acting.
+  app.post("/api/intelligence/food-opportunities/:opportunityId/:action", async (req, res) => {
+    if (!req.isAuthenticated()) return res.sendStatus(401);
+    const user = req.user as import("@shared/schema").User;
+
+    const { opportunityId, action } = req.params;
+    const verb = OPPORTUNITY_ACTION_VERBS[action as keyof typeof OPPORTUNITY_ACTION_VERBS];
+    if (!verb) {
+      return res.status(400).json({
+        resolved: false,
+        message: `Unknown action "${action}". Expected one of: ${Object.keys(OPPORTUNITY_ACTION_VERBS).join(", ")}.`,
+      });
+    }
+
+    try {
+      const outcome = await intelligencePlatform.handle(
+        {
+          capabilityId: "opportunity-delivery",
+          verb,
+          parameters: { opportunityId, ...(action === "snooze" ? { companionSnooze: true } : {}) },
+        },
+        intelligencePlatform.contextFor(user),
+        { confirmed: true },
+      );
+
+      // The handler's own honest gap ("no opportunity with that id has been delivered
+      // to you") is surfaced verbatim — never a fabricated acknowledgement.
+      if (outcome.status !== "ok") {
+        return res.status(outcome.status === "denied" ? 403 : 404).json({
+          resolved: false,
+          message: outcome.message,
+        });
+      }
+
+      const resolution = outcome.result as {
+        readonly status?: string;
+        readonly resolvedAt?: string | null;
+        readonly companionSnoozedUntil?: string | null;
+      } | null;
+      res.json({
+        resolved: true,
+        status: resolution?.status ?? null,
+        resolvedAt: resolution?.resolvedAt ?? null,
+        companionSnoozedUntil: resolution?.companionSnoozedUntil ?? null,
+      });
+    } catch (err) {
+      console.error("[PHASE5B] opportunity resolution failed:", err);
+      res.status(500).json({ resolved: false, message: "That could not be saved right now." });
+    }
+  });
+
+  // The Pattern read. EL1 detects a Pattern only from repeated, consistent evidence
+  // (MIN_EVIDENCE_COUNT / MIN_CONSISTENCY) — never from a single observation. A
+  // Pattern is NOT understanding until this household says so, which is what the
+  // decision route below is for. Only `pending_confirmation` Patterns are listed:
+  // an already-decided one has nothing left to ask.
+  app.get("/api/intelligence/learning-signals", async (req, res) => {
+    if (!req.isAuthenticated()) return res.sendStatus(401);
+    const user = req.user as import("@shared/schema").User;
+
+    try {
+      const outcome = await intelligencePlatform.handle(
+        { capabilityId: "evidence-learning", verb: "search", parameters: { status: "pending_confirmation" } },
+        intelligencePlatform.contextFor(user),
+      );
+
+      if (outcome.status !== "ok") {
+        return res.json({ resolved: false, signals: [], message: outcome.message });
+      }
+
+      const result = outcome.result as { readonly signals?: readonly Record<string, unknown>[] } | null;
+
+      // Permission-aware projection: the client contract's nine fields only. The
+      // internal explainability trail (householdId, supportingEventIds,
+      // confirmedByUserId, confirmationNotes) never leaves the server.
+      const signals = (result?.signals ?? []).map((s) => ({
+        id: s.id,
+        domain: s.domain,
+        subjectType: s.subjectType,
+        subjectKey: s.subjectKey,
+        direction: s.direction,
+        evidenceCount: s.evidenceCount,
+        confidence: s.confidence,
+        rationale: s.rationale,
+        status: s.status,
+      }));
+
+      res.json({ resolved: true, signals });
+    } catch (err) {
+      console.error("[PHASE5B] learning-signals search failed:", err);
+      res.status(500).json({ resolved: false, signals: [], message: "Learning signals are unavailable right now." });
+    }
+  });
+
+  // Pattern → Confirmed Understanding. This is the ONLY door through which a
+  // detected Pattern becomes something LEARN1 will actually read back and re-weight
+  // with (readConfirmedUnderstanding). Declining is equally terminal and equally
+  // recorded — a declined Pattern is a first-class answer, not an absence.
+  //
+  // Both verbs are `strong`-tier; see the confirmation note above.
+  app.post("/api/intelligence/learning-signals/:signalId/:decision", async (req, res) => {
+    if (!req.isAuthenticated()) return res.sendStatus(401);
+    const user = req.user as import("@shared/schema").User;
+
+    const { signalId, decision } = req.params;
+    const verb = SIGNAL_DECISION_VERBS[decision as keyof typeof SIGNAL_DECISION_VERBS];
+    if (!verb) {
+      return res.status(400).json({
+        resolved: false,
+        message: `Unknown decision "${decision}". Expected one of: ${Object.keys(SIGNAL_DECISION_VERBS).join(", ")}.`,
+      });
+    }
+
+    const id = Number(signalId);
+    if (!Number.isInteger(id)) {
+      return res.status(400).json({ resolved: false, message: "signalId must be an integer." });
+    }
+
+    try {
+      const outcome = await intelligencePlatform.handle(
+        { capabilityId: "evidence-learning", verb, parameters: { signalId: id } },
+        intelligencePlatform.contextFor(user),
+        { confirmed: true },
+      );
+
+      // The handler's honest gap ("no learning signal with that id belongs to your
+      // household") is the ownership boundary, surfaced verbatim.
+      if (outcome.status !== "ok") {
+        return res.status(outcome.status === "denied" ? 403 : 404).json({
+          resolved: false,
+          message: outcome.message,
+        });
+      }
+
+      const result = outcome.result as { readonly signal?: { readonly status?: string } } | null;
+      res.json({ resolved: true, status: result?.signal?.status ?? null });
+    } catch (err) {
+      console.error("[PHASE5B] learning-signal decision failed:", err);
+      res.status(500).json({ resolved: false, message: "That could not be saved right now." });
+    }
+  });
+
+  // ── INT18 Phase 1 — Conversation Gateway routes ─────────────────────────────
+  // Three read-only routes that drive the grounded AI assistant.
+  // Grounding comes exclusively from intelligencePlatform.handle() — no direct
+  // storage reads inside the gateway. Write intents return honest gaps.
+
+  app.post("/api/intelligence/conversation/turn", async (req, res) => {
+    if (!req.isAuthenticated()) return res.sendStatus(401);
+    const user = req.user as import("@shared/schema").User;
+
+    const { utterance, surface = "floating", surfaceHints = {} } = req.body ?? {};
+    if (typeof utterance !== "string" || utterance.trim().length === 0) {
+      return res.status(400).json({ message: "utterance is required and must be a non-empty string" });
+    }
+    if (utterance.trim().length > 2_000) {
+      return res.status(400).json({ message: "utterance must be 2 000 characters or fewer" });
+    }
+
+    const VALID_SURFACES = [
+      "floating", "planner", "shopping", "nutrition", "household",
+      "pantry", "diary", "meals", "templates", "partners", "analyser", "voice",
+    ];
+    if (!VALID_SURFACES.includes(surface)) {
+      return res.status(400).json({ message: `Unknown surface "${surface}"` });
+    }
+
+    try {
+      const { conversationGateway } = await import("./intelligence/conversation/conversation-gateway.js");
+      const result = await conversationGateway.processUserTurn(
+        user.id,
+        utterance.trim(),
+        surface,
+        {
+          activePlannerWeekId: typeof surfaceHints.activePlannerWeekId === "number" ? surfaceHints.activePlannerWeekId : undefined,
+          selectedMealId:      typeof surfaceHints.selectedMealId      === "number" ? surfaceHints.selectedMealId      : undefined,
+          currentFoodSlug:     typeof surfaceHints.currentFoodSlug     === "string" ? surfaceHints.currentFoodSlug     : undefined,
+          // INT40 — explicit, client-supplied only (never resolved server-side); see
+          // context-frame-assembler.ts SurfaceHints doc comment.
+          selectedPlannerDayId: typeof surfaceHints.selectedPlannerDayId === "number" ? surfaceHints.selectedPlannerDayId : undefined,
+          selectedMealSlot:     typeof surfaceHints.selectedMealSlot     === "string" ? surfaceHints.selectedMealSlot     : undefined,
+          // PHASE5E — the ambient opportunity card the household pressed "Why this?" on.
+          // A pointer, exactly like the others: the platform re-reads the opportunity from
+          // the Decision Engine before saying a word about it, and an id that is no longer
+          // being delivered yields an honest gap, never a fabricated justification.
+          selectedOpportunityId: typeof surfaceHints.selectedOpportunityId === "string" ? surfaceHints.selectedOpportunityId : undefined,
+          // COMP_ACT2 — on-screen targets for the write actions COMP_ACT1 bound.
+          // Type-checked here for the same reason as every hint above: an
+          // unrecognised or wrongly-typed hint is dropped rather than trusted, and
+          // a dropped target means the action is simply not offered. Nothing here
+          // is authority — every one of these is re-validated, and re-checked for
+          // ownership, by the capability handler before anything is written.
+          selectedPlannerEntryId:     typeof surfaceHints.selectedPlannerEntryId     === "number" ? surfaceHints.selectedPlannerEntryId     : undefined,
+          selectedPlannerEntryMealId: typeof surfaceHints.selectedPlannerEntryMealId === "number" ? surfaceHints.selectedPlannerEntryMealId : undefined,
+          selectedPlannerEntryDayId:  typeof surfaceHints.selectedPlannerEntryDayId  === "number" ? surfaceHints.selectedPlannerEntryDayId  : undefined,
+          selectedPlannerEntrySlot:   typeof surfaceHints.selectedPlannerEntrySlot   === "string" ? surfaceHints.selectedPlannerEntrySlot   : undefined,
+          selectedPantryCategory:     typeof surfaceHints.selectedPantryCategory     === "string" ? surfaceHints.selectedPantryCategory     : undefined,
+          selectedDiaryDate:          typeof surfaceHints.selectedDiaryDate          === "string" ? surfaceHints.selectedDiaryDate          : undefined,
+          selectedDiarySlot:          typeof surfaceHints.selectedDiarySlot          === "string" ? surfaceHints.selectedDiarySlot          : undefined,
+        },
+        intelligencePlatform.contextFor(user),
+      );
+      res.json({
+        text:           result.text,
+        entityRefs:     result.entityRefs,
+        userTurnId:     result.userTurn.id,
+        assistantTurnId: result.assistantTurn.id,
+        conversationId: result.conversationId,
+        threadId:       result.threadId,
+        // INT36: native THA discovery responses (canonical entities + actions).
+        // Structured & client-agnostic; omitted when the turn had no discovery.
+        ...(result.discoveries.length > 0 ? { discoveries: result.discoveries } : {}),
+        // INT38/INT39: cross-domain guidance suggestions — "next-step" on a
+        // successful turn, "recovery" (alternative actions) on an
+        // unsuccessful one, where the platform has something to offer.
+        // Omitted entirely when the turn had none.
+        ...(result.guidance.length > 0
+          ? { guidance: result.guidance, guidanceKind: result.guidanceKind }
+          : {}),
+        // INT41: capability-owned contextual enrichment (insights, explanations,
+        // recommendations, educational content) — turn-level, distinct from
+        // discoveries/guidance above. Omitted entirely when the turn had none.
+        ...(result.enrichment.length > 0 ? { enrichment: result.enrichment } : {}),
+        // INT40: Companion Action proposals — structured, executable operations
+        // distinct from the navigate-only discoveries/guidance above. Omitted when
+        // the turn had nothing executable to propose (honest gap, not a fabricated
+        // action). Each shares a `workflowId` when they form a guided workflow.
+        ...(result.actions.length > 0 ? { actions: result.actions } : {}),
+        // INT35B: the unsuccessful-turn state (no-route / no-knowledge / no-results /
+        // internal-error), present only when the turn did not succeed. Lets the live
+        // Companion identify fallback turns consistently. Derived, never persisted.
+        ...(result.fallbackState ? { fallbackState: result.fallbackState } : {}),
+        ...(result.outcome ? { outcome: { status: result.outcome.status, message: result.outcome.message } } : {}),
+        // COMP3: tappable quick-reply chips for this clarification (e.g.
+        // ["Breakfast","Lunch","Dinner"], or real candidate names). Omitted
+        // entirely for any open-ended question — the free-text box is the
+        // only way to answer those, same as today.
+        ...(result.suggestedReplies && result.suggestedReplies.length > 0 ? { suggestedReplies: result.suggestedReplies } : {}),
+      });
+    } catch (err) {
+      console.error("[ConversationGateway] POST /turn error:", err);
+      res.status(500).json({ message: "Failed to process conversation turn" });
+    }
+  });
+
+  app.get("/api/intelligence/conversation/turns", async (req, res) => {
+    if (!req.isAuthenticated()) return res.sendStatus(401);
+    const user = req.user as import("@shared/schema").User;
+
+    const rawLimit = Number(req.query.limit);
+    const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(rawLimit, 50) : 20;
+
+    try {
+      const { conversationGateway } = await import("./intelligence/conversation/conversation-gateway.js");
+      const { turns, threadId } = await conversationGateway.getRecentTurns(user.id, limit);
+      res.json({ turns, threadId });
+    } catch (err) {
+      console.error("[ConversationGateway] GET /turns error:", err);
+      res.status(500).json({ message: "Failed to fetch conversation turns" });
+    }
+  });
+
+  /**
+   * 2026-11-06 (owner) — "it remembers and I can't clear it". Closes the
+   * caller's active conversation thread, so the very next message opens a
+   * fresh one (ConversationGateway.startNewThread). The household's past
+   * turns are not deleted — they stay in the conversation's history, just
+   * no longer fed to the model as this thread's "CONVERSATION HISTORY" on
+   * every future turn.
+   */
+  app.post("/api/intelligence/conversation/new", async (req, res) => {
+    if (!req.isAuthenticated()) return res.sendStatus(401);
+    const user = req.user as import("@shared/schema").User;
+
+    try {
+      const { conversationGateway } = await import("./intelligence/conversation/conversation-gateway.js");
+      await conversationGateway.startNewThread(user.id);
+      res.json({ ok: true });
+    } catch (err) {
+      console.error("[ConversationGateway] POST /new error:", err);
+      res.status(500).json({ message: "Failed to start a new conversation" });
+    }
+  });
+
+  /**
+   * CP2 — the Companion panel's empty-state text, in the user's chosen voice.
+   *
+   * This route exists so the CLIENT holds no copy of the Companion's words. It
+   * returns Personality Registry content only: a day-seeded greeting, the
+   * invitation, and the `internal-error` disclosure the client renders when a
+   * request never reaches the server. No household fact crosses it; nothing
+   * here is grounding, so the Context Composition Engine is not involved.
+   *
+   * The greeting is day-seeded rather than random (INT21 §4.1): the same user
+   * on the same day sees the same greeting, so the panel never re-renders a
+   * different line under them. The engine is pure and holds no clock, so the
+   * SEED is computed here and passed in.
+   */
+  app.get("/api/intelligence/companion/experience", async (req, res) => {
+    if (!req.isAuthenticated()) return res.sendStatus(401);
+    const user = req.user as import("@shared/schema").User;
+
+    try {
+      // The user's voice choice, read fresh from its one owner — exactly as the
+      // gateway reads it per turn. Never cached, never copied onto a turn.
+      const prefs = await storage.getUserPreferences(user.id);
+      const behaviour = resolveBehaviour(prefs?.companionPersonality);
+
+      const dayOfYear = Math.floor(
+        (Date.now() - new Date(new Date().getUTCFullYear(), 0, 0).getTime()) / 86_400_000,
+      );
+      const experience = buildCompanionExperience(behaviour.personalityId, dayOfYear);
+
+      // BEH1 capture discipline: the engine seals (pure), the ROUTE records.
+      const decision = sealBehaviourDecision({
+        resolution: behaviour,
+        outcome: "voiced-experience",
+        surfaces: ["greeting-voicing"],
+      });
+      const { recordObservation } = await import("./intelligence/observation/observation-engine.js");
+      recordObservation({
+        kind: "behaviour-decision",
+        severity: "info",
+        outcome: decision.outcome,
+        confidence: decision.confidence,
+        userId: user.id,
+        surface: "companion-experience",
+        metadata: {
+          personalityId: decision.personalityId,
+          personalityName: decision.personalityName,
+          requestedPersonality: decision.requestedPersonality,
+          overrideApplied: decision.overrideApplied,
+          overrideReason: decision.overrideReason,
+          confidenceBasis: decision.confidenceBasis,
+          surfaces: decision.surfaces,
+          reasoning: decision.reasoning,
+          fallbackState: decision.fallbackState,
+          guidanceCount: decision.guidanceCount,
+          notVoicedReason: decision.notVoicedReason,
+        },
+      });
+
+      res.json(experience);
+    } catch (err) {
+      console.error("[CompanionExperience] GET /experience error:", err);
+      res.status(500).json({ message: "Failed to build companion experience" });
+    }
+  });
+
+  app.get("/api/intelligence/conversation/threads", async (req, res) => {
+    if (!req.isAuthenticated()) return res.sendStatus(401);
+    const user = req.user as import("@shared/schema").User;
+
+    try {
+      const { conversationGateway } = await import("./intelligence/conversation/conversation-gateway.js");
+      const { conversation, threads } = await conversationGateway.getConversationState(user.id);
+      res.json({ conversation, threads });
+    } catch (err) {
+      console.error("[ConversationGateway] GET /threads error:", err);
+      res.status(500).json({ message: "Failed to fetch conversation threads" });
+    }
+  });
+
+  // ── INT38 — Companion Guidance & Feedback (session-authenticated, ownership-checked) ──
+  // End-user actions on the user's own turns. Feedback and guidance-click events are
+  // stored ANONYMOUSLY (no user id column on either table) — the ownership check here
+  // only gates WHO may submit against a given turn; nothing about the submitter is
+  // persisted alongside the feedback/event row itself.
+
+  const FEEDBACK_REASON_CODES = new Set([
+    "not_relevant", "inaccurate", "already_knew", "too_generic", "other",
+  ]);
+  const FEEDBACK_NOTE_MAX_CHARS = 500;
+
+  app.post("/api/intelligence/conversation/turns/:turnId/feedback", async (req, res) => {
+    if (!req.isAuthenticated()) return res.sendStatus(401);
+    const user = req.user as import("@shared/schema").User;
+
+    const turnId = parseInt(String(req.params.turnId), 10);
+    if (!Number.isFinite(turnId)) return res.status(400).json({ message: "Invalid turn id" });
+
+    const { rating, reasonCode, note } = req.body ?? {};
+    if (rating !== "up" && rating !== "down") {
+      return res.status(400).json({ message: "rating must be 'up' or 'down'" });
+    }
+    if (reasonCode !== undefined && (typeof reasonCode !== "string" || !FEEDBACK_REASON_CODES.has(reasonCode))) {
+      return res.status(400).json({ message: "Invalid reasonCode" });
+    }
+    if (note !== undefined && (typeof note !== "string" || note.length > FEEDBACK_NOTE_MAX_CHARS)) {
+      return res.status(400).json({ message: `note must be a string of ${FEEDBACK_NOTE_MAX_CHARS} characters or fewer` });
+    }
+
+    try {
+      const { DatabaseConversationStore } = await import("./intelligence/conversation/conversation-store.js");
+      const owner = await new DatabaseConversationStore().getTurnOwner(turnId);
+      if (!owner) return res.status(404).json({ message: "Turn not found" });
+      if (owner.userId !== user.id) return res.sendStatus(403);
+      if (owner.role !== "assistant") {
+        return res.status(400).json({ message: "Feedback can only be given on an assistant turn" });
+      }
+
+      const { companionFeedbackStore } = await import("./intelligence/conversation/companion-feedback-store.js");
+      const saved = await companionFeedbackStore.submitFeedback({
+        conversationTurnId: turnId,
+        rating,
+        reasonCode: rating === "down" ? reasonCode : undefined,
+        note,
+      });
+
+      // OBS1: observe the feedback signal (rating + reason shape only — the
+      // note's presence is recorded, never its text).
+      // OBS2: correlate it into the Execution Timeline of the turn it rates —
+      // sessionId is the thread id, turnId the user turn that opened the
+      // exchange. Best-effort ids only; a lookup failure never fails feedback.
+      const { recordObservation } = await import("./intelligence/observation/observation-engine.js");
+      let observationRef: { threadId: number; precedingUserTurnId: number | null } | null = null;
+      try {
+        observationRef = await new DatabaseConversationStore().getTurnObservationRef(turnId);
+      } catch (refErr) {
+        console.error("[CompanionFeedback] observation correlation lookup failed:", refErr);
+      }
+      recordObservation({
+        kind: "user-feedback",
+        severity: "info",
+        outcome: saved.rating,
+        userId: user.id,
+        sessionId: observationRef ? String(observationRef.threadId) : undefined,
+        turnId: observationRef?.precedingUserTurnId != null
+          ? String(observationRef.precedingUserTurnId)
+          : undefined,
+        metadata: {
+          conversationTurnId: turnId,
+          reasonCode: saved.reasonCode ?? null,
+          hasNote: Boolean(saved.note),
+        },
+      });
+
+      res.json({ rating: saved.rating, reasonCode: saved.reasonCode, note: saved.note });
+    } catch (err) {
+      console.error("[CompanionFeedback] POST feedback error:", err);
+      res.status(500).json({ message: "Failed to submit feedback" });
+    }
+  });
+
+  // POST — record a click-through on a shown INT38 guidance suggestion. Advisory
+  // observability signal only; never changes routing or the suggestion itself.
+  app.post("/api/intelligence/conversation/turns/:turnId/guidance-click", async (req, res) => {
+    if (!req.isAuthenticated()) return res.sendStatus(401);
+    const user = req.user as import("@shared/schema").User;
+
+    const turnId = parseInt(String(req.params.turnId), 10);
+    if (!Number.isFinite(turnId)) return res.status(400).json({ message: "Invalid turn id" });
+
+    const { domain, sourceDomain, sourceCapabilityId, targetCapabilityId, verb } = req.body ?? {};
+    if (typeof domain !== "string" || !domain.trim() || typeof sourceDomain !== "string" || !sourceDomain.trim()) {
+      return res.status(400).json({ message: "domain and sourceDomain are required strings" });
+    }
+    // INT39 — optional capability identity, carried through when the client sends it
+    // (every INT39 guidance suggestion does). Absent/invalid values are dropped, never
+    // guessed — a click without capability identity simply cannot be classified as a
+    // completed goal by the analytics layer, which is the honest outcome.
+    const capabilityFields = {
+      ...(typeof sourceCapabilityId === "string" && sourceCapabilityId.trim() ? { sourceCapabilityId } : {}),
+      ...(typeof targetCapabilityId === "string" && targetCapabilityId.trim() ? { targetCapabilityId } : {}),
+      ...(typeof verb === "string" && verb.trim() ? { targetVerb: verb } : {}),
+    };
+
+    try {
+      const { DatabaseConversationStore } = await import("./intelligence/conversation/conversation-store.js");
+      const owner = await new DatabaseConversationStore().getTurnOwner(turnId);
+      if (!owner) return res.status(404).json({ message: "Turn not found" });
+      if (owner.userId !== user.id) return res.sendStatus(403);
+
+      const { companionFeedbackStore } = await import("./intelligence/conversation/companion-feedback-store.js");
+      await companionFeedbackStore.recordGuidanceEvent({
+        conversationTurnId: turnId,
+        eventKind: "clicked",
+        sourceDomain,
+        domain,
+        ...capabilityFields,
+      });
+      res.sendStatus(204);
+    } catch (err) {
+      console.error("[CompanionFeedback] POST guidance-click error:", err);
+      res.status(500).json({ message: "Failed to record guidance click" });
+    }
+  });
+
+  // ── INT40 — Companion Task Delegation & Assisted Actions (session-authenticated,
+  // ownership-checked) ─────────────────────────────────────────────────────────
+  // Confirm/cancel a proposed Companion Action. Confirmation is the ONLY path that
+  // ever executes an action — routes.ts calls intelligencePlatform.handle() directly
+  // with { confirmed: true } (the SAME Intent Engine every other capability call
+  // goes through: LOCATE → VALIDATE → PERMISSION → CONFIRM → INVOKE → RESPOND), so
+  // permission and confirmation are re-checked server-side at confirm time, never
+  // trusted from the proposal alone. Ownership of the action is resolved by joining
+  // through the SAME DatabaseConversationStore.getTurnOwner() the feedback/guidance-
+  // click routes above already use — no duplicate ownership-check logic.
+
+  app.post("/api/intelligence/conversation/actions/:actionId/confirm", async (req, res) => {
+    if (!req.isAuthenticated()) return res.sendStatus(401);
+    const user = req.user as import("@shared/schema").User;
+
+    const actionId = parseInt(String(req.params.actionId), 10);
+    if (!Number.isFinite(actionId)) return res.status(400).json({ message: "Invalid action id" });
+
+    try {
+      const { companionActionStore } = await import("./intelligence/conversation/companion-action-store.js");
+      const proposal = await companionActionStore.getProposal(actionId);
+      if (!proposal) return res.status(404).json({ message: "Action not found" });
+
+      const { DatabaseConversationStore } = await import("./intelligence/conversation/conversation-store.js");
+      const owner = await new DatabaseConversationStore().getTurnOwner(proposal.conversationTurnId);
+      if (!owner) return res.status(404).json({ message: "Action not found" });
+      if (owner.userId !== user.id) return res.sendStatus(403);
+
+      // Idempotent: an already-resolved proposal is reported back as-is, never
+      // re-executed — a repeat confirm click can never double-mutate.
+      if (proposal.status !== "proposed") {
+        return res.json({
+          id: proposal.id,
+          status: proposal.status,
+          resultSummary: proposal.resultSummary,
+          errorCode: proposal.errorCode,
+          errorMessage: proposal.errorMessage,
+        });
+      }
+
+      const intent = {
+        capabilityId: proposal.capabilityId,
+        verb: proposal.verb as import("./intelligence/types.js").IntentVerb,
+        parameters: proposal.parameters as Record<string, unknown>,
+      };
+      const context = intelligencePlatform.contextFor(user);
+      const outcome = await intelligencePlatform.handle(intent, context, { confirmed: true });
+
+      const proposedParameters = proposal.parameters as Record<string, unknown>;
+      const sensitiveHealthAction = ["reported-health-context", "nutrition-focus"].includes(String(proposedParameters.scope));
+      const updated = outcome.status === "ok"
+        ? await companionActionStore.updateProposalStatus(actionId, "succeeded", { resultSummary: outcome.message, clearParameters: sensitiveHealthAction })
+        : await companionActionStore.updateProposalStatus(actionId, "failed", {
+            errorCode: outcome.status,
+            errorMessage: outcome.message,
+            clearParameters: sensitiveHealthAction,
+          });
+
+      res.json({
+        id: updated.id,
+        status: updated.status,
+        resultSummary: updated.resultSummary,
+        errorCode: updated.errorCode,
+        errorMessage: updated.errorMessage,
+      });
+    } catch (err) {
+      console.error("[CompanionActions] POST confirm error:", err);
+      res.status(500).json({ message: "Failed to confirm Companion Action" });
+    }
+  });
+
+  app.post("/api/intelligence/conversation/actions/:actionId/cancel", async (req, res) => {
+    if (!req.isAuthenticated()) return res.sendStatus(401);
+    const user = req.user as import("@shared/schema").User;
+
+    const actionId = parseInt(String(req.params.actionId), 10);
+    if (!Number.isFinite(actionId)) return res.status(400).json({ message: "Invalid action id" });
+
+    try {
+      const { companionActionStore } = await import("./intelligence/conversation/companion-action-store.js");
+      const proposal = await companionActionStore.getProposal(actionId);
+      if (!proposal) return res.status(404).json({ message: "Action not found" });
+
+      const { DatabaseConversationStore } = await import("./intelligence/conversation/conversation-store.js");
+      const owner = await new DatabaseConversationStore().getTurnOwner(proposal.conversationTurnId);
+      if (!owner) return res.status(404).json({ message: "Action not found" });
+      if (owner.userId !== user.id) return res.sendStatus(403);
+
+      const updated = await companionActionStore.updateProposalStatus(actionId, "cancelled", {
+        clearParameters: ["reported-health-context", "nutrition-focus"].includes(String((proposal.parameters as Record<string, unknown>).scope)),
+      });
+      res.json({ id: updated.id, status: updated.status });
+    } catch (err) {
+      console.error("[CompanionActions] POST cancel error:", err);
+      res.status(500).json({ message: "Failed to cancel Companion Action" });
+    }
+  });
+
+  // ── OBS1 — Observation Engine: the Observation Admin Workbench API (admin-only) ──
+  // READ-ONLY views over the platform_observations telemetry store. Every route
+  // fetches one bounded window and aggregates with the Observation Engine's pure
+  // summarizers — no business data is read, no state is written, and observation
+  // metadata never contains utterances or capability payloads (privacy rules in
+  // observation-engine.ts).
+
+  const OBSERVATION_WINDOW_MAX_DAYS = 30;
+  const observationWindow = (req: import("express").Request): { since: Date; days: number } => {
+    const raw = Number(req.query.days);
+    const days = Number.isFinite(raw) ? Math.min(Math.max(Math.round(raw), 1), OBSERVATION_WINDOW_MAX_DAYS) : 7;
+    return { since: new Date(Date.now() - days * 24 * 60 * 60 * 1000), days };
+  };
+
+  const observationView = (
+    path: string,
+    build: (rows: import("@shared/schema").PlatformObservation[], days: number) => unknown,
+  ) => {
+    app.get(`/api/intelligence/observation/${path}`, assertAdmin, async (req, res) => {
+      try {
+        const { observationStore } = await import("./intelligence/observation/observation-store.js");
+        const { since, days } = observationWindow(req);
+        const rows = await observationStore.listSince(since);
+        res.json(build(rows, days));
+      } catch (err) {
+        console.error(`[ObservationWorkbench] GET ${path} error:`, err);
+        res.status(500).json({ message: `Failed to build observation ${path} view` });
+      }
+    });
+  };
+
+  observationView("overview", (rows, days) => summarizeOverview(rows, days));
+  observationView("capabilities", (rows, days) => summarizeCapabilities(rows, days));
+  observationView("intents", (rows, days) => summarizeIntents(rows, days));
+  observationView("context", (rows, days) => summarizeContext(rows, days));
+  observationView("companion", (rows, days) => summarizeCompanion(rows, days));
+  observationView("knowledge", (rows, days) => summarizeKnowledge(rows, days));
+  observationView("planner", (rows, days) => summarizePlanner(rows, days));
+
+  // Benchmark view: sourced from benchmark-run observations across the full
+  // retention window (runs are sparse; a days filter would usually hide them).
+  app.get("/api/intelligence/observation/benchmarks", assertAdmin, async (_req, res) => {
+    try {
+      const { observationStore } = await import("./intelligence/observation/observation-store.js");
+      const rows = await observationStore.listRecent({ kind: "benchmark-run", limit: 200 });
+      res.json(summarizeBenchmarks(rows));
+    } catch (err) {
+      console.error("[ObservationWorkbench] GET benchmarks error:", err);
+      res.status(500).json({ message: "Failed to build observation benchmarks view" });
+    }
+  });
+
+  // Diagnostics: recent observations with filters, search and session correlation.
+  app.get("/api/intelligence/observation/recent", assertAdmin, async (req, res) => {
+    try {
+      const { observationStore } = await import("./intelligence/observation/observation-store.js");
+      const str = (v: unknown): string | undefined =>
+        typeof v === "string" && v.trim() ? v.trim() : undefined;
+      const rawLimit = Number(req.query.limit);
+      const observations = await observationStore.listRecent({
+        kind: str(req.query.kind),
+        capability: str(req.query.capability),
+        severity: str(req.query.severity),
+        sessionId: str(req.query.sessionId),
+        q: str(req.query.q),
+        limit: Number.isFinite(rawLimit) ? rawLimit : 200,
+      });
+      res.json({ observations });
+    } catch (err) {
+      console.error("[ObservationWorkbench] GET recent error:", err);
+      res.status(500).json({ message: "Failed to list recent observations" });
+    }
+  });
+
+  // Export: the window's observations as CSV or JSON (operator evidence).
+  app.get("/api/intelligence/observation/export", assertAdmin, async (req, res) => {
+    try {
+      const { observationStore } = await import("./intelligence/observation/observation-store.js");
+      const { since, days } = observationWindow(req);
+      const rows = await observationStore.listSince(since);
+
+      if (req.query.format === "json") {
+        res.setHeader("Content-Disposition", `attachment; filename="observations-${days}d.json"`);
+        return res.json(rows);
+      }
+
+      const esc = (v: unknown): string => {
+        if (v === null || v === undefined) return "";
+        const s = typeof v === "object" ? JSON.stringify(v) : String(v);
+        return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+      };
+      const header = [
+        "id", "observedAt", "kind", "severity", "outcome", "userId", "sessionId",
+        "surface", "capability", "verb", "intent", "contextView", "confidence",
+        "durationMs", "recoveryPath", "metadata",
+      ];
+      const csv = [
+        header.join(","),
+        ...rows.map((r) =>
+          [
+            r.id, r.observedAt.toISOString(), r.kind, r.severity, r.outcome, r.userId,
+            r.sessionId, r.surface, r.capability, r.verb, r.intent, r.contextView,
+            r.confidence, r.durationMs, r.recoveryPath, r.metadata,
+          ].map(esc).join(","),
+        ),
+      ].join("\n");
+      res.setHeader("Content-Type", "text/csv");
+      res.setHeader("Content-Disposition", `attachment; filename="observations-${days}d.csv"`);
+      res.send(csv);
+    } catch (err) {
+      console.error("[ObservationWorkbench] GET export error:", err);
+      res.status(500).json({ message: "Failed to export observations" });
+    }
+  });
+
+  // ── BEH1 — Behaviour view (the Behaviour Admin Workbench API, admin-only) ──
+  // Two halves from their two owners, joined for display and never merged:
+  //  · `telemetry` — a pure Observation Engine projection of `behaviour-decision`
+  //    rows (what the voice actually did, and what feedback followed).
+  //  · `registry`  — a read-only description of the one Personality Registry
+  //    (what each voice IS), read live so the page never shows a stale copy.
+  // Nothing here is persisted, and no behaviour reads any of it back.
+  app.get("/api/intelligence/observation/behaviour", assertAdmin, async (req, res) => {
+    try {
+      const { observationStore } = await import("./intelligence/observation/observation-store.js");
+      const { since, days } = observationWindow(req);
+      const rows = await observationStore.listSince(since);
+      res.json({
+        telemetry: summarizeBehaviour(rows, days),
+        registry: describeBehaviourRegistry(),
+      });
+    } catch (err) {
+      console.error("[BehaviourWorkbench] GET behaviour error:", err);
+      res.status(500).json({ message: "Failed to build behaviour view" });
+    }
+  });
+
+  // ── OBS2 — Execution Timeline (the Behaviour Admin Workbench API, admin-only) ──
+  // READ-ONLY projections over the same platform_observations rows — the
+  // Observation Engine owns every byte the timeline shows (the Behaviour
+  // Engine never owns timeline data, and no timeline state is materialised).
+
+  // Sessions listing: the timeline picker, filterable by user / capability /
+  // intent / session over the bounded window (date filter = the window).
+  app.get("/api/intelligence/observation/timeline/sessions", assertAdmin, async (req, res) => {
+    try {
+      const { observationStore } = await import("./intelligence/observation/observation-store.js");
+      const { since, days } = observationWindow(req);
+      const str = (v: unknown): string | undefined =>
+        typeof v === "string" && v.trim() ? v.trim() : undefined;
+      const rawUserId = Number(req.query.userId);
+      const rows = await observationStore.listSince(since);
+      res.json({
+        windowDays: days,
+        sessions: summarizeTimelineSessions(rows, {
+          userId: Number.isFinite(rawUserId) ? rawUserId : undefined,
+          capability: str(req.query.capability),
+          intent: str(req.query.intent),
+          sessionId: str(req.query.sessionId),
+        }),
+      });
+    } catch (err) {
+      console.error("[ExecutionTimeline] GET sessions error:", err);
+      res.status(500).json({ message: "Failed to list timeline sessions" });
+    }
+  });
+
+  // One session's full execution timeline, reconstructed on read.
+  app.get("/api/intelligence/observation/timeline/session/:sessionId", assertAdmin, async (req, res) => {
+    try {
+      const { observationStore } = await import("./intelligence/observation/observation-store.js");
+      const sessionId = String(req.params.sessionId);
+      const rows = await observationStore.listRecent({ sessionId, limit: 1000 });
+      res.json(buildExecutionTimeline(rows, sessionId));
+    } catch (err) {
+      console.error("[ExecutionTimeline] GET session error:", err);
+      res.status(500).json({ message: "Failed to build execution timeline" });
+    }
+  });
+
+  // Export one session's timeline as JSON (the structured timeline) or CSV
+  // (one row per event, carrying its turn correlation).
+  app.get("/api/intelligence/observation/timeline/session/:sessionId/export", assertAdmin, async (req, res) => {
+    try {
+      const { observationStore } = await import("./intelligence/observation/observation-store.js");
+      const sessionId = String(req.params.sessionId);
+      const rows = await observationStore.listRecent({ sessionId, limit: 1000 });
+      const timeline = buildExecutionTimeline(rows, sessionId);
+
+      if (req.query.format === "json") {
+        res.setHeader("Content-Disposition", `attachment; filename="execution-timeline-${sessionId}.json"`);
+        return res.json(timeline);
+      }
+      res.setHeader("Content-Type", "text/csv");
+      res.setHeader("Content-Disposition", `attachment; filename="execution-timeline-${sessionId}.csv"`);
+      res.send(timelineToCsv(timeline));
+    } catch (err) {
+      console.error("[ExecutionTimeline] GET export error:", err);
+      res.status(500).json({ message: "Failed to export execution timeline" });
+    }
+  });
+
+  // ── INT35B — Companion Learning & Observability (admin-only) ────────────────
+  // Two READ-ONLY diagnostics over the privacy-safe unsuccessful-query log INT35
+  // already records. They never modify production routing (scope items 3–5). The
+  // log carries no user id, no parameters, and no capability results, so these
+  // routes cannot leak user data — but they are still admin-gated as operator
+  // tooling that surfaces aggregate assistant behaviour.
+
+  // GET — the diagnostic summary: miss counts by state/surface, the resolver's
+  // unmatched-utterance backlog, and capability-side routing failures.
+  app.get("/api/intelligence/observability/companion", assertAdmin, async (_req, res) => {
+    try {
+      const { summarizeCompanionHealth } = await import("./intelligence/conversation/companion-observability.js");
+      res.json(summarizeCompanionHealth());
+    } catch (err) {
+      console.error("[CompanionObservability] GET summary error:", err);
+      res.status(500).json({ message: "Failed to build Companion observability summary" });
+    }
+  });
+
+  // POST — AI-assisted, ADVISORY-ONLY matcher suggestions over the unmatched
+  // backlog. Suggests only; never applies. Production routing changes remain a
+  // human, code-reviewed edit to the PatternIntentResolver.
+  app.post("/api/intelligence/observability/suggest-matchers", assertAdmin, async (_req, res) => {
+    try {
+      const { unmatchedUtteranceBacklog } = await import("./intelligence/conversation/companion-observability.js");
+      const { suggestMatcherImprovements } = await import("./intelligence/conversation/matcher-suggester.js");
+      const { createDefaultLlmProvider } = await import("./intelligence/conversation/llm-provider.js");
+      const report = await suggestMatcherImprovements(
+        unmatchedUtteranceBacklog(),
+        createDefaultLlmProvider(),
+      );
+      res.json(report);
+    } catch (err) {
+      console.error("[MatcherSuggester] POST suggest error:", err);
+      res.status(500).json({ message: "Failed to generate matcher suggestions" });
+    }
+  });
+
+  // ── INT35C — Governed Companion Learning & Intelligence Dashboard (admin-only) ──
+  // Turns the INT35B observability summary into a persisted learning loop: a
+  // gap classification (resolver / clarification / capability / knowledge /
+  // platform-failure), a snapshot history for trend, and an admin review
+  // queue of ADVISORY recommendations. No route here can change production
+  // routing — reviewing a recommendation only changes its status in the
+  // queue (companion-learning-store.reviewRecommendation's hard rule).
+
+  // GET — the full dashboard payload: rates, distributions, gap analyses,
+  // top lists, trend (when ≥2 snapshots exist), and recommendation counts.
+  app.get("/api/intelligence/learning/dashboard", assertAdmin, async (_req, res) => {
+    try {
+      const { summarizeCompanionHealth } = await import("./intelligence/conversation/companion-observability.js");
+      const { classifyGaps, computeRateMetrics } = await import("./intelligence/conversation/companion-gap-classifier.js");
+      const { getUnsuccessfulQueryLog } = await import("./intelligence/conversation/turn-fallback.js");
+      const { companionLearningStore, computeTrend } = await import("./intelligence/conversation/companion-learning-store.js");
+      const { DatabaseConversationStore } = await import("./intelligence/conversation/conversation-store.js");
+      const { companionFeedbackStore } = await import("./intelligence/conversation/companion-feedback-store.js");
+      const {
+        computeHelpfulness,
+        computeFeedbackTrend,
+        computeTopNegativeReasons,
+        computeTaskCompletion,
+        computeSuccessfulJourneys,
+        computePoorFeedbackRecommendations,
+        computeAbandonmentOpportunities,
+      } = await import("./intelligence/conversation/companion-guidance-analytics.js");
+      const {
+        computeGoalFunnel,
+        computeRecoveryAfterFailure,
+        computeHighestConvertingGuidanceActions,
+        computeIgnoredGuidanceActions,
+      } = await import("./intelligence/conversation/companion-goal-analytics.js");
+      const { companionActionStore } = await import("./intelligence/conversation/companion-action-store.js");
+      const { computeDelegationDashboardStats } = await import("./intelligence/conversation/companion-delegation-analytics.js");
+
+      const log = getUnsuccessfulQueryLog();
+      const summary = summarizeCompanionHealth(log);
+      const classification = classifyGaps(log, summary);
+
+      const since = summary.windowStart ? new Date(summary.windowStart) : new Date(0);
+      const conversationStore = new DatabaseConversationStore();
+      const totalTurns = await conversationStore.countTurnsSince(since, "assistant");
+      const rates = computeRateMetrics(classification, totalTurns);
+
+      const snapshots = await companionLearningStore.listHealthSnapshots(30);
+      const trend = computeTrend(snapshots);
+      const recommendationCounts = await companionLearningStore.countRecommendationsByStatus();
+
+      // INT38 — feedback + guidance analytics, read via the dedicated store.
+      // INT39 — the same guidance events (now carrying capability identity) plus
+      // the persisted per-turn Goal Completion signal, feed the goal funnel.
+      // INT40 — delegated Companion Action proposals, read via the dedicated store.
+      const [feedbackRows, guidanceEvents, goalSignalTurns, actionProposals] = await Promise.all([
+        companionFeedbackStore.listFeedback(),
+        companionFeedbackStore.listGuidanceEvents(),
+        conversationStore.listAssistantTurnGoalSignals(since),
+        companionActionStore.listProposals(),
+      ]);
+
+      res.json({
+        summary,
+        classification,
+        rates,
+        trend,
+        recommendationCounts,
+        history: snapshots.map(s => ({
+          id: s.id,
+          createdAt: s.createdAt,
+          totalEvents: s.totalEvents,
+          totalTurns: s.totalTurns,
+          gapCounts: s.gapCounts,
+        })),
+        feedback: {
+          helpfulness: computeHelpfulness(feedbackRows),
+          trend: computeFeedbackTrend(feedbackRows),
+          topNegativeReasons: computeTopNegativeReasons(feedbackRows),
+        },
+        guidance: {
+          taskCompletion: computeTaskCompletion(guidanceEvents),
+          successfulJourneys: computeSuccessfulJourneys(guidanceEvents),
+          poorFeedbackRecommendations: computePoorFeedbackRecommendations(feedbackRows, guidanceEvents),
+          abandonmentOpportunities: computeAbandonmentOpportunities(guidanceEvents),
+        },
+        // INT39 — Capability Guidance Registry & Goal Completion analytics.
+        goalCompletion: {
+          funnel: computeGoalFunnel(goalSignalTurns, guidanceEvents),
+          recoveryAfterFailure: computeRecoveryAfterFailure(goalSignalTurns),
+          highestConvertingActions: computeHighestConvertingGuidanceActions(guidanceEvents),
+          ignoredActions: computeIgnoredGuidanceActions(guidanceEvents),
+        },
+        // INT40 — Companion Task Delegation & Assisted Actions analytics.
+        delegation: computeDelegationDashboardStats(actionProposals),
+      });
+    } catch (err) {
+      console.error("[CompanionLearning] GET dashboard error:", err);
+      res.status(500).json({ message: "Failed to build Companion learning dashboard" });
+    }
+  });
+
+  // POST — admin-triggered: record a new health snapshot and generate a fresh
+  // batch of advisory recommendations (matcher / capability / regression-test),
+  // queued as `pending`. No scheduler — this is the only way a snapshot is taken.
+  app.post("/api/intelligence/learning/snapshot", assertAdmin, async (req, res) => {
+    try {
+      const { generateAndQueueRecommendations } = await import("./intelligence/conversation/companion-learning-recommender.js");
+      const { createDefaultLlmProvider } = await import("./intelligence/conversation/llm-provider.js");
+      const { DatabaseConversationStore } = await import("./intelligence/conversation/conversation-store.js");
+      const { companionLearningStore } = await import("./intelligence/conversation/companion-learning-store.js");
+      const result = await generateAndQueueRecommendations(createDefaultLlmProvider(), new DatabaseConversationStore(), companionLearningStore);
+      await storage.createAuditLog({
+        adminUserId: req.user!.id,
+        action: "COMPANION_LEARNING_SNAPSHOT_GENERATED",
+        metadata: { snapshotId: result.snapshot.id, recommendationCount: result.recommendations.length },
+      });
+      res.json(result);
+    } catch (err) {
+      console.error("[CompanionLearning] POST snapshot error:", err);
+      res.status(500).json({ message: "Failed to generate Companion learning recommendations" });
+    }
+  });
+
+  // GET — list/filter the recommendation review queue.
+  app.get("/api/intelligence/learning/recommendations", assertAdmin, async (req, res) => {
+    try {
+      const { companionLearningStore } = await import("./intelligence/conversation/companion-learning-store.js");
+      const status = typeof req.query.status === "string" ? req.query.status : undefined;
+      const validStatuses = new Set(["pending", "approved", "rejected", "completed"]);
+      const recommendations = await companionLearningStore.listRecommendations({
+        status: status && validStatuses.has(status) ? (status as any) : undefined,
+      });
+      res.json({ recommendations });
+    } catch (err) {
+      console.error("[CompanionLearning] GET recommendations error:", err);
+      res.status(500).json({ message: "Failed to list Companion learning recommendations" });
+    }
+  });
+
+  // GET — drill-down detail for one recommendation.
+  app.get("/api/intelligence/learning/recommendations/:id", assertAdmin, async (req, res) => {
+    try {
+      const { companionLearningStore } = await import("./intelligence/conversation/companion-learning-store.js");
+      const id = parseInt(String(req.params.id), 10);
+      if (!Number.isFinite(id)) return res.status(400).json({ message: "Invalid recommendation id" });
+      const recommendation = await companionLearningStore.getRecommendation(id);
+      if (!recommendation) return res.status(404).json({ message: "Recommendation not found" });
+      res.json(recommendation);
+    } catch (err) {
+      console.error("[CompanionLearning] GET recommendation detail error:", err);
+      res.status(500).json({ message: "Failed to load recommendation" });
+    }
+  });
+
+  // POST — review a recommendation. Writes ONLY status/reviewedBy/reviewedAt/
+  // reviewNotes (companion-learning-store's hard rule) — this can NEVER change
+  // production routing. Acting on an approved recommendation remains a
+  // separate, human, code-reviewed implementation via the normal governed
+  // engineering workflow.
+  app.post("/api/intelligence/learning/recommendations/:id/review", assertAdmin, async (req, res) => {
+    try {
+      const id = parseInt(String(req.params.id), 10);
+      if (!Number.isFinite(id)) return res.status(400).json({ message: "Invalid recommendation id" });
+      const { status, notes } = req.body ?? {};
+      if (status !== "approved" && status !== "rejected" && status !== "completed") {
+        return res.status(400).json({ message: "status must be one of approved | rejected | completed" });
+      }
+      const { companionLearningStore } = await import("./intelligence/conversation/companion-learning-store.js");
+      const updated = await companionLearningStore.reviewRecommendation(id, status, req.user!.id, typeof notes === "string" ? notes : undefined);
+      if (!updated) return res.status(404).json({ message: "Recommendation not found" });
+      await storage.createAuditLog({
+        adminUserId: req.user!.id,
+        action: `COMPANION_LEARNING_RECOMMENDATION_${status.toUpperCase()}`,
+        metadata: { recommendationId: id, kind: updated.kind },
+      });
+      res.json(updated);
+    } catch (err) {
+      console.error("[CompanionLearning] POST review error:", err);
+      res.status(500).json({ message: "Failed to review recommendation" });
     }
   });
 

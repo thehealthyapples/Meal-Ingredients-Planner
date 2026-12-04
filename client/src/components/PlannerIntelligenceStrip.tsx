@@ -10,26 +10,35 @@
 // Architecture:
 //   - Queries the SAME key as PlannerIntelligenceCompanion → zero extra requests
 //     (TanStack Query deduplicates via shared cache).
-//   - Plant count computed locally from weekIngredients (no API).
+//   - Plant count comes from the SERVER (see NUTPLAN1 note below).
 //   - Expansion state persisted in sessionStorage for the session.
 //   - No new API calls, no schema changes, no business logic.
+//
+// NUTPLAN1 — the weekly plant count has ONE owner, and it is the server.
+//
+// This component already received `weeklyProgress.plantCount` in its payload and
+// then ignored it, recomputing locally with a rival dedup rule
+// (`normaliseForReuse` on the raw line). The two rules do not agree: measured over
+// one week of ordinary lines the canonical rule counts 7 and the local rule 9,
+// because the local one treats "red onion"/"onion" and "red pepper"/"pepper" as
+// four different plants. The server dedups by DIVERSITY GROUP — one group, one
+// plant (SoT Domain 4 / CPI1 S1-2) — via the full canonical chain
+// (`parseIngredientShared` → `singularizeIngredientKey` → `plantDiversityGroup`).
+//
+// The local rule was therefore overstating a household's progress toward the
+// 30-plant target on the planner, which is the one number on that screen a
+// household is asked to act on. It is retired here rather than left beside the
+// owner (Principle 8), and its ironic comment — "so counts stay consistent across
+// the UI" — retired with it.
 
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { motion, AnimatePresence } from "framer-motion";
-import { ChevronDown, Leaf, Sun } from "lucide-react";
-import { isPlantIngredient } from "@shared/canonical/plant-classifier";
-import { normaliseForReuse } from "@/lib/ingredient-reuse";
+import { ChevronDown, Leaf } from "lucide-react";
 import {
   WeeklyPlantDiversityCounter,
   PlannerVarietyLegend,
 } from "@/components/nutrition-variety-chips";
-import {
-  CelebrationCard,
-  OpportunityCard,
-  HouseholdInsightCard,
-  IntelligenceCard,
-} from "@/components/intelligence";
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 
@@ -69,27 +78,18 @@ function writeExpanded(v: boolean) {
   } catch {}
 }
 
-// ── Plant count helper ────────────────────────────────────────────────────────
-// Same logic as WeeklyPlantDiversityCounter — counts unique plant foods using
-// the canonical plant classifier so counts stay consistent across the UI.
-
-function computePlantCount(weekIngredients: string[][]): number {
-  const seen = new Set<string>();
-  for (const ingredients of weekIngredients) {
-    for (const raw of ingredients) {
-      if (!raw.trim()) continue;
-      if (isPlantIngredient(raw)) seen.add(normaliseForReuse(raw));
-    }
-  }
-  return seen.size;
-}
-
-// ── Compact intelligence pill row ─────────────────────────────────────────────
-// Clips each item to keep the strip tight and scannable.
-
-function truncate(str: string, max = 36): string {
-  return str.length > max ? str.slice(0, max - 1) + "…" : str;
-}
+// PRESENCE1: truncate() is retired with the pill row it served.
+//
+// The justification above was that the full text stayed available from the
+// expanded panel — and UX3 subsequently removed the interpretation grid from
+// that panel (see the note further down), which quietly made the justification
+// false. What was left was a row of advisory sentences cut at 36 characters
+// with no full text anywhere: "Looking ahead to autumn, you may…", "At its best
+// in the UK summer — a…". A household could not finish reading advice they had
+// not asked for, from a speaker the room does not have.
+//
+// UX3 ruled that the Companion owns the coaching; it retired this voice from the
+// expanded panel and missed the compact row. PRESENCE1 finishes that change.
 
 // ── Main component ─────────────────────────────────────────────────────────────
 
@@ -117,37 +117,17 @@ export default function PlannerIntelligenceStrip({
     writeExpanded(next);
   };
 
-  const plantCount = computePlantCount(weekIngredients);
+  // The server's count, or nothing. `weeklyProgress` is null when the week holds
+  // no meals, and `data` is undefined until the query resolves — in both cases THA
+  // does not yet know the number, and says nothing rather than showing a 0 that
+  // reads as a measured result (Core Principle 6).
+  const plantCount = data?.weeklyProgress?.plantCount;
 
-  // Build compact pill items from intelligence data (only show what exists)
-  const pills: string[] = [];
-  if (data?.celebration?.headline) {
-    pills.push(truncate(data.celebration.headline));
-  }
-  if (data?.seasonalHighlight?.headline) {
-    pills.push(truncate(data.seasonalHighlight.headline));
-  }
-  if (data?.householdInsight?.headline) {
-    pills.push(truncate(data.householdInsight.headline));
-  }
-  if (data?.opportunity?.text) {
-    pills.push(truncate(data.opportunity.text));
-  }
-
-  const hasExpandableContent =
-    weekIngredients.length > 0 ||
-    !!(
-      data?.celebration ||
-      data?.seasonalHighlight ||
-      data?.opportunity ||
-      data?.householdInsight
-    );
-
-  const hasCards =
-    data?.celebration ||
-    data?.seasonalHighlight ||
-    data?.opportunity ||
-    data?.householdInsight;
+  // PRESENCE1: this used to open when any of the four companion fields existed —
+  // but UX3 removed those from the expanded panel, so a household could press
+  // "Insights" and be shown an empty drawer. The affordance now names only what
+  // the panel actually contains.
+  const hasExpandableContent = weekIngredients.length > 0 || plantCount !== undefined;
 
   return (
     <div
@@ -166,37 +146,33 @@ export default function PlannerIntelligenceStrip({
 
         <span className="text-border shrink-0 hidden sm:block">|</span>
 
-        {/* Plant count (inline, compact) */}
-        <button
-          type="button"
-          onClick={onNavigatePlantDiversity}
-          className="flex items-center gap-1 shrink-0 hover:opacity-70 transition-opacity"
-          data-testid="strip-plant-count"
-          title={`${plantCount} of 30 plant foods this week`}
-        >
-          <Leaf className="h-3 w-3 text-emerald-500/70 flex-shrink-0" />
-          <span className="text-xs">
-            <span className="font-semibold text-foreground/75">{plantCount}</span>
-            <span className="text-muted-foreground/45">/30</span>
-          </span>
-        </button>
-
-        {/* Intelligence pills — horizontal scroll, no scrollbar */}
-        {pills.length > 0 && (
-          <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar flex-1 min-w-0">
-            {pills.map((pill, i) => (
-              <span key={i} className="flex items-center gap-1.5 shrink-0">
-                <span className="text-muted-foreground/25">·</span>
-                <span className="text-xs text-muted-foreground/65 whitespace-nowrap">
-                  {pill}
-                </span>
-              </span>
-            ))}
-          </div>
+        {/* Plant count (inline, compact) — rendered only when the server knows it. */}
+        {plantCount !== undefined && (
+          <button
+            type="button"
+            onClick={onNavigatePlantDiversity}
+            className="flex items-center gap-1 shrink-0 hover:opacity-70 transition-opacity"
+            data-testid="strip-plant-count"
+            title={`${plantCount} different plant food${plantCount === 1 ? "" : "s"} this week`}
+          >
+            <Leaf className="h-3 w-3 text-emerald-500/70 flex-shrink-0" />
+            <span className="text-xs">
+              {/* PRESENCE1: the hardcoded "/30" denominator is gone. It was a
+                  target the household never set, and — because this strip never
+                  read WEEKLY_PLANT_TARGET and never clamped — it was also how
+                  "39/30" reached a household as the house's opinion of them. */}
+              <span className="font-semibold text-foreground/75">{plantCount}</span>
+              {/* NSR1 Phase 2 (Planner): the count carried no visible unit — a bare Leaf +
+                  number read as cryptic, the word "plants" living only in the title tooltip.
+                  Named inline now (CRAFT1 §4 — immediately understandable). */}
+              <span className="text-muted-foreground/70"> plant{plantCount === 1 ? "" : "s"}</span>
+            </span>
+          </button>
         )}
 
-        {/* Spacer when no pills */}
-        {pills.length === 0 && <div className="flex-1" />}
+        {/* PRESENCE1: the advisory pill row stood here. The strip now reports the
+            week's own numbers and nothing else. */}
+        <div className="flex-1" />
 
         {/* Expand / collapse button */}
         {hasExpandableContent && (
@@ -232,44 +208,17 @@ export default function PlannerIntelligenceStrip({
             <div className="border-t border-border/30 px-3 pt-3 pb-3 space-y-3">
               {/* Full plant diversity counter + variety legend */}
               <div className="flex items-center justify-between flex-wrap gap-x-4 gap-y-2">
-                <WeeklyPlantDiversityCounter
-                  weekIngredients={weekIngredients}
-                  onExplore={onNavigatePlantDiversity}
-                />
+                {plantCount !== undefined && (
+                  <WeeklyPlantDiversityCounter
+                    plantCount={plantCount}
+                    onExplore={onNavigatePlantDiversity}
+                  />
+                )}
                 <PlannerVarietyLegend compact />
               </div>
 
-              {/* Intelligence cards */}
-              {hasCards && (
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  {data?.celebration && (
-                    <CelebrationCard
-                      headline={data.celebration.headline}
-                      data-testid="planner-intelligence-celebration"
-                    />
-                  )}
-                  {data?.opportunity && (
-                    <OpportunityCard
-                      text={data.opportunity.text}
-                      data-testid="planner-intelligence-opportunity"
-                    />
-                  )}
-                  {data?.seasonalHighlight && (
-                    <IntelligenceCard
-                      icon={<Sun className="h-4 w-4" />}
-                      eyebrow="In season"
-                      body={data.seasonalHighlight.headline}
-                      data-testid="planner-intelligence-seasonal"
-                    />
-                  )}
-                  {data?.householdInsight && (
-                    <HouseholdInsightCard
-                      headline={data.householdInsight.headline}
-                      data-testid="planner-intelligence-household-insight"
-                    />
-                  )}
-                </div>
-              )}
+              {/* UX3 — the celebration/opportunity/seasonal/insight grid was a second
+                  voice interpreting the week. The week's own numbers stay above. */}
             </div>
           </motion.div>
         )}

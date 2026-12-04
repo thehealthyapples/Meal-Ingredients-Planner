@@ -5,6 +5,15 @@
  *
  * Phase 3 scope: peanut, tree_nut (split from Phase 2 nut_free), sesame, soy,
  * mustard, shellfish, eggs, coconut — plus preserved gluten and dairy.
+ * Phase 4 scope (SURF1B2): meat, fish, honey — the three values THA accepted and
+ * stored as hard restrictions while this library defined nothing for them.
+ * Phase 5 scope (SURF1B4): no new definition. The Vegan and Vegetarian diet
+ * PATTERNS now resolve their hard exclusions here instead of from the private
+ * keyword lists `dietRules` used to hold, so this library became the single owner
+ * of "what is meat", "what is fish" and "what is dairy" for every gate in THA.
+ * Everything those retired lists knew and this one did not was folded in — the
+ * named cheeses (`dairy`) and the meat dish names (`meat`) — and everything they
+ * got wrong was left behind. A test asserts the superset in both directions.
  *
  * nut_free is no longer a canonical definition. Backward compatibility is
  * handled in the resolver via LEGACY_ALIAS_EXPANSIONS.
@@ -19,12 +28,50 @@
  *   Include cross-restriction caveats inline (e.g. "tahini (check sesame restriction)").
  * - prohibitedPhrases: for future post-generation content validation only.
  *
- * Phase 4 candidates: fish, celery, lupin, molluscs, sulphites.
+ * ── WHICH FIELD A TERM BELONGS IN (read before adding one) ───────────────────
+ * The resolver matches each field differently, and putting a term in the wrong
+ * field is how a false positive gets shipped. See restriction-resolver.ts.
+ *
+ *   aliases            → WHOLE-WORD match (`wordBoundaryIncludes`).
+ *                        Safe for short words that are substrings of unrelated
+ *                        foods: "ham" here cannot match "chamomile", and "lamb"
+ *                        cannot match "lambrusco".
+ *                        Aliases ALSO resolve a declared restriction string to
+ *                        this definition (`findRestrictionByAlias`), so every
+ *                        term here is a name a household could reasonably declare.
+ *
+ *   derivedIngredients → BOUNDARY-AWARE match (SURF1C2 — the term must begin at a
+ *   hiddenIngredients    word boundary; what follows is unconstrained). Handles
+ *                        plurals and compounds for free ("sausage" catches
+ *                        "sausages"), but a short entry is still dangerous:
+ *                        "ham" here WOULD match "chamomile" if it were allowed to
+ *                        start mid-word — it can't, but keep entries ≥5–6 chars
+ *                        and multi-word phrases anyway for readability. Was raw
+ *                        forward substring before SURF1C2.
+ *
+ *   excludedCompounds  → BOUNDARY-AWARE match (2026-12-02, same rule as above),
+ *                        and an UNCONDITIONAL EARLY EXIT for the whole definition.
+ *                        Add a compound here ONLY when a match would otherwise
+ *                        wrongly occur ("kidney beans" would match the `meat`
+ *                        alias "kidney"; "honeydew" would not match "honey" at
+ *                        all, so it does not belong here). Every unnecessary
+ *                        entry is a fail-OPEN path: an ingredient string containing
+ *                        both an excluded compound and a genuine allergen exits
+ *                        before the allergen is seen — word-boundary matching
+ *                        narrows that risk but does not remove the need for care
+ *                        (e.g. "600ml semi-skimmed milk or oat milk" still needs
+ *                        maskRestrictionSubstitutions to mask the declared "oat
+ *                        milk" substitute before this check runs, or the whole
+ *                        line would exit before "semi-skimmed milk" is seen).
+ *                        Was raw substring before 2026-12-02 ("goat milk" matched
+ *                        dairy's own "oat milk" exclusion mid-word).
+ *
+ * Phase 5 candidates: celery, lupin, sulphites, alcohol, pork-only (Halal/Kosher).
  */
 
 import type { RestrictionDefinition } from './restriction-types.js';
 
-export const RESTRICTION_LIBRARY_VERSION = '3.0.0';
+export const RESTRICTION_LIBRARY_VERSION = '5.0.0';
 
 export const RESTRICTION_DEFINITIONS: RestrictionDefinition[] = [
 
@@ -62,10 +109,32 @@ export const RESTRICTION_DEFINITIONS: RestrictionDefinition[] = [
       'kamut',
       'flour',
       'bread',
+      'toast',
       'pasta',
       'noodles',
+      'noodle',
       'tortilla',
       'panko',
+      // 2026-11-22 (owner-reported gap audit) — a real ingredient line almost
+      // always names the pasta SHAPE ("500g spaghetti", "penne") rather than the
+      // bare category word "pasta", exactly the gap found and fixed for Keto
+      // (shared/dietRules.ts DICT_GRAINS). This is the one place that list reads
+      // its wheat-pasta vocabulary from (shared/substitution-rules.ts's
+      // "wheat_pasta" strategy keys off these same shapes) — fixed once, here.
+      'spaghetti',
+      'penne',
+      'rigatoni',
+      'fusilli',
+      'farfalle',
+      'tagliatelle',
+      'linguine',
+      'fettuccine',
+      'orzo',
+      'lasagne sheets',
+      'lasagna sheets',
+      'conchiglie',
+      'macaroni',
+      'udon',
     ],
     hiddenIngredients: [
       'soy sauce',
@@ -79,12 +148,25 @@ export const RESTRICTION_DEFINITIONS: RestrictionDefinition[] = [
     ],
     substitutions: [
       'gluten-free pasta',
+      'gluten-free spaghetti',
       'gluten-free bread',
       'rice flour',
       'cornflour',
       'rice noodles',
+      'courgette noodles',
       'buckwheat',
       'quinoa',
+      // COMP3 — matching shared/substitution-rules.ts's gluten strategies for
+      // the other hidden sources below. Without an exact-phrase entry here,
+      // the Companion's own suggested fix would re-trip the very
+      // hiddenIngredient it was suggesting a replacement for (e.g.
+      // "gluten-free Worcestershire sauce" contains the literal hidden phrase
+      // "Worcestershire sauce") and get silently rejected as unsafe.
+      'gluten-free worcestershire sauce',
+      'gluten-free beer',
+      'gluten-free hoisin sauce',
+      'gluten-free teriyaki sauce',
+      'gluten-free soy sauce',
     ],
     prohibitedPhrases: [
       'wheat flour',
@@ -101,6 +183,14 @@ export const RESTRICTION_DEFINITIONS: RestrictionDefinition[] = [
   // ── DAIRY ───────────────────────────────────────────────────────────────────
   //
   // Covers cow's milk protein allergy and lactose intolerance.
+  //
+  // Phase 5 (SURF1B4): the named cheeses were added. Until then this definition
+  // held `cheese` and nothing else, while `dietRules.DAIRY_KEYWORDS` — the second
+  // owner the Vegan pattern used — knew cheddar, mozzarella, feta, halloumi and
+  // paneer. A Dairy-Free household could be served a halloumi salad by the
+  // canonical path, because the canonical path had never been told what halloumi is.
+  // The pattern path now delegates here, so this definition must know every dairy
+  // food THA knows. A test asserts the superset.
   {
     id: 'dairy',
     displayName: 'Dairy',
@@ -116,6 +206,12 @@ export const RESTRICTION_DEFINITIONS: RestrictionDefinition[] = [
       'lactose free',
       'lactose-free',
       'lactose intolerant',
+      // Short cheese names — whole-word only. As derivedIngredients these would be
+      // substring-matched and "brie" would match "brief", "edam" would match
+      // "edamame", and "feta" would match nothing safely.
+      'brie',
+      'feta',
+      'edam',
     ],
     derivedIngredients: [
       'butter',
@@ -136,6 +232,61 @@ export const RESTRICTION_DEFINITIONS: RestrictionDefinition[] = [
       'condensed milk',
       'evaporated milk',
       'buttermilk',
+      // Named cheeses — distinctive words, safe as substrings, plurals free.
+      'cheddar',
+      'mozzarella',
+      'parmesan',
+      'parmigiano',
+      'pecorino',
+      'gorgonzola',
+      'camembert',
+      'ricotta',
+      'mascarpone',
+      'halloumi',
+      'paneer',
+      'stilton',
+      'gruyere',
+      'gouda',
+      'burrata',
+      'emmental',
+      'manchego',
+      'provolone',
+      'wensleydale',
+      // 2026-11-29 (live-caught) — same gap this definition's own header describes
+      // ("the canonical path had never been told what X is"), found again: 24 of
+      // 56 knowledge-base foods tagged category:"dairy" had no entry here at all,
+      // so a Dairy-Free household was told Comté and Raclette had "no known
+      // dietary conflicts". Checked the FULL list of category:"dairy" foods
+      // against this definition to close the gap completely, not just the two
+      // names that happened to surface it.
+      'comte',
+      'raclette',
+      'red leicester',
+      'asiago',
+      'bocconcini',
+      'caerphilly',
+      'cambozola',
+      "cornish yarg",
+      'dolcelatte',
+      'double gloucester',
+      'emmenthal',
+      'fontina',
+      'goat curd',
+      'goat milk',
+      'goats log',
+      'jarlsberg',
+      'labneh',
+      'limburger',
+      'morbier',
+      'reblochon',
+      'scamorza',
+      'st agur',
+      'taleggio',
+      'yorkshire blue',
+      // Other dairy products
+      'kefir',
+      'quark',
+      'skyr',
     ],
     hiddenIngredients: [
       'milk chocolate',
@@ -183,6 +334,64 @@ export const RESTRICTION_DEFINITIONS: RestrictionDefinition[] = [
       'almond cream',
       'cashew cream',
       'rice cream',
+
+      // ── Foods that merely SHARE A WORD with a dairy term (SURF1B4). Each of
+      //    these was a live FALSE exclusion: the substring "butter" is inside
+      //    "butternut squash", and a dairy-free household was refused a squash soup.
+      'butternut',        // butternut squash — a vegetable
+      'butter bean',      // a legume
+      'butter beans',
+      'butterbean',
+      'butterbeans',
+      'butterhead',       // a lettuce
+      'butterfly',        // "butterflied" chicken — a cut, not a dairy product
+      'peanut butter',    // nut and seed butters — no dairy in any of them
+      'almond butter',
+      'cashew butter',
+      'hazelnut butter',
+      'nut butter',
+      'seed butter',
+      'sunflower seed butter',
+      'pumpkin seed butter',
+      'coconut butter',
+      'cocoa butter',
+      'shea butter',
+      'apple butter',
+      'cream of tartar',  // a plant-derived acid salt
+
+      // ── Plant-based analogues. A dairy-free product must never be excluded from
+      //    a household avoiding dairy — that is the entire purpose of it.
+      'dairy free',
+      'dairy-free',
+      'non dairy',
+      'non-dairy',
+      'vegan cheese',
+      'vegan cheddar',
+      'vegan mozzarella',
+      'vegan parmesan',
+      'vegetarian parmesan',
+      'vegan feta',
+      'vegan brie',
+      'plant based cheese',
+      'plant-based cheese',
+      'cashew cheese',
+      'nut cheese',
+      'vegan butter',
+      'plant butter',
+      'vegan cream',
+      'vegan yoghurt',
+      'vegan yogurt',
+      'coconut yoghurt',
+      'coconut yogurt',
+      'soy yoghurt',
+      'soy yogurt',
+      'soya yoghurt',
+      'oat yoghurt',
+      'oat yogurt',
+      'almond yoghurt',
+      'almond yogurt',
+      'vegan ice cream',
+      'vegan custard',
     ],
   },
 
@@ -219,6 +428,10 @@ export const RESTRICTION_DEFINITIONS: RestrictionDefinition[] = [
       'sunflower seed butter',
       'tahini (check sesame restriction)',
       'seed butter',
+      // Matches shared/substitution-rules.ts's satay_sauce_peanut strategy
+      // exactly — without this, "satay" (a declared hiddenIngredient) still
+      // matches inside the household's OWN peanut-free replacement.
+      'sunflower seed satay-style sauce',
     ],
     prohibitedPhrases: [
       'peanut',
@@ -479,6 +692,16 @@ export const RESTRICTION_DEFINITIONS: RestrictionDefinition[] = [
       'squid',
       'calamari',
       'octopus',
+      // 2026-11-29 (live-caught, same gap as the Dairy restriction's 2026-11-29
+      // cheese addition) — found by auditing every knowledge-base food tagged
+      // category:"seafood" against this list. Molluscs, same family as mussel/
+      // clam/scallop above, but their own names weren't here.
+      'cockles',
+      'cockle',
+      'whelks',
+      'whelk',
+      'winkles',
+      'winkle',
     ],
     hiddenIngredients: [
       'oyster sauce',
@@ -490,6 +713,13 @@ export const RESTRICTION_DEFINITIONS: RestrictionDefinition[] = [
       'mushrooms',
       'white fish (check fish restriction)',
       'tofu (check soy restriction)',
+      // King oyster mushroom is a fungus, not a mollusc — but "oyster" is a
+      // declared derivedIngredient, so without this exact phrase the
+      // household's own shellfish-free replacement re-trips its own
+      // restriction. Matches shared/substitution-rules.ts's strategy exactly.
+      'king oyster mushrooms (torn into strips)',
+      'king oyster mushrooms',
+      'king oyster mushroom',
     ],
     prohibitedPhrases: [
       'prawn',
@@ -540,12 +770,41 @@ export const RESTRICTION_DEFINITIONS: RestrictionDefinition[] = [
       'chia egg (1 tbsp chia seeds + 3 tbsp water)',
       'yoghurt (check dairy restriction)',
       'mashed banana for baking',
+      // These two match shared/substitution-rules.ts's egg strategies
+      // exactly. The bare word "aquafaba" above does not fully mask either:
+      // "...per egg" still carries the declared "egg" alias, and "aquafaba
+      // meringue" still carries the declared "meringue" derivedIngredient —
+      // both describing the egg-free swap being made, not an actual egg.
+      'aquafaba (3 tbsp chickpea water per egg)',
+      'aquafaba meringue (whipped chickpea water)',
     ],
     prohibitedPhrases: [
       'egg',
       'mayonnaise',
       'egg wash',
       'meringue',
+    ],
+    excludedCompounds: [
+      // Egg-free products and vegan binders (SURF1B4). Note "eggplant" is NOT here:
+      // the alias match is whole-word and cannot reach it, and an unnecessary
+      // excludedCompound is a fail-open path, not a free safety net.
+      'egg free',
+      'egg-free',
+      'eggless',
+      'vegan egg',
+      'egg substitute',
+      'egg replacer',
+      'egg replacement',
+      'flax egg',
+      'chia egg',
+      'vegan mayonnaise',
+      'vegan mayo',
+      'egg free mayonnaise',
+      'vegan meringue',
+      'vegan omelette',
+      'vegan frittata',
+      'vegan quiche',
+      'vegan aioli',
     ],
   },
 
@@ -587,6 +846,529 @@ export const RESTRICTION_DEFINITIONS: RestrictionDefinition[] = [
     ],
     prohibitedPhrases: [
       'coconut',
+    ],
+  },
+
+  // ── FISH ────────────────────────────────────────────────────────────────────
+  //
+  // UK/EU statutory major allergen (finned fish). Added in Phase 4 (SURF1B2):
+  // `fish` was an accepted, stored hard restriction with no definition here, so it
+  // was enforced only by a conservative substring fallback that caught "fish pie"
+  // and not "salmon".
+  //
+  // BOUNDARY — fish is NOT shellfish. They are separate allergens in law and in
+  // medicine: a fish-allergic person is not necessarily shellfish-allergic, and
+  // vice versa. `shellfish` above is the canonical owner of crustaceans and
+  // molluscs, and this definition must never claim them. The word-boundary alias
+  // match already keeps "fish" from matching "shellfish"; note that "shellfish"
+  // is deliberately NOT an excludedCompound here, because an excludedCompound is
+  // an unconditional early exit and would make "shellfish and cod chowder" miss
+  // the cod.
+  //
+  // The most valuable knowledge in this entry is `hiddenIngredients`. Anchovy is
+  // the reason Worcestershire sauce, Caesar dressing and puttanesca are unsafe,
+  // and none of them says "fish" anywhere in the name.
+  {
+    id: 'fish',
+    displayName: 'Fish',
+    tier: 'major_allergen',
+    aliases: [
+      'fish',
+      'fish free',
+      'fish-free',
+      'fish allergy',
+      'finfish',
+      'white fish',
+      'oily fish',
+      // Short fish names — whole-word only. As derivedIngredients these would be
+      // substring-matched and "cod" would match nothing safely.
+      'cod',
+      'hake',
+      'sole',
+      'bass',
+      'carp',
+      'eel',
+      'roe',
+    ],
+    derivedIngredients: [
+      'salmon',
+      'smoked salmon',
+      'tuna',
+      'haddock',
+      'smoked haddock',
+      'halibut',
+      'trout',
+      'mackerel',
+      'sardine',
+      'sardines',
+      'anchovy',
+      'anchovies',
+      'pilchard',
+      'herring',
+      'kipper',
+      'whitebait',
+      'tilapia',
+      'snapper',
+      'monkfish',
+      'swordfish',
+      'pollock',
+      'pollack',
+      'plaice',
+      'seabream',
+      'sea bream',
+      'sea bass',
+      'turbot',
+      'coley',
+      'catfish',
+      'barramundi',
+      'lemon sole',
+      'dover sole',
+      // 2026-11-29 (live-caught) — found by auditing every knowledge-base food
+      // tagged category:"fish" against this list. ("Fish Bones"/"Fish Head",
+      // filed under category:"offal_or_animal_bone", already matched via the
+      // "fish" alias above — no entry needed for those.)
+      'basa',
+      'red mullet',
+      'skate',
+      'whiting',
+      // Products
+      'fish sauce',
+      'fish stock',
+      'fish finger',
+      'fish fingers',
+      'fishcake',
+      'fishcakes',
+      'fish cake',
+      'fish cakes',
+      'fish pie',
+      'seafood',
+      'caviar',
+      'bottarga',
+      'gravlax',
+      'surimi',
+    ],
+    hiddenIngredients: [
+      // Anchovy is the hidden fish in every one of these.
+      'worcestershire sauce',
+      'caesar dressing',
+      'caesar salad',
+      'puttanesca',
+      'gentlemans relish',
+      "gentleman's relish",
+      'nam pla',
+      'nuoc mam',
+      'kedgeree',
+      'bouillabaisse',
+      'taramasalata',
+    ],
+    substitutions: [
+      'chicken (check meat restriction)',
+      'tofu (check soy restriction)',
+      'jackfruit',
+      'hearts of palm',
+      'tamari or coconut aminos in place of fish sauce',
+      // COMP_SUB2 — matching shared/substitution-rules.ts's fish strategies.
+      // Without an exact-phrase entry here, the Companion's own suggested fix
+      // would re-trip the very hiddenIngredient/prohibitedPhrase it was
+      // suggesting a replacement for ("vegan Worcestershire sauce" contains
+      // the literal prohibited phrase "worcestershire sauce") and get
+      // silently rejected as unsafe — the same masking bug class COMP3 fixed
+      // for gluten's own Worcestershire sauce replacement above.
+      'vegan worcestershire sauce',
+    ],
+    prohibitedPhrases: [
+      'fish',
+      'salmon',
+      'tuna',
+      'cod',
+      'anchovy',
+      'anchovies',
+      'fish sauce',
+      'worcestershire sauce',
+    ],
+    excludedCompounds: [
+      // Plant-based analogues and explicitly fish-free products. Without these,
+      // "vegan fish fingers" would be excluded from a fish-allergic household.
+      'fish free',
+      'fish-free',
+      'vegan fish',
+      'vegetarian fish',
+      'plant based fish',
+      'plant-based fish',
+      'fishless',
+      'tofish',
+      'mock fish',
+      'vegan tuna',
+      'vegan salmon',
+      'vegan caviar',
+    ],
+  },
+
+  // ── MEAT ────────────────────────────────────────────────────────────────────
+  //
+  // Not an allergen — an ethical, religious or dietary restriction. Added in
+  // Phase 4 (SURF1B2): live households declare `meat` as a hard restriction and it
+  // resolved to nothing, so the substring fallback caught "meatball" and not "beef".
+  //
+  // BOUNDARY — `meat` is the flesh of LAND animals, and deliberately does NOT
+  // include fish or shellfish. THA's own data declares them separately (households
+  // 181–184 carry `{meat, fish, dairy, eggs, honey}`), and folding fish into meat
+  // would silently break pescatarians, a diet THA offers. A household that eats
+  // neither declares both — and both now resolve.
+  //
+  // Tier is `additional_restriction`, not `major_allergen`: this is a choice, not
+  // an anaphylaxis risk. It is enforced exactly as hard as an allergen — the tier
+  // describes what the restriction IS, not how strictly it binds.
+  //
+  // OWNERSHIP — this is now the ONLY definition of "what is meat" in THA. Until
+  // SURF1B4, `shared/dietRules.ts` held a rival MEAT_KEYWORDS list serving the Vegan
+  // and Vegetarian *patterns*, and it did not know `prosciutto`, `pancetta`,
+  // `gammon`, `mutton`, `gelatine`, `bone broth` or `foie gras` — so a vegan
+  // household could be recommended a prosciutto dish while a household declaring the
+  // `meat` restriction could not. That list is **deleted**, both patterns resolve
+  // here, and a test fails if a meat keyword ever reappears in `dietRules`.
+  {
+    id: 'meat',
+    displayName: 'Meat',
+    tier: 'additional_restriction',
+    aliases: [
+      'meat',
+      'meat free',
+      'meat-free',
+      'no meat',
+      'red meat',
+      'white meat',
+      // Short animal names — whole-word only. "ham" as a derivedIngredient would
+      // substring-match "chamomile"; "lamb" would match "lambrusco".
+      'beef',
+      'pork',
+      'lamb',
+      'ham',
+      'veal',
+      'duck',
+      'goat',
+      'goose',
+      'quail',
+      'hare',
+      'boar',
+      'mutton',
+      'gammon',
+      'offal',
+      'tripe',
+      'mince',
+      'rib',
+      'ribs',
+      'steak',
+      'liver',
+      'kidney',
+      'lard',
+      'suet',
+      'aspic',
+      'rennet',
+      'pate',
+      'poultry',
+    ],
+    derivedIngredients: [
+      // Distinctive words — substring matching is safe and handles plurals.
+      'chicken',
+      'turkey',
+      'venison',
+      'rabbit',
+      'pheasant',
+      'partridge',
+      'bacon',
+      'lardon',
+      'sausage',
+      'salami',
+      'chorizo',
+      'pepperoni',
+      'prosciutto',
+      'pancetta',
+      'bresaola',
+      'guanciale',
+      'pastrami',
+      'corned beef',
+      'meatball',
+      'meatloaf',
+      'brisket',
+      'sirloin',
+      'ribeye',
+      'rib eye',
+      'tenderloin',
+      'drumstick',
+      'oxtail',
+      'hamburger',
+      'pulled pork',
+      'liverwurst',
+      'haggis',
+      'black pudding',
+      'white pudding',
+      'foie gras',
+      'pâté',
+      'jerky',
+      'biltong',
+      'gelatin',
+      'gelatine',
+      'dripping',
+      'schmaltz',
+      'bone broth',
+      'beef stock',
+      'chicken stock',
+      'beef broth',
+      'chicken broth',
+      'meat stock',
+      'chicken fat',
+      'duck fat',
+      'goose fat',
+      // 2026-11-29 (live-caught) — found by auditing every knowledge-base food
+      // tagged category:"meat_or_game" or "offal_or_animal_bone", plus the
+      // genuinely-poultry names inside the mixed "poultry_or_egg" category
+      // (its eggs correctly do NOT appear here — eggs are a separate
+      // restriction, vegetarian-safe, only vegan-excluded).
+      'bison',
+      'elk',
+      'kangaroo',
+      'ostrich',
+      'guinea fowl',
+      'pigeon',
+      'bone marrow',
+      'ox cheek',
+      'ox heart',
+      'sweetbreads',
+      'sweetbread',
+    ],
+    hiddenIngredients: [
+      // Animal-derived and not obvious from the name.
+      'worcestershire sauce',
+      'caesar dressing',
+      'parmesan',
+      'pepsin',
+      'carmine',
+      'cochineal',
+      // Dish names that imply meat even when no ingredient list exists at all —
+      // the case of a title-only external candidate. Moved here from
+      // `dietRules.DISH_NAME_MEAT_OR_SEAFOOD` (SURF1B4), which was the second owner
+      // of this fact and reachable only from the Vegan and Vegetarian patterns.
+      // A household declaring the `meat` RESTRICTION was offered a carbonara.
+      // "ragu" catches "ragù" via the resolver's diacritic folding.
+      'carbonara',   // pancetta or bacon (and eggs, and parmesan)
+      'bolognese',   // beef and pork mince
+      'ragu',        // an Italian meat sauce
+      'birria',      // braised beef or goat
+      'ossobuco',    // braised veal shank
+      'osso buco',
+    ],
+    substitutions: [
+      'tofu (check soy restriction)',
+      'tempeh (check soy restriction)',
+      'jackfruit',
+      'lentils',
+      'chickpeas',
+      'mushrooms',
+      'vegetable stock in place of meat stock',
+      'agar in place of gelatine',
+    ],
+    prohibitedPhrases: [
+      'meat',
+      'beef',
+      'pork',
+      'chicken',
+      'lamb',
+      'bacon',
+      'sausage',
+      'gelatine',
+    ],
+    excludedCompounds: [
+      // ── Non-meat foods that share a word with a meat term. Without these the
+      //    definition excludes staples that contain no animal at all.
+      'kidney bean',      // "kidney" — a vegan staple
+      'kidney beans',
+      'beef tomato',      // "beef" — a tomato variety
+      'beef tomatoes',
+      'lambs lettuce',    // "lamb" — a salad leaf
+      "lamb's lettuce",
+      'lamb lettuce',
+      'goat cheese',      // "goat" — dairy, not meat
+      'goats cheese',
+      "goat's cheese",
+      'goat milk',
+      'goats milk',
+      "goat's milk",
+      'goat yoghurt',
+      'goat yogurt',
+      'goats curd',
+      'duck egg',         // "duck" — an egg, not meat
+      'duck eggs',
+      'quail egg',        // "quail" — an egg, not meat
+      'quail eggs',
+      'mince pie',        // "mince" — fruit mincemeat, not meat
+      'mince pies',
+      'mincemeat',
+      'chicken of the woods',  // a mushroom
+      'coconut meat',     // "meat" — the flesh of a coconut
+      'nut meat',
+      'hamburger bun',    // "hamburger" — the bun is bread; it carries no meat
+      'burger bun',
+      'vegetable suet',   // "suet" — vegetarian suet is real and common
+      'vegetarian suet',
+      'vegan suet',
+      'vegetarian rennet',  // "rennet" — microbial rennet is not animal-derived
+      'microbial rennet',
+      'vegetable rennet',
+      'vegan rennet',
+      'cauliflower steak',  // "steak" — a vegetable
+      'mushroom steak',
+      'aubergine steak',
+      'tofu steak',
+      'vegetarian parmesan',
+      'vegan parmesan',
+
+      // ── Plant-based analogues. A meat-free product must never be excluded from
+      //    a household that is avoiding meat — that is the whole point of it.
+      'meat free',
+      'meat-free',
+      'meatless',
+      'meat substitute',
+      'meat alternative',
+      'quorn',
+      'jackfruit',
+      'beyond meat',
+      'beyond burger',
+      'impossible burger',
+      'vegan sausage',
+      'vegetarian sausage',
+      'veggie sausage',
+      'plant based sausage',
+      'plant-based sausage',
+      'vegan bacon',
+      'vegetarian bacon',
+      'tempeh bacon',
+      'coconut bacon',
+      'mushroom bacon',
+      'facon',
+      'vegan chicken',
+      'vegetarian chicken',
+      'plant based chicken',
+      'plant-based chicken',
+      'mock chicken',
+      'vegan beef',
+      'plant based beef',
+      'plant-based beef',
+      'vegan duck',
+      'mock duck',
+      'vegan mince',
+      'vegetarian mince',
+      'veggie mince',
+      'plant based mince',
+      'plant-based mince',
+      'soy mince',
+      'soya mince',
+      'vegan meatball',
+      'vegetarian meatball',
+      'plant based meatball',
+      'plant-based meatball',
+      'vegan chorizo',
+      'vegan pepperoni',
+      'vegan salami',
+      'vegan ham',
+      'vegetarian ham',
+      'vegan steak',
+      'plant based steak',
+      'plant-based steak',
+      'vegan pate',
+      'vegetarian pate',
+      'mushroom pate',
+      'lentil pate',
+      'vegan haggis',
+      'vegetarian haggis',
+      'vegan gelatin',
+      'vegetarian gelatine',
+      'vegan pastrami',
+
+      // Meat-free versions of the dish names above (SURF1B4). A lentil bolognese
+      // and a mushroom ragu are staples of the households this definition protects.
+      'vegan bolognese',
+      'vegetarian bolognese',
+      'lentil bolognese',
+      'mushroom bolognese',
+      'vegan ragu',
+      'vegetarian ragu',
+      'lentil ragu',
+      'mushroom ragu',
+      'vegan carbonara',
+      'vegetarian carbonara',
+    ],
+  },
+
+  // ── HONEY ───────────────────────────────────────────────────────────────────
+  //
+  // Not an allergen — an ethical restriction (honey is an animal product and is
+  // excluded by veganism) and, separately, an infant safety rule: honey must not be
+  // given to children under 12 months because of the botulism risk. Added in Phase 4
+  // (SURF1B2): live households declare it and it resolved to nothing.
+  //
+  // Note the excludedCompounds are SHORT. "honeydew" and "honeysuckle" are NOT
+  // listed, because the whole-word alias match already cannot match them — and an
+  // unnecessary excludedCompound is a fail-open path, not a free safety net.
+  {
+    id: 'honey',
+    displayName: 'Honey',
+    tier: 'additional_restriction',
+    aliases: [
+      'honey',
+      'honey free',
+      'honey-free',
+      'no honey',
+      'bee product',
+      'bee products',
+      // Whole-word: as a derivedIngredient, "mead" would substring-match "meadow".
+      'mead',
+    ],
+    derivedIngredients: [
+      'runny honey',
+      'clear honey',
+      'set honey',
+      'raw honey',
+      'creamed honey',
+      'manuka honey',
+      'acacia honey',
+      'heather honey',
+      'wildflower honey',
+      'hot honey',
+      'honey syrup',
+      'honey glaze',
+      'honey mustard',
+      'honeycomb',
+      'royal jelly',
+      'bee pollen',
+      'propolis',
+      'beeswax',
+    ],
+    hiddenIngredients: [
+      // Traditionally honey-sweetened and rarely labelled as such.
+      'baklava',
+      'nougat',
+      'halva',
+      'flapjack',
+    ],
+    substitutions: [
+      'maple syrup',
+      'agave nectar',
+      'date syrup',
+      'golden syrup',
+      'brown rice syrup',
+    ],
+    prohibitedPhrases: [
+      'honey',
+      'royal jelly',
+      'beeswax',
+    ],
+    excludedCompounds: [
+      'honey free',
+      'honey-free',
+      'vegan honey',
+      'honey substitute',
+      'bee free',
     ],
   },
 

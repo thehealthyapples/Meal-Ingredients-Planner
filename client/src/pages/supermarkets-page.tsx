@@ -4,8 +4,10 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { Store, ExternalLink, ShoppingCart, Globe, Loader2 } from "lucide-react";
-import { WorkspaceHeader } from "@/components/workspace-header";
+import { Store, ExternalLink, ShoppingCart, Globe } from "lucide-react";
+import { EmptyState } from "@/components/ui/empty-state";
+import { Skeleton } from "@/components/ui/skeleton";
+import { WorkspaceHeader, pageContainerClass } from "@/components/workspace-header";
 import { motion, AnimatePresence } from "framer-motion";
 import { useToast } from "@/hooks/use-toast";
 import { api } from "@shared/routes";
@@ -94,7 +96,7 @@ export default function SupermarketsPage() {
         </Select>
       }
     />
-    <div className="max-w-screen-2xl 3xl:max-w-[1920px] mx-auto px-4 sm:px-6 lg:px-8 pt-4 sm:pt-6 main-safe">
+    <div className={pageContainerClass(true)}>
 
       {shoppingItems.length > 0 && (
         <Card className="mb-8">
@@ -118,8 +120,16 @@ export default function SupermarketsPage() {
       )}
 
       {isLoading ? (
-        <div className="flex items-center justify-center py-16">
-          <Loader2 className="h-10 w-10 animate-spin text-primary" />
+        /* UINORTH1 — the canonical loading owner (UIA §12 "shape before spin",
+           §17): a header-and-card-grid skeleton mirrors the store list that is
+           arriving, in place of a centred spinner. */
+        <div className="space-y-4" aria-busy="true" aria-label="Loading supermarkets">
+          <Skeleton className="h-6 w-40" />
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+            {Array.from({ length: 6 }).map((_, i) => (
+              <Skeleton key={i} className="h-32 w-full rounded-xl" />
+            ))}
+          </div>
         </div>
       ) : (
         <AnimatePresence mode="wait">
@@ -208,11 +218,13 @@ export default function SupermarketsPage() {
             ))}
 
             {filteredSupermarkets.length === 0 && (
-              <div className="text-center py-16">
-                <Store className="h-12 w-12 text-muted-foreground mx-auto mb-4" />
-                <h3 className="text-lg font-semibold" data-testid="text-no-results">No supermarkets found</h3>
-                <p className="text-muted-foreground">Try selecting a different country filter.</p>
-              </div>
+              <EmptyState
+                variant="filtered"
+                icon={Store}
+                title="No shops for this country"
+                description="Try another country to see the shops available there."
+                data-testid="text-no-results"
+              />
             )}
           </motion.div>
         </AnimatePresence>

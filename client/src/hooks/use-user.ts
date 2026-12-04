@@ -70,11 +70,33 @@ export function useUser() {
   });
 
   const registerMutation = useMutation({
-    mutationFn: async (credentials: InsertUser) => {
+    // BUS1 — `acceptedAgreements` accompanies the credentials. It is typed as an
+    // explicit extra rather than folded into InsertUser because it is not a
+    // property of a user: it is a fact about a moment, and the row it produces
+    // lives in the consent ledger, not on the account.
+    // COMM1A — `invitationToken` accompanies the credentials for the same
+    // reason `acceptedAgreements` does: it is not a property of a user, it is a
+    // fact about how they arrived. The server redeems it after the household
+    // exists, and treats a bad one as non-fatal — an invitation must never be
+    // able to destroy an account somebody just created.
+    mutationFn: async (credentials: InsertUser & { acceptedAgreements?: boolean; invitationToken?: string }) => {
+      // CONV1 P5 / SCH-1: the device DETECTS the new household's time zone at
+      // signup, and that is the whole of what the client may do with household
+      // time (HT12 — the client renders household time and never derives it; the
+      // device may supply the instant and detect the zone, but may never decide
+      // the day). The server validates it, drops it to NULL if it is not a known
+      // IANA id, and the household can correct it afterwards. Detection failing is
+      // not an error: a null zone is honest, and signup must never depend on it.
+      let detectedZone: string | null = null;
+      try {
+        detectedZone = Intl.DateTimeFormat().resolvedOptions().timeZone ?? null;
+      } catch {
+        detectedZone = null;
+      }
       const res = await fetch("/api/register", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(credentials),
+        body: JSON.stringify(detectedZone ? { ...credentials, timeZone: detectedZone } : credentials),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.message || "Registration failed");

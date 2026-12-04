@@ -1,5 +1,8 @@
 import * as cheerio from "cheerio";
 import { scrapeRecipeFromUrl } from "./recipe-scraper";
+import { getPolicyForSourceLabel, mayFetchSourceContent } from "@shared/recipe-acquisition";
+import { isSourceCallable } from "./recipe-source-gate";
+import { classifyDietLabels } from "@shared/dietRules";
 
 export interface ExternalMealCandidate {
   externalId: string;
@@ -36,9 +39,39 @@ const DIET_INDICATORS: Record<string, string[]> = {
   paleo: ["paleo", "primal"],
 };
 
-const MEAT_KEYWORDS = ["chicken", "beef", "pork", "lamb", "turkey", "duck", "bacon", "steak", "ham", "mince", "sausage", "veal", "venison"];
-const FISH_KEYWORDS = ["fish", "salmon", "tuna", "cod", "prawn", "shrimp", "crab", "lobster", "mussel", "squid", "haddock", "mackerel", "trout", "sardine"];
-const DAIRY_KEYWORDS = ["milk", "cheese", "cream", "butter", "yogurt", "yoghurt", "cheddar", "mozzarella", "parmesan"];
+// ── Where "is this meat?" is answered (SURF1B5) ──────────────────────────────
+// Not here. Until SURF1B5 this file held MEAT_KEYWORDS, FISH_KEYWORDS and
+// DAIRY_KEYWORDS of its own, and `detectDietTypes()` used them to decide whether an
+// imported recipe was vegan or vegetarian. They were the last of the rival animal-food
+// lists SURF1B4 retired from `dietRules` — it named them a survivor and let them live
+// because "a label is a claim, not a gate".
+//
+// That was true only for as long as nothing treated a label as a gate. Starter meals
+// did (SURF1B5). And the lists were as incomplete as the ones SURF1B4 deleted: they
+// knew `chicken` but not `prosciutto`, `pancetta`, `gammon`, `mutton`, `gelatine`,
+// `bone broth` or `foie gras`, and nothing about eggs or honey. An imported prosciutto
+// pizza would have been labelled BOTH vegetarian and vegan.
+//
+// So the labeller now asks the canonical restriction library the same question the meal
+// gate asks it, through the same door (`dietRules.shouldExcludeRecipe`). A label THA
+// prints and a meal THA serves cannot disagree about what meat is, because there is
+// only one answer to disagree with.
+//
+// This does NOT make the label a safety gate. It makes it an honest claim. Every gate
+// still runs `isMealSafeForHousehold()` over the meal itself, and none of them asks
+// this label anything.
+//
+// ── And where "do we actually KNOW?" is answered (SURF1C1) ───────────────────
+// Also not here. SURF1B5 made the labeller ask the right owner; it left it asking on
+// whatever evidence it happened to have, INCLUDING NONE. A title-only import — six of
+// this file's own call sites pass `detectDietTypes(name, [])` — has no ingredient to
+// refuse, so the canonical gate cleared it and it was labelled vegan AND vegetarian.
+// That is not a finding of plants; it is a finding of nothing, recorded as a finding
+// of plants (SURF1B5's own limitation #2).
+//
+// `dietRules.classifyDietLabels()` now owns that judgement, and it declines to answer
+// without evidence. The labeller asks it, and an import THA cannot characterise arrives
+// unclassified — which is the truth about it.
 
 const UPF_INDICATOR_KEYWORDS = ["processed", "instant", "packet", "mix", "ready-made", "pre-made", "artificial", "hydrogenated", "modified starch", "high-fructose"];
 
@@ -67,26 +100,52 @@ function detectPrimaryProtein(ingredients: string[]): string | null {
   return null;
 }
 
-function detectDietTypes(name: string, ingredients: string[]): string[] {
-  const diets: string[] = [];
+/**
+ * The diet labels an imported recipe carries into THA.
+ *
+ * Exported so SURF1B5 can pin the one property that matters: a label THA prints can
+ * never contradict the gate THA serves through.
+ */
+export function detectDietTypes(name: string, ingredients: string[]): string[] {
   const allText = [name, ...ingredients].join(" ").toLowerCase();
 
+  // What the source CLAIMS — "vegan", "meat-free", "gluten-free" in its own words.
+  const claimed: string[] = [];
   for (const [diet, indicators] of Object.entries(DIET_INDICATORS)) {
     if (indicators.some(ind => allText.includes(ind))) {
-      diets.push(diet);
+      claimed.push(diet);
     }
   }
 
-  const hasMeat = MEAT_KEYWORDS.some(kw => allText.includes(kw));
-  const hasFish = FISH_KEYWORDS.some(kw => allText.includes(kw));
-  const hasDairy = DAIRY_KEYWORDS.some(kw => allText.includes(kw));
+  // What the meal's own EVIDENCE proves. The single owner of that derivation is
+  // `dietRules.classifyDietLabels()` (SURF1C1), which puts every question about food to
+  // the same canonical library the meal gate asks — so a label THA prints and a meal THA
+  // serves cannot disagree.
+  //
+  // It returns NOTHING when the meal carries no ingredient evidence. Until SURF1C1 this
+  // function labelled such a meal vegan AND vegetarian: it asked "is anything here meat?",
+  // an empty ingredient list answered "no", and the absence was recorded as a finding of
+  // plants. Six of this file's own call sites pass `[]`. They now import unlabelled — which
+  // is what THA actually knows about them.
+  const proven = classifyDietLabels({ name, ingredients }).labels;
 
-  if (!hasMeat && !hasFish && !diets.includes("vegetarian")) {
-    if (!hasDairy) {
-      diets.push("vegan");
-    }
-    diets.push("vegetarian");
-  }
+  // Every other diet keeps the claim-based behaviour it has always had — gluten-free,
+  // dairy-free, keto and paleo are outside SURF1C1's mandate and are not touched.
+  const diets = claimed.filter(diet => diet !== "vegan" && diet !== "vegetarian");
+
+  // A source's Vegan/Vegetarian claim can now only ever REMOVE a label, never add one.
+  //
+  //   · VETOED by contradicting evidence (SURF1B5) — "vegan carbonara" listing pancetta
+  //     is labelled neither. An import is exactly where a wrong claim enters THA.
+  //   · HONOURED when it UNDER-claims (SURF1B5 §7) — a source that says "vegetarian" and
+  //     not "vegan" may be telling us something its ingredient list does not show, and
+  //     SURF1C1 does not overrule a claim in the permissive direction. It costs the
+  //     household ordering, never the meal: the gate, not the label, decides what is served.
+  //   · NEVER TRUSTED on its own. No evidence, no label, however loudly the source claims.
+  const underClaimsVegetarian = claimed.includes("vegetarian") && !claimed.includes("vegan");
+
+  if (proven.includes("vegetarian")) diets.push("vegetarian");
+  if (proven.includes("vegan") && !underClaimsVegetarian) diets.push("vegan");
 
   return Array.from(new Set(diets));
 }
@@ -207,20 +266,31 @@ export async function searchMealDB(filters: {
       rawQueries.push("chicken", "pasta", "salad", "curry", "soup", "fish", "steak", "vegetable");
     }
 
-    // When a dietary prefix is active, also queue breakfast concept queries WITHOUT
-    // the prefix. TheMealDB is a name-indexed database with no diet-labelled recipes
+    // When a dietary prefix is active, also queue concept queries WITHOUT the
+    // prefix. TheMealDB is a name-indexed database with no diet-labelled recipes
     // ("keto omelette" returns 0 results), but "omelette" returns real recipes that
     // dietRules then validates as compliant post-enrichment. Concept queries run
     // alongside the prefixed queries in the same iteration — deduplication in
     // fetchExternalCandidates removes any overlaps before enrichment.
+    //
+    // 2026-11-22 (owner-reported) — this list only ever covered BREAKFAST concepts.
+    // A household on two or more simultaneous hard patterns (e.g. Keto AND
+    // Vegetarian AND Dairy-Free) already has a thin compliant pool; skewing the one
+    // source of extra variety entirely toward breakfast meant lunch/dinner got NONE
+    // of this supplementation at all — live-caught: a real run returned "0 compliant
+    // meals" for lunch while breakfast and dinner each had exactly 1 (the same meal,
+    // reused by Tier-3, for every slot all week). Lunch and dinner now get their own
+    // equivalent concept lists, so the shared external pool is no longer breakfast-only.
     const BREAKFAST_CONCEPT_QUERIES = ["omelette", "frittata", "smoothie", "porridge", "shakshuka"];
+    const LUNCH_CONCEPT_QUERIES = ["salad", "soup", "veggie bowl", "stuffed peppers", "zucchini noodles"];
+    const DINNER_CONCEPT_QUERIES = ["vegetable curry", "stir fry", "vegetable bake", "cauliflower rice", "vegetable soup"];
 
     const labelledQueries = filters.dietaryPrefix
       ? rawQueries.slice(0, 3).map(q => `${filters.dietaryPrefix} ${q}`)
       : rawQueries.slice(0, 5);
 
     const queries = filters.dietaryPrefix
-      ? [...labelledQueries, ...BREAKFAST_CONCEPT_QUERIES]
+      ? [...labelledQueries, ...BREAKFAST_CONCEPT_QUERIES, ...LUNCH_CONCEPT_QUERIES, ...DINNER_CONCEPT_QUERIES]
       : labelledQueries;
 
     const seen = new Set<string>();
@@ -376,11 +446,16 @@ function buildSearchQueries(filters: { query?: string; cuisine?: string; dietary
 
   if (filters.dietaryPrefix) {
     const labelledTerms = terms.map(q => `${filters.dietaryPrefix} ${q}`);
-    // Supplement labelled queries with breakfast concept terms. Scraping sites
-    // (BBC GoodFood, AllRecipes) carry these as real recipes and return compliant
-    // content — dietRules validates compliance after ingredient enrichment.
-    const conceptTerms = ["omelette", "overnight oats", "smoothie bowl"];
-    return [...labelledTerms, ...conceptTerms].slice(0, 5);
+    // Supplement labelled queries with concept terms. Scraping sites (BBC GoodFood,
+    // AllRecipes) carry these as real recipes and return compliant content —
+    // dietRules validates compliance after ingredient enrichment.
+    // 2026-11-22 (owner-reported) — same fix as searchMealDB's concept queries: this
+    // list only ever covered breakfast, so lunch/dinner got no supplementation when
+    // the labelled (dietary-prefixed) search came back thin. See that fix's comment
+    // for the live-caught symptom (0 compliant lunch candidates, same meal repeated
+    // for every other slot all week).
+    const conceptTerms = ["omelette", "overnight oats", "smoothie bowl", "salad", "veggie bowl", "vegetable curry", "stir fry"];
+    return [...labelledTerms, ...conceptTerms].slice(0, 8);
   }
   return terms;
 }
@@ -751,18 +826,30 @@ export async function fetchExternalCandidates(filters: {
   category?: string;
   dietaryPrefix?: string;
 }): Promise<ExternalMealCandidate[]> {
-  const [mealDbResults, bbcResults, allRecipesResults, jamieOliverResults, seriousEatsResults] = await Promise.all([
-    searchMealDB(filters),
-    searchBBCGoodFoodEnhanced(filters),
-    searchAllRecipes(filters),
-    searchJamieOliver(filters),
-    searchSeriousEats(filters),
-  ]);
+  // FS3: every automated acquisition source passes through the source gate
+  // (acquisition policy + admin toggle + credentials) — closes FS2 C1-a. The
+  // four scraped sources are unlicensed (storagePolicy: forbidden) and are
+  // never callable; their search functions remain only for the day a source
+  // gains a licence register entry.
+  const searchers: Array<{ key: string; run: (f: typeof filters) => Promise<ExternalMealCandidate[]> }> = [
+    { key: "themealdb",   run: searchMealDB },
+    { key: "bbcgoodfood", run: searchBBCGoodFoodEnhanced },
+    { key: "allrecipes",  run: searchAllRecipes },
+    { key: "jamieoliver", run: searchJamieOliver },
+    { key: "seriouseats", run: searchSeriousEats },
+  ];
+
+  const runGated = async (f: typeof filters): Promise<ExternalMealCandidate[][]> =>
+    Promise.all(
+      searchers.map(async ({ key, run }) => ((await isSourceCallable(key)) ? run(f) : [])),
+    );
+
+  const resultsBySource = await runGated(filters);
 
   const seen = new Set<string>();
   const combined: ExternalMealCandidate[] = [];
 
-  for (const result of [...mealDbResults, ...bbcResults, ...allRecipesResults, ...jamieOliverResults, ...seriousEatsResults]) {
+  for (const result of resultsBySource.flat()) {
     const key = result.name.toLowerCase().replace(/[^a-z0-9]/g, "");
     if (seen.has(key)) continue;
     seen.add(key);
@@ -772,15 +859,8 @@ export async function fetchExternalCandidates(filters: {
   // Fallback: if dietary search returned too few candidates, also run generic search and merge
   if (filters.dietaryPrefix && combined.length < 10) {
     console.log(`[ExternalSearch] Dietary prefix "${filters.dietaryPrefix}" returned ${combined.length} candidates — running generic fallback search`);
-    const genericFilters = { ...filters, dietaryPrefix: undefined };
-    const [gmdb, gbbc, gar, gjo, gse] = await Promise.all([
-      searchMealDB(genericFilters),
-      searchBBCGoodFoodEnhanced(genericFilters),
-      searchAllRecipes(genericFilters),
-      searchJamieOliver(genericFilters),
-      searchSeriousEats(genericFilters),
-    ]);
-    for (const result of [...gmdb, ...gbbc, ...gar, ...gjo, ...gse]) {
+    const genericResults = await runGated({ ...filters, dietaryPrefix: undefined });
+    for (const result of genericResults.flat()) {
       const key = result.name.toLowerCase().replace(/[^a-z0-9]/g, "");
       if (seen.has(key)) continue;
       seen.add(key);
@@ -797,8 +877,11 @@ export async function fetchExternalCandidates(filters: {
  * Fetches and extracts ingredients for a single external candidate.
  *
  * - Candidates that already have ingredients (TheMealDB, Edamam) return immediately.
- * - Candidates with a sourceUrl have their detail page fetched and parsed for
- *   JSON-LD schema.org/Recipe data first, with a DOM fallback.
+ * - Candidates missing ingredients may have their detail page fetched ONLY when
+ *   the source's acquisition policy permits content fetch (`allowContentFetch`,
+ *   shared/recipe-acquisition.ts). No current source permits it — this encodes
+ *   the FS3 no-THA-initiated-scraping rule and the Edamam never-fetch rule
+ *   (FS2 R7) in the function itself rather than in its callers.
  * - Returns null when ingredients cannot be obtained — the caller must exclude
  *   the candidate from Smart Planner recommendation.
  *
@@ -809,6 +892,14 @@ export async function enrichCandidateIngredients(
 ): Promise<ExternalMealCandidate | null> {
   if (candidate.ingredients.length > 0) return candidate;
   if (!candidate.sourceUrl) return null;
+
+  const policy = getPolicyForSourceLabel(candidate.source);
+  if (!mayFetchSourceContent(policy)) {
+    console.debug(
+      `[ExternalSearch] Enrichment refused for "${candidate.name}" — source "${candidate.source}" does not permit content fetch`,
+    );
+    return null;
+  }
 
   const scraped = await scrapeRecipeFromUrl(candidate.sourceUrl, 8000);
   if (!scraped || scraped.ingredients.length === 0) return null;

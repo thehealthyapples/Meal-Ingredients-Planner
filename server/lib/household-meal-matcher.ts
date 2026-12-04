@@ -4,7 +4,6 @@ import {
   householdEaters,
   plannerWeekEaterOverrides,
   userPreferences,
-  users,
   mealTemplates,
   ingredientSwaps,
 } from "@shared/schema";
@@ -12,19 +11,8 @@ import type { MealTemplate, Meal } from "@shared/schema";
 import { getHouseholdForUser } from "./household";
 import { dbEaterToHouseholdEater, getEffectiveDietProfile } from "@shared/household-eater.js";
 import { resolveActiveRestrictions, resolveIngredientRestrictions } from "@shared/restrictions/restriction-resolver.js";
-
-const DIET_PATTERN_TO_DIET_TYPE: Record<string, string> = {
-  Vegan: "vegan",
-  Vegetarian: "vegetarian",
-  Flexitarian: "flexitarian",
-  Keto: "keto",
-  "Low-Carb": "low-carb",
-  Paleo: "paleo",
-  Carnivore: "carnivore",
-  Mediterranean: "mediterranean",
-  DASH: "dash",
-  MIND: "mind",
-};
+import { shouldExcludeRecipe, ADAPTABLE_DIET_PATTERNS, dietPatternsFromDietTypes } from "@shared/dietRules.js";
+import { matchSubstitutionRulesWithConflicts } from "@shared/substitution-rules.js";
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -231,39 +219,17 @@ export async function buildHouseholdContext(
     const eater = dbEaterToHouseholdEater(row);
     const profile = getEffectiveDietProfile(eater, overrideMap.get(Number(eater.id)));
 
+    // CONV1 P4 (READ-1): the adult read-time enrichment is deleted. Every eater —
+    // account-backed or not — is read from the stored row via
+    // getEffectiveDietProfile, which is the canonical owner's own projection
+    // (weekly overrides still replace the soft diet types, never the restrictions).
     let prefs: typeof userPreferences.$inferSelect | undefined;
-    let userRow: typeof users.$inferSelect | undefined;
     if (eater.userId != null) {
-      [[prefs], [userRow]] = await Promise.all([
-        db.select().from(userPreferences).where(eq(userPreferences.userId, eater.userId)),
-        db.select().from(users).where(eq(users.id, eater.userId)),
-      ]);
+      [prefs] = await db.select().from(userPreferences).where(eq(userPreferences.userId, eater.userId));
     }
 
-    let dietTypes: string[];
-    let excludedIngredients: string[];
-    if (eater.userId != null) {
-      // Adult: derive dietary data from profile, respecting week diet overrides
-      const override = overrideMap.get(Number(eater.id));
-      if (override) {
-        dietTypes = override.dietTypes;
-      } else {
-        const prefDietTypes = prefs?.dietTypes ?? [];
-        if (prefDietTypes.length > 0) {
-          dietTypes = prefDietTypes;
-        } else if (userRow?.dietPattern) {
-          const mapped = DIET_PATTERN_TO_DIET_TYPE[userRow.dietPattern];
-          dietTypes = mapped ? [mapped] : [userRow.dietPattern];
-        } else {
-          dietTypes = [];
-        }
-      }
-      excludedIngredients = (userRow?.dietRestrictions ?? []).map(r => r.toLowerCase());
-    } else {
-      // Child: use stored household_eaters values via getEffectiveDietProfile
-      dietTypes = profile.dietTypes;
-      excludedIngredients = profile.hardRestrictions.map(r => r.toLowerCase());
-    }
+    const dietTypes: string[] = profile.dietTypes;
+    const excludedIngredients: string[] = profile.hardRestrictions.map(r => r.toLowerCase());
 
     members.push({
       userId: eater.userId ?? null,
@@ -348,12 +314,43 @@ function computeIngredientCompatibility(
   for (const member of members) {
     const swaps: string[] = [];
 
-    // Path A: diet type check
+    // Path A: diet type check — only ever fires for Shell templates, which
+    // pre-declare which patterns they already satisfy via `compatibleDiets`.
     if (compatibleDiets.length > 0 && member.dietTypes.length > 0) {
       for (const diet of member.dietTypes) {
         if (!compatibleDiets.includes(diet)) {
           totalDietConflicts++;
           swaps.push(`${diet} diet not covered`);
+        }
+      }
+    }
+
+    // Path A2 (2026-11-22, owner-reported) — a REGULAR meal (no `compatibleDiets`
+    // tag at all — true of almost every Cookbook/external meal) never had its
+    // ingredients checked against a member's diet PATTERN at all: Path A above
+    // only runs when the meal carries that tag, so "Spaghetti Bolognese" read
+    // as compatible for a Keto member purely because nothing ever looked. This
+    // checks the member's own ADAPTABLE patterns (Keto/Low-Carb — see
+    // ADAPTABLE_DIET_PATTERNS's own doc comment for why only these two) against
+    // each real ingredient, and looks up a genuine curated substitute
+    // (shared/substitution-rules.ts) for each conflict — "courgette noodles"
+    // for pasta, not just a bare "not covered" note. Falls back to the same
+    // "remove X" convention Path B already uses when no curated swap exists,
+    // so this never fabricates a substitute that isn't real.
+    const memberPatterns = dietPatternsFromDietTypes(member.dietTypes).filter((p) =>
+      ADAPTABLE_DIET_PATTERNS.has(p),
+    );
+    if (memberPatterns.length > 0) {
+      const conflicting = ingredientList.filter((ing) =>
+        memberPatterns.some((pattern) => shouldExcludeRecipe(ing, { dietPattern: pattern, dietRestrictions: [] })),
+      );
+      if (conflicting.length > 0) {
+        totalDietConflicts++;
+        const { adjustments } = matchSubstitutionRulesWithConflicts(conflicting, memberPatterns);
+        const byIngredient = new Map(adjustments.map((a) => [a.matchedIngredient, a.replacement]));
+        for (const ing of conflicting) {
+          const replacement = byIngredient.get(ing);
+          swaps.push(replacement ? `${ing} → ${replacement}` : `remove ${ing}`);
         }
       }
     }

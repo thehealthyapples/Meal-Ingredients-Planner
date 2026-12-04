@@ -12,6 +12,7 @@ import {
 } from "lucide-react";
 import { apiRequest } from "@/lib/queryClient";
 import { useToast } from "@/hooks/use-toast";
+import { invalidateMealLibrary } from "@/hooks/use-meals";
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 
@@ -136,7 +137,7 @@ export function AddToWeekModal({ open, onClose, product }: Props) {
       });
       const meal = await mealRes.json();
       const mealId: number = meal.id;
-      qc.invalidateQueries({ queryKey: ["/api/meals"] });
+      invalidateMealLibrary(qc);
 
       if (pathway === "daily") {
         // Step 2a: add to planner day slots
@@ -185,7 +186,7 @@ export function AddToWeekModal({ open, onClose, product }: Props) {
 
       handleClose();
     } catch {
-      toast({ title: "Failed to add to week", variant: "destructive" });
+      toast({ title: "Couldn't add that to your week", description: "Try again in a moment.", variant: "destructive" });
     } finally {
       setSaving(false);
     }
@@ -379,7 +380,7 @@ export function AddToWeekModal({ open, onClose, product }: Props) {
             Cancel
           </Button>
           {(pathway === "daily" || pathway === "provisioning") && (
-            <Button
+            <Button variant="default"
               size="sm"
               onClick={handleConfirm}
               disabled={saving || (pathway === "daily" ? !canConfirmDaily : false)}

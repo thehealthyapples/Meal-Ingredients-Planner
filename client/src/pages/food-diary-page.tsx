@@ -1,8 +1,21 @@
 import { useState, useMemo, useEffect, useRef } from "react";
+// CONV1 P6 (Phase 3) — the diary reads the one owner of household time (HT1).
+import {
+  DECLARED_DEFAULT_ZONE,
+  addCivilDays,
+  civilDaysBetween,
+  formatCivilDate,
+  householdToday,
+  parseCivilDate,
+} from "@shared/time/household-time";
+// PROD1 — the canonical error presentation (PX1-W0). This room had no error
+// branch at all, so a failed load was indistinguishable from an unlogged day.
+import { LoadError } from "@/components/ui/load-error";
+import { Skeleton } from "@/components/ui/skeleton";
+import { EmptyState } from "@/components/ui/empty-state";
 import { ImportDiaryModal } from "@/components/import-diary-modal";
-import { UPFInfoModal } from "@/components/upf-info-modal";
-import { FirstVisitHint } from "@/components/first-visit-hint";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
+import { useTrackedMutation } from "@/hooks/use-tracked-mutation";
 import { useUser } from "@/hooks/use-user";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -23,7 +36,8 @@ import {
   Copy, Loader2, TrendingUp, Weight, Moon, Zap, BookOpen,
   Sun, Coffee, UtensilsCrossed, Droplets, Sparkles, ChefHat,
   ChevronDown, Heart, Flame, Target, Activity, Droplet,
-  Gift, ClipboardCheck, PiggyBank, Search, FileDown, Settings, SlidersHorizontal,
+  Gift, ClipboardCheck, Search, FileDown, Settings, SlidersHorizontal,
+  MoreVertical,
 } from "lucide-react";
 import { computeMealVariety } from "@shared/canonical/plant-classifier";
 import { DayVarietySummary } from "@/components/nutrition-variety-chips";
@@ -33,10 +47,9 @@ import { Collapsible, CollapsibleTrigger, CollapsibleContent } from "@/component
 import { HealthSnapshot, GoalsPreferences, CalorieSettings, ProfileData } from "./profile-page";
 import { useToast } from "@/hooks/use-toast";
 import { apiRequest } from "@/lib/queryClient";
-import ThaAppleIcon from "@/components/icons/ThaAppleIcon";
-import AppleRating from "@/components/AppleRating";
-import thaAppleSrc from "@/assets/icons/tha-apple.png";
-import { WorkspaceHeader } from "@/components/workspace-header";
+import { WorkspaceHeader, pageContainerClass } from "@/components/workspace-header";
+import "./food-diary-page.css";
+import { usePublishCompanionContext } from "@/components/conversation/companion-context";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import {
   LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip,
@@ -119,30 +132,53 @@ const EXTRA_METRIC_OPTIONS = [
   { key: "bpm", label: "Heart rate (BPM)", icon: Heart, supported: true },
 ];
 
-function toDateStr(d: Date): string {
-  return d.toISOString().slice(0, 10);
-}
+// CONV1 P6 (Phase 3) — `toDateStr` is RETIRED.
+//
+// It was `d.toISOString().slice(0, 10)`, and it was the funnel that destroyed the
+// one piece of date handling in this codebase that was right. Someone here knew
+// about DST and noon-anchored every local Date (`T12:00:00`) so a ±1h shift could
+// never cross a date boundary — and then `toDateStr` pushed the result back
+// through UTC. At 00:30 BST `goToday()` resolved to yesterday: the household
+// tapped "Today" and landed on yesterday's diary (TIME2 § 9.4 defect 4).
+//
+// The civil date is now derived by the one owner from the household's zone, so
+// there is nothing to anchor and nothing to funnel (architecture § 14, target 8).
 
 function formatDisplayDate(dateStr: string): string {
-  const d = new Date(dateStr + "T12:00:00");
+  // Built from civil PARTS, so no zone conversion can move it — this replaces the
+  // `new Date(dateStr + "T12:00:00")` guard, which survived only within ±12h and
+  // broke past UTC+13.
+  const date = parseCivilDate(dateStr);
+  if (date === null) return dateStr;
+  const d = new Date(date.year, date.month - 1, date.day);
   return d.toLocaleDateString("en-GB", { weekday: "short", day: "numeric", month: "short" });
 }
 
-function getInsightText(trends: DiaryMetrics[], range: ProgressRange): string {
-  if (trends.length === 0) return "";
-  const daysWithData = trends.length;
-  const rangeDays = RANGE_DAYS[range];
-  const consistency = daysWithData / rangeDays;
+// NSR1 Phase 2 (Diary): getInsightText is retired. It returned authored coaching keyed to
+// logging *consistency* — "Small steps add up. Better choices today…", "Every entry helps" —
+// which is advice the room does not own (interpretation is the Companion's, GEA8/9/22) and
+// which rewards logging frequency (engagement, GEA3). The diary reports; it does not counsel.
 
-  if (consistency >= 0.8) return "Focus on what matters, not just what's measurable. You're building a useful picture over time.";
-  if (consistency >= 0.5) return "Small steps add up. Better choices today, stronger health over time.";
-  if (daysWithData >= 3) return "Every entry helps - your trends will become clearer as you go.";
-  return "You're just getting started. A few more entries will reveal useful patterns.";
-}
+// ── How-you-felt scale ──────────────────────────────────────────────────────
+//
+// PRESENCE1: this was ThaAppleScorePicker, and it rendered THA's own mark — the
+// apple on the door — five times, as the unit in which a household rated how
+// they felt today. That is the mark carrying a second meaning (GEA12) and, more
+// seriously, identity borrowed to lend authority to a number (§ 11.2): the same
+// glyph rates a jar of sauce, and a household reading its own mood in it is
+// being told, in the product's own emblem, what kind of day they had.
+//
+// The household's record of their own day is theirs and is untouched — the
+// stored value, its 1–5 range and the moodApples/energyApples fields are all
+// unchanged. Only the instrument changed: an unbranded, unranked row of marks
+// that reads as a note a person made, not as a grade the house awarded.
+//
+// The labels are words rather than numbers for the same reason. "3 of 5" is a
+// score; "some days are just fine" is a day.
 
-// ── THA Apple Score Picker ──────────────────────────────────────────────────
+const FELT_LABELS = ["Low", "Quiet", "Steady", "Good", "Bright"] as const;
 
-function ThaAppleScorePicker({
+export function HowYouFeltScale({
   value,
   onChange,
   max = 5,
@@ -156,28 +192,44 @@ function ThaAppleScorePicker({
   size?: number;
 }) {
   return (
-    <div className="flex gap-0.5" data-testid={testId}>
-      {Array.from({ length: max }, (_, i) => i + 1).map((n) => (
-        <button
-          key={n}
-          type="button"
-          onClick={() => onChange(n)}
-          title={`${n} / ${max}`}
-          className={`transition-all ${value !== null && n <= value ? "opacity-100 scale-100" : "opacity-20 hover:opacity-50 hover:scale-105"}`}
-          data-testid={`${testId}-${n}`}
-        >
-          <ThaAppleIcon size={size} />
-        </button>
-      ))}
+    <div className="flex gap-1" data-testid={testId} role="group">
+      {Array.from({ length: max }, (_, i) => i + 1).map((n) => {
+        const marked = value !== null && n <= value;
+        return (
+          <button
+            key={n}
+            type="button"
+            onClick={() => onChange(n)}
+            title={FELT_LABELS[n - 1] ?? `${n}`}
+            aria-label={FELT_LABELS[n - 1] ?? `${n}`}
+            aria-pressed={value === n}
+            className={`rounded-full transition-all ${
+              marked
+                ? "bg-primary/70"
+                : "bg-muted-foreground/15 hover:bg-muted-foreground/30"
+            }`}
+            style={{ width: size * 0.6, height: size * 0.6 }}
+            data-testid={`${testId}-${n}`}
+          />
+        );
+      })}
     </div>
   );
 }
 
-// ── THA Apple Score Display ─────────────────────────────────────────────────
+// ── How-you-felt read-back ──────────────────────────────────────────────────
+//
+// PRESENCE1: this delegated to AppleRating, whose accessible name is
+// "THA Score: N out of 5" — so a screen reader announced a household's MOOD as
+// a THA food-processing score. It now reads back the household's own word.
 
-function ThaAppleScoreDisplay({ value }: { value: number | null; max?: number }) {
+function HowYouFeltDisplay({ value }: { value: number | null; max?: number }) {
   if (value === null) return <span className="text-muted-foreground text-xs">-</span>;
-  return <AppleRating rating={value} sizePx={52} showTooltip={false} animate={false} />;
+  return (
+    <span className="text-sm text-foreground/80">
+      {FELT_LABELS[value - 1] ?? value}
+    </span>
+  );
 }
 
 // ── Metric stat card ────────────────────────────────────────────────────────
@@ -245,18 +297,15 @@ function CopyFromPlannerModal({
               <span className="text-sm">{opt.label}</span>
             </label>
           ))}
-          <label
-            className="flex items-center gap-3 px-3 py-2 rounded-md border border-border hover:bg-muted/40 cursor-pointer opacity-50"
-            title="Coming soon"
-          >
-            <input type="radio" name="copy-slot" disabled />
-            <span className="text-sm text-muted-foreground">Import from Cookbook</span>
-            <Badge variant="outline" className="ml-auto text-[10px]">Soon</Badge>
-          </label>
+          {/* PROD2: the permanently-disabled "Import from Cookbook" option was
+              removed. It had no handler and no route behind it — a control that
+              can never be pressed is a promise the product does not keep, and it
+              made a working chooser look half-broken. Removed rather than
+              enabled: the import path does not exist to wire it to. */}
         </div>
         <DialogFooter className="gap-2">
           <Button variant="ghost" size="sm" onClick={onClose}>Cancel</Button>
-          <Button
+          <Button variant="default"
             size="sm"
             onClick={() => onConfirm(selected === "all" ? [] : [selected])}
             disabled={isPending}
@@ -334,6 +383,7 @@ function AddEntryModal({
               value={name}
               onChange={(e) => setName(e.target.value)}
               placeholder={`Add ${slotLabel.toLowerCase()}…`}
+              aria-label={`Add to ${slotLabel}`}
               className="h-8 text-sm"
               autoFocus
               onKeyDown={(e) => {
@@ -342,10 +392,11 @@ function AddEntryModal({
               }}
               data-testid="input-add-modal"
             />
-            <Button
+            <Button variant="default"
               size="sm"
               onClick={handleAdd}
               disabled={!name.trim() || isPending}
+              aria-label="Add entry"
               data-testid="button-confirm-add-modal"
             >
               {isPending ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Check className="h-3.5 w-3.5" />}
@@ -388,6 +439,7 @@ function AddEntryModal({
                 <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
                 <Input
                   placeholder="Search meals…"
+                  aria-label="Search meals"
                   value={mealSearch}
                   onChange={(e) => setMealSearch(e.target.value)}
                   className="pl-9 h-8 text-sm"
@@ -534,6 +586,7 @@ function AddMetricModal({
                 value={newName}
                 onChange={(e) => setNewName(e.target.value)}
                 placeholder="Metric name"
+                aria-label="Metric name"
                 className="h-8 text-sm flex-1"
                 onKeyDown={(e) => { if (e.key === "Enter") addCustom(); }}
                 data-testid="input-custom-metric-name"
@@ -542,11 +595,12 @@ function AddMetricModal({
                 value={newUnit}
                 onChange={(e) => setNewUnit(e.target.value)}
                 placeholder="Unit"
+                aria-label="Unit"
                 className="h-8 text-sm w-20"
                 onKeyDown={(e) => { if (e.key === "Enter") addCustom(); }}
                 data-testid="input-custom-metric-unit"
               />
-              <Button size="sm" onClick={addCustom} disabled={!newName.trim()} data-testid="button-add-custom-metric">
+              <Button variant="default" size="sm" onClick={addCustom} disabled={!newName.trim()} aria-label="Add custom metric" data-testid="button-add-custom-metric">
                 <Plus className="h-3.5 w-3.5" />
               </Button>
             </div>
@@ -634,21 +688,26 @@ function DailySignalsPanel({
     setDirty(true);
   };
 
-  const saveMut = useMutation({
+  // PX1-W4b (fnd-px-success-silent-error-loud): "Failed to save" told the household
+  // nothing about what had become of the numbers they had just typed.
+  const saveMut = useTrackedMutation({
     mutationFn: (data: object) => apiRequest("PATCH", `/api/food-diary/${date}/metrics`, data),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["/api/food-diary", date] });
       qc.invalidateQueries({ queryKey: ["/api/food-diary/metrics/trends"] });
       setDirty(false);
       onSaved();
-      toast({ title: "Saved" });
       // Sync weight to profile so HealthSnapshot updates instantly
       if (pendingWeightRef.current !== null) {
         onWeightSaved?.(pendingWeightRef.current);
         pendingWeightRef.current = null;
       }
     },
-    onError: () => toast({ title: "Failed to save", variant: "destructive" }),
+    feedback: {
+      success: "Saved",
+      failure: "Couldn't save today's entry",
+      failureDescription: "Your diary still shows what it had before. Please try again.",
+    },
   });
 
   const submit = () => {
@@ -682,7 +741,7 @@ function DailySignalsPanel({
           </CardTitle>
           <div className="flex items-center gap-1.5">
             {dirty && <span className="text-[10px] text-muted-foreground">Unsaved</span>}
-            <Button
+            <Button variant="default"
               size="sm"
               className="h-6 text-[10px] px-2.5 realm-banner-btn"
               onClick={submit}
@@ -704,27 +763,32 @@ function DailySignalsPanel({
                 onClick={onCsvClick}
                 data-testid="button-import-csv"
               >
-                + CSV
+                {/* PRESENCE1: this read "+ CSV" in a family's diary — the file
+                    format on the outside of the wall (§ 16.1), and mislabelled:
+                    the "+" reads as export/add and the button opens the IMPORT
+                    dialog. The same action is called "Import CSV" in two other
+                    places in this file; three labels for one action is the
+                    machine showing through. */}
+                Import
               </Button>
             )}
           </div>
         </CardHeader>
 
         <CardContent className="px-4 pb-3 pt-0 space-y-2" data-testid="metrics-form">
-          {/* Microcopy - supportive context at the top */}
-          <p className="text-[11px] text-muted-foreground/55 leading-relaxed">
-            Your numbers don't define you - they simply help you understand your habits.
-          </p>
+          {/* NSR1 Phase 2 (Diary): reassurance microcopy removed — the room does not
+              editorialise the household's own numbers (GEA8/21); the fields speak plainly. */}
 
           {/* Weight */}
           <div>
-            <Label className="text-xs text-muted-foreground mb-1 block">
+            <Label htmlFor="diary-input-weight" className="text-xs text-muted-foreground mb-1 block">
               Weight (kg)
               {metrics?.bmi != null && (
                 <span className="ml-2 text-muted-foreground/60">BMI: {metrics.bmi}</span>
               )}
             </Label>
             <Input
+              id="diary-input-weight"
               type="number" step="0.1" value={form.weightKg}
               onChange={(e) => set("weightKg", e.target.value)}
               className="h-8 text-sm"
@@ -737,7 +801,7 @@ function DailySignalsPanel({
           <div className="grid grid-cols-2 gap-3">
             <div>
               <Label className="text-xs text-muted-foreground mb-1.5 block">Mood</Label>
-              <ThaAppleScorePicker
+              <HowYouFeltScale
                 value={form.moodApples}
                 onChange={(v) => set("moodApples", v)}
                 testId="picker-mood"
@@ -746,7 +810,7 @@ function DailySignalsPanel({
             </div>
             <div>
               <Label className="text-xs text-muted-foreground mb-1.5 block">Energy</Label>
-              <ThaAppleScorePicker
+              <HowYouFeltScale
                 value={form.energyApples}
                 onChange={(v) => set("energyApples", v)}
                 testId="picker-energy"
@@ -758,8 +822,9 @@ function DailySignalsPanel({
           {/* Optional built-in extras */}
           {extraEnabled.includes("sleep") && (
             <div>
-              <Label className="text-xs text-muted-foreground mb-1 block">Sleep (hours)</Label>
+              <Label htmlFor="diary-input-sleep" className="text-xs text-muted-foreground mb-1 block">Sleep (hours)</Label>
               <Input
+                id="diary-input-sleep"
                 type="number" step="0.5" value={form.sleepHours}
                 onChange={(e) => set("sleepHours", e.target.value)}
                 className="h-8 text-sm"
@@ -783,8 +848,9 @@ function DailySignalsPanel({
 
           {extraEnabled.includes("notes") && (
             <div>
-              <Label className="text-xs text-muted-foreground mb-1 block">Notes</Label>
+              <Label htmlFor="diary-textarea-notes" className="text-xs text-muted-foreground mb-1 block">Notes</Label>
               <Textarea
+                id="diary-textarea-notes"
                 value={form.notes}
                 onChange={(e) => set("notes", e.target.value)}
                 placeholder="How did today go?"
@@ -796,8 +862,9 @@ function DailySignalsPanel({
 
           {extraEnabled.includes("bloodPressure") && (
             <div>
-              <Label className="text-xs text-muted-foreground mb-1 block">Blood pressure (mmHg)</Label>
+              <Label htmlFor="diary-input-blood-pressure" className="text-xs text-muted-foreground mb-1 block">Blood pressure (mmHg)</Label>
               <Input
+                id="diary-input-blood-pressure"
                 type="text"
                 value={customValues["bloodPressure"] ?? ""}
                 onChange={(e) => setCustomValue("bloodPressure", e.target.value)}
@@ -810,8 +877,9 @@ function DailySignalsPanel({
 
           {extraEnabled.includes("bloodSugar") && (
             <div>
-              <Label className="text-xs text-muted-foreground mb-1 block">Blood sugar (mmol/L)</Label>
+              <Label htmlFor="diary-input-blood-sugar" className="text-xs text-muted-foreground mb-1 block">Blood sugar (mmol/L)</Label>
               <Input
+                id="diary-input-blood-sugar"
                 type="number" step="0.1"
                 value={customValues["bloodSugar"] ?? ""}
                 onChange={(e) => setCustomValue("bloodSugar", e.target.value)}
@@ -824,8 +892,9 @@ function DailySignalsPanel({
 
           {extraEnabled.includes("bpm") && (
             <div>
-              <Label className="text-xs text-muted-foreground mb-1 block">Heart rate (BPM)</Label>
+              <Label htmlFor="diary-input-bpm" className="text-xs text-muted-foreground mb-1 block">Heart rate (BPM)</Label>
               <Input
+                id="diary-input-bpm"
                 type="number" step="1"
                 value={customValues["bpm"] ?? ""}
                 onChange={(e) => setCustomValue("bpm", e.target.value)}
@@ -839,10 +908,11 @@ function DailySignalsPanel({
           {/* Custom metrics */}
           {enabledCustomDefs.map((def) => (
             <div key={def.id}>
-              <Label className="text-xs text-muted-foreground mb-1 block">
+              <Label htmlFor={`diary-input-custom-${def.id}`} className="text-xs text-muted-foreground mb-1 block">
                 {def.name}{def.unit ? ` (${def.unit})` : ""}
               </Label>
               <Input
+                id={`diary-input-custom-${def.id}`}
                 type="text"
                 value={customValues[def.id] ?? ""}
                 onChange={(e) => setCustomValue(def.id, e.target.value)}
@@ -881,7 +951,7 @@ function DailySignalsPanel({
 
 // ── Looking Forward widget ──────────────────────────────────────────────────
 
-function LookingForwardWidget() {
+function LookingForwardWidget({ zone }: { zone: string }) {
   const [items, setItems] = useState<Countdown[]>(() => {
     try {
       return JSON.parse(localStorage.getItem("tha_diary_countdowns") || "[]");
@@ -908,11 +978,26 @@ function LookingForwardWidget() {
 
   const removeItem = (id: string) => persist(items.filter((i) => i.id !== id));
 
+  /**
+   * CONV1 P6 (Phase 3) — the LAST `T12:00:00` guard in this file, retired
+   * (architecture § 14, target 8: → 0). It was:
+   *
+   *   const today = new Date(); today.setHours(0, 0, 0, 0);
+   *   const target = new Date(dateStr + "T12:00:00");
+   *   return Math.ceil((target.getTime() - today.getTime()) / 86_400_000);
+   *
+   * AND IT WAS OFF BY ONE, live. Noon-of-target minus midnight-of-today is half a
+   * day, so `Math.ceil` rounded every countdown up: an event happening TODAY
+   * returned 1 and read "1 day away", and tomorrow read "2 days away". The
+   * `days === 0 → "Today!"` branch below was therefore UNREACHABLE — it could
+   * never fire, for anyone. Counting civil days makes it reachable for the first
+   * time. (Found by this phase's own suite, not by a household — but a household
+   * has been reading "1 day away" on the morning of the day itself.)
+   */
   const daysUntil = (dateStr: string): number => {
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
-    const target = new Date(dateStr + "T12:00:00");
-    return Math.ceil((target.getTime() - today.getTime()) / (1000 * 60 * 60 * 24));
+    const target = parseCivilDate(dateStr);
+    if (target === null) return 0;
+    return civilDaysBetween(householdToday(new Date(), zone), target);
   };
 
   return (
@@ -925,6 +1010,7 @@ function LookingForwardWidget() {
         <Button
           variant="ghost" size="sm" className="h-6 w-6 p-0"
           onClick={() => setAdding(!adding)}
+          aria-label="Add countdown"
           data-testid="button-add-countdown"
         >
           <Plus className="h-3.5 w-3.5" />
@@ -934,7 +1020,7 @@ function LookingForwardWidget() {
       <CardContent className="px-4 pb-4 pt-0 space-y-2">
         {items.length === 0 && !adding && (
           <p className="text-xs text-muted-foreground/50">
-            Add something to look forward to - it helps.
+            Add something to look forward to.
           </p>
         )}
 
@@ -955,7 +1041,7 @@ function LookingForwardWidget() {
                 </p>
               </div>
               <button
-                className="opacity-0 group-hover:opacity-100 transition-opacity text-muted-foreground hover:text-destructive mt-0.5"
+                className="hover-reveal group-hover:opacity-100 transition-opacity text-muted-foreground hover:text-destructive mt-0.5"
                 onClick={() => removeItem(item.id)}
                 aria-label="Remove"
                 data-testid={`button-remove-countdown-${item.id}`}
@@ -972,6 +1058,7 @@ function LookingForwardWidget() {
               value={newName}
               onChange={(e) => setNewName(e.target.value)}
               placeholder="e.g. Holiday, Birthday…"
+              aria-label="Event name"
               className="h-8 text-sm"
               autoFocus
               onKeyDown={(e) => { if (e.key === "Escape") { setAdding(false); setNewName(""); setNewDate(""); } }}
@@ -981,11 +1068,12 @@ function LookingForwardWidget() {
               type="date"
               value={newDate}
               onChange={(e) => setNewDate(e.target.value)}
+              aria-label="Event date"
               className="h-8 text-sm"
               data-testid="input-countdown-date"
             />
             <div className="flex gap-2">
-              <Button
+              <Button variant="default"
                 size="sm"
                 onClick={addItem}
                 disabled={!newName.trim() || !newDate}
@@ -1031,7 +1119,7 @@ function DiarySettingsPanel({
       <DialogContent className="sm:max-w-md">
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
-            <img src={thaAppleSrc} alt="" className="h-5 w-5 object-contain" />
+            <SlidersHorizontal className="h-4 w-4 text-muted-foreground" />
             Diary Settings
           </DialogTitle>
         </DialogHeader>
@@ -1043,9 +1131,10 @@ function DiarySettingsPanel({
             <div className="flex items-center justify-between py-1">
               <div className="flex items-center gap-2">
                 <Heart className="h-4 w-4 text-muted-foreground" />
-                <Label className="text-sm cursor-pointer">Health Snapshot</Label>
+                <Label htmlFor="switch-show-health-snapshot" className="text-sm cursor-pointer">Health Snapshot</Label>
               </div>
               <Switch
+                id="switch-show-health-snapshot"
                 checked={showHealthSnapshot}
                 onCheckedChange={onToggleHealthSnapshot}
                 data-testid="switch-show-health-snapshot"
@@ -1081,95 +1170,28 @@ function DiarySettingsPanel({
   );
 }
 
-// ── Savings Card ────────────────────────────────────────────────────────────
-
-interface SavingsAggregates {
-  thisWeekTotal: number;
-  prevWeekTotal: number | null;
-  thisMonthTotal: number;
-  thisWeekCountsByType: { takeaway_avoided: number; pantry_used: number; smart_swap: number };
-}
-
-function SavingsCard({ aggregates }: { aggregates: SavingsAggregates }) {
-  const weekDiff =
-    aggregates.prevWeekTotal != null
-      ? aggregates.thisWeekTotal - aggregates.prevWeekTotal
-      : null;
-
-  const hasBreakdown =
-    aggregates.thisWeekCountsByType.takeaway_avoided > 0 ||
-    aggregates.thisWeekCountsByType.pantry_used > 0 ||
-    aggregates.thisWeekCountsByType.smart_swap > 0;
-
-  return (
-    <Card className="shadow-none border-border" data-testid="card-savings">
-      <CardContent className="px-4 py-3">
-        <div className="flex items-start justify-between gap-4">
-          <div className="min-w-0">
-            <p className="text-[10px] uppercase tracking-[0.1em] text-muted-foreground/70 font-medium mb-0.5 flex items-center gap-1">
-              <PiggyBank className="h-3 w-3" />
-              This week with THA
-            </p>
-            <div className="flex items-baseline gap-1.5">
-              <span className="text-xl font-semibold text-foreground" data-testid="savings-week-total">
-                £{aggregates.thisWeekTotal.toFixed(0)}
-              </span>
-              <span className="text-sm text-muted-foreground">likely saved</span>
-            </div>
-            <p className="text-xs text-muted-foreground mt-0.5" data-testid="savings-week-context">
-              {weekDiff != null
-                ? weekDiff >= 0
-                  ? `Up £${weekDiff.toFixed(0)} from last week`
-                  : `Down £${Math.abs(weekDiff).toFixed(0)} from last week`
-                : "Estimated savings based on your food habits"}
-            </p>
-          </div>
-
-          {aggregates.thisMonthTotal > 0 && (
-            <div className="text-right shrink-0">
-              <p className="text-[10px] uppercase tracking-[0.1em] text-muted-foreground/70">This month</p>
-              <p className="text-base font-semibold" data-testid="savings-month-total">
-                £{aggregates.thisMonthTotal.toFixed(0)}
-              </p>
-              <p className="text-[10px] text-muted-foreground">estimated saved</p>
-            </div>
-          )}
-        </div>
-
-        {hasBreakdown && (
-          <div className="flex flex-wrap items-center gap-x-4 gap-y-1 mt-2.5 pt-2.5 border-t border-border/50">
-            {aggregates.thisWeekCountsByType.takeaway_avoided > 0 && (
-              <span className="text-xs text-muted-foreground" data-testid="savings-count-takeaway">
-                <span className="font-medium text-foreground">{aggregates.thisWeekCountsByType.takeaway_avoided}</span>
-                {" "}takeaway{aggregates.thisWeekCountsByType.takeaway_avoided !== 1 ? "s" : ""} avoided
-              </span>
-            )}
-            {aggregates.thisWeekCountsByType.pantry_used > 0 && (
-              <span className="text-xs text-muted-foreground" data-testid="savings-count-pantry">
-                <span className="font-medium text-foreground">{aggregates.thisWeekCountsByType.pantry_used}</span>
-                {" "}pantry item{aggregates.thisWeekCountsByType.pantry_used !== 1 ? "s" : ""} used
-              </span>
-            )}
-            {aggregates.thisWeekCountsByType.smart_swap > 0 && (
-              <span className="text-xs text-muted-foreground" data-testid="savings-count-swap">
-                <span className="font-medium text-foreground">{aggregates.thisWeekCountsByType.smart_swap}</span>
-                {" "}smarter choice{aggregates.thisWeekCountsByType.smart_swap !== 1 ? "s" : ""}
-              </span>
-            )}
-          </div>
-        )}
-      </CardContent>
-    </Card>
-  );
-}
-
 // ── Main page ───────────────────────────────────────────────────────────────
 
 export default function FoodDiaryPage() {
   const { toast } = useToast();
   const qc = useQueryClient();
 
-  const [date, setDate] = useState<string>(toDateStr(new Date()));
+  // CONV1 P6 / SCH-4 — the diary day is the household's, not the device's.
+  //
+  // `selectedDate` is null until the household actually picks a day, and the
+  // effective `date` falls through to the household's today. That is deliberate:
+  // the zone arrives asynchronously, and seeding useState with a device-derived
+  // date would bake in the wrong day at mount and then have to yank it back.
+  // Null also gives `goToday()` an exact meaning — "today" stops being a snapshot
+  // of when the page loaded and becomes the household's actual today.
+  const { data: householdForClock } = useQuery<{ timeZone: string | null }>({
+    queryKey: ["/api/household"],
+  });
+  const householdZone = householdForClock?.timeZone ?? DECLARED_DEFAULT_ZONE;
+  const householdTodayStr = formatCivilDate(householdToday(new Date(), householdZone));
+
+  const [selectedDate, setSelectedDate] = useState<string | null>(null);
+  const date = selectedDate ?? householdTodayStr;
   const [activeTab, setActiveTab] = useState<"diary" | "progress">("diary");
   const [progressRange, setProgressRange] = useState<ProgressRange>("month");
 
@@ -1183,7 +1205,6 @@ export default function FoodDiaryPage() {
   // Modals
   const [copyModalOpen, setCopyModalOpen] = useState(false);
   const [importModalOpen, setImportModalOpen] = useState(false);
-  const [upfDismissed, setUpfDismissed] = useState(false);
   const [diarySettingsOpen, setDiarySettingsOpen] = useState(false);
 
   // Mobile workspace drawer
@@ -1210,6 +1231,24 @@ export default function FoodDiaryPage() {
   });
   const [expandedSlots, setExpandedSlots] = useState<Set<MealSlot>>(new Set());
 
+  // ── COMP_ACT2 — the day and slot a diary entry would be logged against ─────
+  //
+  //   selectedDiaryDate — `date` is always exactly the day this page is showing
+  //     (the household's own today until they step off it), and it is already the
+  //     query key for everything rendered. It is a fact about the screen, not a
+  //     resolution of "today" — which is the thing diary-write-handler.ts refuses
+  //     to guess.
+  //
+  //   selectedDiarySlot — a slot only when the household has named one. Pressing
+  //     "Add" on Lunch says so outright; so does opening exactly one slot. Two
+  //     open slots say nothing about which, so nothing is published and Diary Log
+  //     is an honest gap rather than a coin-flip about which meal someone ate.
+  const soleExpandedSlot = expandedSlots.size === 1 ? Array.from(expandedSlots)[0] : undefined;
+  usePublishCompanionContext({
+    selectedDiaryDate: date,
+    selectedDiarySlot: addModalSlot ?? soleExpandedSlot,
+  });
+
   const toggleHealthSnapshot = (v: boolean) => {
     setShowHealthSnapshot(v);
     try { localStorage.setItem("tha_diary_show_health_snapshot", String(v)); } catch {}
@@ -1235,7 +1274,12 @@ export default function FoodDiaryPage() {
 
   const diaryKey = ["/api/food-diary", date];
 
-  const { data: diary, isPending: isLoading } = useQuery<DiaryResponse>({
+  // PROD1 — this query already THROWS correctly on a bad response (below), and
+  // that throw had nowhere to land: with `retry: false` the room fell straight
+  // through to its per-slot "Nothing added yet - tap Add to log something", so a
+  // day of carefully logged food read as a day the household never ate. The error
+  // was being detected properly and then described as an absence.
+  const { data: diary, isPending: isLoading, isError: diaryError, refetch: refetchDiary } = useQuery<DiaryResponse>({
     queryKey: diaryKey,
     queryFn: async () => {
       const res = await fetch(`/api/food-diary/${date}`, { credentials: "include" });
@@ -1321,45 +1365,50 @@ export default function FoodDiaryPage() {
     return ids;
   }, [fullPlanner]);
 
-  const { data: savingsAggregates } = useQuery<SavingsAggregates>({
-    queryKey: ["/api/savings/aggregates"],
-    queryFn: async () => {
-      const res = await fetch("/api/savings/aggregates", { credentials: "include" });
-      if (!res.ok) throw new Error("Failed to fetch savings");
-      return res.json();
+  // PX1-W4b (fnd-px-success-silent-error-loud). The five mutations below spoke to the
+  // household in two different voices: a hand-rolled success toast, and a hand-rolled
+  // failure toast that said "Failed to copy from planner" / "Failed to log item" —
+  // product language, no word on what it meant for their diary, and no way forward
+  // (EXP §14 asks for all three). They now speak through the canonical notification
+  // policy (`useTrackedMutation`), like every other household mutation since W0.
+  const copyFromPlannerMut = useTrackedMutation({
+    mutationFn: async (slots: string[]) => {
+      const res = await apiRequest("POST", `/api/food-diary/${date}/copy-from-planner`, slots.length > 0 ? { slots } : {});
+      return res.json() as Promise<{ copied: number; skipped: number }>;
     },
-    enabled: activeTab === "diary",
-  });
-
-  const copyFromPlannerMut = useMutation({
-    mutationFn: (slots: string[]) =>
-      apiRequest("POST", `/api/food-diary/${date}/copy-from-planner`, slots.length > 0 ? { slots } : {}),
-    onSuccess: async (res) => {
-      const data = await res.json();
+    onSuccess: () => {
       qc.invalidateQueries({ queryKey: diaryKey });
       setCopyModalOpen(false);
-      toast({
-        title: "Copied from Planner",
-        description: `${data.copied} meal${data.copied !== 1 ? "s" : ""} added${data.skipped > 0 ? `, ${data.skipped} already present` : ""}.`,
-      });
     },
-    onError: () => toast({ title: "Failed to copy from planner", variant: "destructive" }),
+    feedback: {
+      success: "Copied from Planner",
+      successDescription: (data) =>
+        `${data.copied} meal${data.copied !== 1 ? "s" : ""} added${data.skipped > 0 ? `, ${data.skipped} already present` : ""}.`,
+      failure: "Couldn't copy from your planner",
+      failureDescription: "Your diary is unchanged. Please try again.",
+    },
   });
 
-  const logEntryMut = useMutation({
+  const logEntryMut = useTrackedMutation({
     mutationFn: (data: { name: string; mealSlot: MealSlot }) =>
       apiRequest("POST", `/api/food-diary/${date}/entries`, data),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: diaryKey });
       qc.invalidateQueries({ queryKey: ["/api/user-items/recent"] });
       qc.invalidateQueries({ queryKey: ["/api/user-items/frequent"] });
-      qc.invalidateQueries({ queryKey: ["/api/savings/aggregates"] });
-      toast({ title: "Logged", description: "Nice - that likely saved about £10 vs takeaway.", duration: 3000 });
     },
-    onError: () => toast({ title: "Failed to log item", variant: "destructive" }),
+    feedback: {
+      success: "Logged",
+      // NSR1 Phase 2 (Diary): the fabricated "likely saved ~£10 vs takeaway" praise is
+      // gone — an invented number and a congratulation on every log (Core Principle 6;
+      // GEA13/8). A plain confirmation; the row is its own receipt.
+      successDescription: "Added to your diary.",
+      failure: "Couldn't log that",
+      failureDescription: "It hasn't been added to your diary. Please try again.",
+    },
   });
 
-  const logMealMut = useMutation({
+  const logMealMut = useTrackedMutation({
     mutationFn: async ({ meal, slot }: { meal: SavedMeal; slot: MealSlot }) => {
       const res = await apiRequest("POST", `/api/food-diary/${date}/log-meal`, {
         mealId: meal.id,
@@ -1367,45 +1416,76 @@ export default function FoodDiaryPage() {
       });
       return res.json() as Promise<{ logged: string[] }>;
     },
-    onSuccess: (data) => {
+    onSuccess: () => {
       qc.invalidateQueries({ queryKey: diaryKey });
       qc.invalidateQueries({ queryKey: ["/api/user-items/recent"] });
       qc.invalidateQueries({ queryKey: ["/api/user-items/frequent"] });
-      qc.invalidateQueries({ queryKey: ["/api/savings/aggregates"] });
-      toast({
-        title: "Meal logged",
-        description: `${data.logged.length} item${data.logged.length !== 1 ? "s" : ""} added - likely saved about £10 vs takeaway.`,
-        duration: 3000,
-      });
     },
-    onError: () => toast({ title: "Failed to log meal", variant: "destructive" }),
+    feedback: {
+      success: "Meal logged",
+      // NSR1 Phase 2 (Diary): fabricated savings praise removed (see above) — a plain count.
+      successDescription: (data) =>
+        `${data.logged.length} item${data.logged.length !== 1 ? "s" : ""} added to your diary.`,
+      failure: "Couldn't log that meal",
+      failureDescription: "It hasn't been added to your diary. Please try again.",
+    },
   });
 
-  const updateEntryMut = useMutation({
+  const updateEntryMut = useTrackedMutation({
     mutationFn: ({ id, name }: { id: number; name: string }) =>
       apiRequest("PATCH", `/api/food-diary/entries/${id}`, { name }),
     onSuccess: () => { qc.invalidateQueries({ queryKey: diaryKey }); setEditingEntry(null); },
-    onError: () => toast({ title: "Failed to update entry", variant: "destructive" }),
+    feedback: {
+      // No success title: the renamed entry is on screen — the row is its own confirmation.
+      failure: "Couldn't rename that entry",
+      failureDescription: "Your diary still shows the name it had before. Please try again.",
+    },
   });
 
-  const deleteEntryMut = useMutation({
+  // PX1-W0 (fnd-px-silent-mutations): deleting a diary entry failed behind "Failed to
+  // delete entry" — the entry stayed on screen and the household was never told whether
+  // it was still in their diary, nor what to do about it (EXP §14 asks for both).
+  const deleteEntryMut = useTrackedMutation({
     mutationFn: (id: number) => apiRequest("DELETE", `/api/food-diary/entries/${id}`),
     onSuccess: () => qc.invalidateQueries({ queryKey: diaryKey }),
-    onError: () => toast({ title: "Failed to delete entry", variant: "destructive" }),
+    feedback: {
+      // No success title: the entry leaves the diary — the day's list is its own confirmation.
+      failure: "Couldn't remove that from your diary",
+      failureDescription: "It's still in your food diary. Please try again.",
+    },
   });
 
-  const prevDay = () => {
-    const d = new Date(date + "T12:00:00");
-    d.setDate(d.getDate() - 1);
-    setDate(toDateStr(d));
+  // Calendar arithmetic on a civil date — no noon anchor, because there is no
+  // instant to protect (architecture § 14, target 8). The retired shape stepped a
+  // noon-anchored local Date and serialised it through UTC, which skipped two days
+  // at UTC+13 and appeared not to move going forward.
+  const stepDay = (delta: number) => {
+    const current = parseCivilDate(date);
+    if (current === null) return;
+    setSelectedDate(formatCivilDate(addCivilDays(current, delta)));
   };
-  const nextDay = () => {
-    const d = new Date(date + "T12:00:00");
-    d.setDate(d.getDate() + 1);
-    setDate(toDateStr(d));
+  const prevDay = () => stepDay(-1);
+  const nextDay = () => stepDay(1);
+  const goToday = () => setSelectedDate(null);
+  const isToday = date === householdTodayStr;
+  const weekDates = useMemo(() => {
+    const selected = parseCivilDate(date);
+    if (!selected) return [];
+    const weekday = new Date(Date.UTC(selected.year, selected.month - 1, selected.day)).getUTCDay();
+    const monday = addCivilDays(selected, -((weekday + 6) % 7));
+    return Array.from({ length: 7 }, (_, index) => formatCivilDate(addCivilDays(monday, index)));
+  }, [date]);
+  const selectedDateParts = parseCivilDate(date);
+  const yearOptions = useMemo(() => {
+    const today = parseCivilDate(householdTodayStr);
+    const lastYear = Math.max(2100, (today?.year ?? 2026) + 10);
+    return Array.from({ length: lastYear - 1900 + 1 }, (_, index) => lastYear - index);
+  }, [householdTodayStr]);
+  const selectMonthYear = (year: number, month: number) => {
+    if (!selectedDateParts) return;
+    const day = Math.min(selectedDateParts.day, new Date(Date.UTC(year, month, 0)).getUTCDate());
+    setSelectedDate(formatCivilDate({ year, month, day }));
   };
-  const goToday = () => setDate(toDateStr(new Date()));
-  const isToday = date === toDateStr(new Date());
 
   const entriesBySlot = useMemo<Record<MealSlot, DiaryEntry[]>>(() => {
     const base: Record<MealSlot, DiaryEntry[]> = {
@@ -1475,81 +1555,24 @@ export default function FoodDiaryPage() {
 
   return (
     <>
-      <WorkspaceHeader
-        title="My Diary"
-        realm="diary"
-        wide
-        contextBar={
-          <div className="flex items-center gap-2 overflow-x-auto no-scrollbar w-full">
-            <div className="flex items-center gap-1 rounded-lg bg-muted/50 p-1 border border-border/40 shrink-0" role="tablist">
+      <WorkspaceHeader title="Diary" realm="diary" wide />
+      <div className={`${pageContainerClass(true)} diary-journal`} data-realm="diary">
+        <h1 className="sr-only">Diary</h1>
+        <div className="diary-photo-actions">
+          <div className="diary-photo-actions-row">
+            <div className="diary-view-tabs" role="tablist" aria-label="Diary views">
               {([
-                { id: "diary", label: "Daily Log", Icon: BookOpen },
+                { id: "diary", label: "Daily Log", Icon: Calendar },
                 { id: "progress", label: "Progress", Icon: TrendingUp },
               ] as const).map(({ id, label, Icon }) => (
-                <button
-                  key={id}
-                  role="tab"
-                  aria-selected={activeTab === id}
+                <button key={id} type="button" role="tab" aria-selected={activeTab === id}
                   onClick={() => setActiveTab(id)}
-                  className={`flex items-center gap-1.5 px-3 py-1 rounded-md text-sm font-medium transition-all ${
-                    activeTab === id
-                      ? "shadow-sm realm-banner-btn"
-                      : "text-muted-foreground hover:text-foreground"
-                  }`}
-                  data-testid={`tab-${id}`}
-                >
-                  <Icon className="h-3.5 w-3.5" />
-                  {label}
+                  className={`diary-view-tab ${activeTab === id ? "diary-view-tab--selected" : ""}`}
+                  data-testid={`tab-${id}`}>
+                  <Icon className="h-3.5 w-3.5" />{label}
                 </button>
               ))}
             </div>
-            {activeTab === "diary" && (
-              <div className="flex items-center gap-1 shrink-0">
-                <button
-                  type="button"
-                  className="flex items-center justify-center h-7 w-7 rounded-md border border-input bg-background hover:bg-accent text-sm"
-                  onClick={prevDay}
-                  data-testid="button-prev-day"
-                >
-                  <ChevronLeft className="h-3.5 w-3.5" />
-                </button>
-                <span className="text-xs font-medium px-2 min-w-[100px] text-center" data-testid="text-diary-date">
-                  {formatDisplayDate(date)}
-                </span>
-                <button
-                  type="button"
-                  className="flex items-center justify-center h-7 w-7 rounded-md border border-input bg-background hover:bg-accent text-sm"
-                  onClick={nextDay}
-                  data-testid="button-next-day"
-                >
-                  <ChevronRight className="h-3.5 w-3.5" />
-                </button>
-                {!isToday && (
-                  <Button variant="ghost" size="sm" className="h-7 text-xs px-2" onClick={goToday} data-testid="button-today">
-                    <Calendar className="h-3 w-3 mr-1" />Today
-                  </Button>
-                )}
-              </div>
-            )}
-            {activeTab === "progress" && (
-              <div className="flex items-center gap-1 shrink-0">
-                {(["week", "month", "year"] as ProgressRange[]).map((r) => (
-                  <Button
-                    key={r}
-                    variant={progressRange === r ? "default" : "outline"}
-                    size="sm"
-                    className="h-7 text-xs capitalize realm-banner-btn px-2.5"
-                    onClick={() => setProgressRange(r)}
-                    data-testid={`button-range-${r}`}
-                  >
-                    {r.charAt(0).toUpperCase() + r.slice(1)}
-                  </Button>
-                ))}
-              </div>
-            )}
-          </div>
-        }
-        actions={
           <DropdownMenu>
             <DropdownMenuTrigger asChild>
               <button
@@ -1557,7 +1580,7 @@ export default function FoodDiaryPage() {
                 aria-label="Diary workspace"
                 data-testid="button-diary-workspace-menu"
               >
-                <img src={thaAppleSrc} alt="" className="h-[34px] w-[34px] object-contain" aria-hidden="true" />
+                <MoreVertical className="h-4 w-4 text-muted-foreground" />
               </button>
             </DropdownMenuTrigger>
             <DropdownMenuContent align="end" className="w-52">
@@ -1576,68 +1599,101 @@ export default function FoodDiaryPage() {
               </DropdownMenuItem>
             </DropdownMenuContent>
           </DropdownMenu>
-        }
-      />
-      <div className="max-w-screen-2xl 3xl:max-w-[1920px] mx-auto px-4 sm:px-6 lg:px-8 pt-4 sm:pt-6" data-realm="diary">
-
-        {/* UPF awareness banner */}
-        {!upfDismissed && (
-          <div className="flex items-center gap-3 rounded-lg border border-primary/20 bg-primary/5 px-3 py-2 mb-3">
-            <img src={thaAppleSrc} alt="" className="h-5 w-5 object-contain shrink-0" />
-            <div className="flex-1 min-w-0">
-              <span className="text-xs text-foreground/80">
-                <strong className="font-medium">Want to eat less processed food?</strong>{" "}
-                Awareness beats restriction.{" "}
-                <UPFInfoModal trigger={<span className="underline underline-offset-2 cursor-pointer text-primary hover:text-primary/80 transition-colors">Learn our approach →</span>} />
-              </span>
+          </div>
+          {activeTab === "progress" && (
+            <div className="diary-progress-ranges" aria-label="Progress period">
+              {(["week", "month", "year"] as ProgressRange[]).map((r) => (
+                <Button key={r} variant={progressRange === r ? "default" : "outline"} size="sm"
+                  className="h-7 text-xs capitalize realm-banner-btn px-2.5"
+                  onClick={() => setProgressRange(r)} data-testid={`button-range-${r}`}>
+                  {r.charAt(0).toUpperCase() + r.slice(1)}
+                </Button>
+              ))}
             </div>
-            <button
-              className="shrink-0 text-muted-foreground hover:text-foreground transition-colors"
-              onClick={() => setUpfDismissed(true)}
-              aria-label="Dismiss"
-            >
-              <X className="h-3.5 w-3.5" />
-            </button>
+          )}
+        </div>
+        {activeTab === "diary" && (
+          <div className="diary-journal-content diary-date-sheet" aria-label="Choose a diary day">
+            <div className="diary-date-heading">
+              <div className="diary-month-year">
+                <select aria-label="Diary month" data-testid="select-diary-month" value={selectedDateParts?.month ?? 1}
+                  onChange={(event) => selectMonthYear(selectedDateParts?.year ?? 2026, Number(event.target.value))}>
+                  {Array.from({ length: 12 }, (_, index) => <option key={index + 1} value={index + 1}>{new Date(Date.UTC(2020, index, 1)).toLocaleDateString("en-GB", { month: "long", timeZone: "UTC" })}</option>)}
+                </select>
+                <select aria-label="Diary year" data-testid="select-diary-year" value={selectedDateParts?.year ?? 2026}
+                  onChange={(event) => selectMonthYear(Number(event.target.value), selectedDateParts?.month ?? 1)}>
+                  {yearOptions.map((year) => <option key={year} value={year}>{year}</option>)}
+                </select>
+                {!isToday && <Button variant="ghost" size="sm" className="diary-today" onClick={goToday} data-testid="button-today">Today</Button>}
+              </div>
+              <div className="diary-week-strip">
+                <button type="button" className="diary-date-arrow" onClick={prevDay} aria-label="Previous day" data-testid="button-prev-day"><ChevronLeft className="h-4 w-4" /></button>
+                {weekDates.map((day) => {
+                  const parts = parseCivilDate(day);
+                  if (!parts) return null;
+                  const label = new Date(Date.UTC(parts.year, parts.month - 1, parts.day)).toLocaleDateString("en-GB", { weekday: "short", timeZone: "UTC" });
+                  return <button key={day} type="button" className={`diary-day ${day === date ? "diary-day--selected" : ""}`} aria-current={day === date ? "date" : undefined} aria-label={formatDisplayDate(day)} onClick={() => setSelectedDate(day)}><span>{label}</span><strong>{parts.day}</strong></button>;
+                })}
+                <button type="button" className="diary-date-arrow" onClick={nextDay} aria-label="Next day" data-testid="button-next-day"><ChevronRight className="h-4 w-4" /></button>
+              </div>
+            </div>
+            {!isLoading && !diaryError && showHealthSnapshot && profile && (
+              <div className="diary-health-strip"><HealthSnapshot profile={profile} /></div>
+            )}
+            <span className="sr-only" data-testid="text-diary-date">{formatDisplayDate(date)}</span>
           </div>
         )}
+
+        {/* PRESENCE1: a dismissible banner stood here — "Want to eat less
+            processed food? Awareness beats restriction. Learn our approach →"
+            — on the page where a household records what they fed their
+            children. It was well meant and gently phrased, and it was still a
+            stranger's opinion opening a family's diary, in a room that has no
+            speaker (GEA8, GEA9). It also asked a question the household had not
+            asked, on their most exposed surface, and its dismissal was never
+            persisted, so it returned on every reload — the household could not
+            actually decline it.
+
+            The approach it linked to is not lost, but nor was it left orphaned:
+            removing this banner left UPFInfoModal with no consumer anywhere in
+            the client, so PRESENCE1 rehomed it to the Profile's "UPF Preference"
+            row — the place a household opens when they are already asking the
+            question. Pulled, not pushed (GEA18: the predecessor is retired in
+            the same change, not left unadopted). */}
 
       {/* ── Daily Log ────────────────────────────────────────────── */}
       {activeTab === "diary" && (
         isLoading ? (
-          <div className="flex items-center justify-center py-12">
-            <Loader2 className="h-6 w-6 animate-spin text-muted-foreground" />
+          /* UINORTH1 — the canonical loading owner (UIA §12 "shape before spin",
+             §17): row-shaped placeholders mirror the day's log slots that are
+             arriving, in place of a centred spinner. */
+          <div className="space-y-3 py-2" aria-busy="true" aria-label="Loading your diary for this day">
+            {Array.from({ length: 4 }).map((_, i) => (
+              <Skeleton key={i} className="h-20 w-full rounded-xl" />
+            ))}
           </div>
+        ) : diaryError ? (
+          // PROD1 — tested BEFORE the slots render, for the same load-bearing
+          // reason as in the Shopping room: on error every slot is empty, and the
+          // "Nothing added yet" copy would otherwise tell the household they logged
+          // nothing on a day they did.
+          <LoadError
+            what="your diary for this day"
+            onRetry={() => refetchDiary()}
+            description="Nothing has been lost — what you logged is safe. This is a problem at our end."
+            data-testid="error-diary"
+          />
         ) : (
           <>
-            {/* ── Health Snapshot ──────────────────────────────── */}
-            {showHealthSnapshot && profile && (
-              <div className="mb-4">
-                <HealthSnapshot profile={profile} />
-              </div>
-            )}
-
-            {/* ── Savings Card ─────────────────────────────────── */}
-            {savingsAggregates && savingsAggregates.thisMonthTotal > 0 && (
-              <div className="mb-4">
-                <SavingsCard aggregates={savingsAggregates} />
-              </div>
-            )}
-
-            <div className="lg:gap-4 lg:grid lg:grid-cols-[minmax(0,1fr)_280px_220px]">
+            <div className="diary-journal-content diary-agenda" aria-label="Entries for the selected day">
               {/* ── Left: meal slots ──────────────────────────────── */}
-              <div className="space-y-3">
-                <FirstVisitHint
-                  areaKey="diary"
-                  message="Log what you eat each day. Tap Add on any meal slot to record food - your entries build a clearer picture of your habits over time."
-                />
+              <div className="space-y-3 diary-meals">
+                <div className="diary-agenda-heading"><span>Meals & drinks</span><span>{formatDisplayDate(date)}</span></div>
+                {/* NSR1 Phase 2 (Diary): "Better choices today, stronger health over time."
+                    removed — room-voice coaching over a family's food (GEA8/21). The diary
+                    records the day; it does not counsel about it. */}
 
-                {(diary?.entries?.length ?? 0) > 0 && (
-                  <p className="text-xs text-muted-foreground/60 px-0.5">
-                    Better choices today, stronger health over time.
-                  </p>
-                )}
-
-                <div className="border border-border rounded-lg overflow-hidden divide-y divide-border">
+                <div className="border border-border/70 rounded-lg overflow-hidden divide-y divide-border/60">
                   {SLOTS.map(({ key, label, icon: Icon }) => {
                     const slotEntries = entriesBySlot[key];
                     const isExpanded = expandedSlots.has(key);
@@ -1656,9 +1712,15 @@ export default function FoodDiaryPage() {
                               <Badge variant="secondary" className="ml-1 text-[10px] h-4 px-1.5 shrink-0" data-testid={`badge-count-${key}`}>
                                 {slotEntries.length}
                               </Badge>
-                            ) : (
-                              <span className="text-xs text-muted-foreground/35 ml-1" data-testid={`text-empty-${key}`}>Empty</span>
-                            )}
+                            ) : null}
+                            {/* PRESENCE1: an "Empty" label stood here. With five
+                                meal slots, a household opening their diary was
+                                told five times, before they had done anything,
+                                that they had not filled the form in. The row is
+                                simply quiet now — the Add button already says
+                                what can be done, and a quiet row reads as a room
+                                at rest rather than a form with gaps in it
+                                (§ 15.1: restraint, not absence). */}
                             <ChevronDown className={`h-3.5 w-3.5 text-muted-foreground/40 ml-auto mr-0.5 transition-transform duration-150 ${isExpanded ? "rotate-180" : ""}`} />
                           </button>
                           <Button
@@ -1674,7 +1736,7 @@ export default function FoodDiaryPage() {
                         {isExpanded && (
                           <div className="px-3 pb-2.5 pt-1.5 bg-muted/10 space-y-1 border-t border-border/40">
                             {slotEntries.length === 0 && (
-                              <p className="text-xs text-muted-foreground/50 py-0.5">Nothing added yet - tap Add to log something.</p>
+                              <p className="text-xs text-muted-foreground/50 py-0.5">Nothing here yet.</p>
                             )}
                             {slotEntries.map((entry) => {
                               const isEditing = editingEntry?.id === entry.id;
@@ -1685,6 +1747,7 @@ export default function FoodDiaryPage() {
                                       <Input
                                         value={editingEntry.name}
                                         onChange={(e) => setEditingEntry({ ...editingEntry, name: e.target.value })}
+                                        aria-label="Entry name"
                                         className="h-7 text-sm flex-1"
                                         autoFocus
                                         onKeyDown={(e) => {
@@ -1693,10 +1756,10 @@ export default function FoodDiaryPage() {
                                         }}
                                         data-testid={`input-edit-entry-${entry.id}`}
                                       />
-                                      <Button size="icon" variant="ghost" className="h-6 w-6" onClick={() => updateEntryMut.mutate({ id: entry.id, name: editingEntry.name })} data-testid={`button-save-entry-${entry.id}`}>
+                                      <Button size="icon" variant="ghost" className="h-6 w-6" onClick={() => updateEntryMut.mutate({ id: entry.id, name: editingEntry.name })} aria-label="Save entry" data-testid={`button-save-entry-${entry.id}`}>
                                         <Check className="h-3 w-3 text-primary" />
                                       </Button>
-                                      <Button size="icon" variant="ghost" className="h-6 w-6" onClick={() => setEditingEntry(null)}>
+                                      <Button size="icon" variant="ghost" className="h-6 w-6" onClick={() => setEditingEntry(null)} aria-label="Cancel editing entry">
                                         <X className="h-3 w-3" />
                                       </Button>
                                     </>
@@ -1706,11 +1769,11 @@ export default function FoodDiaryPage() {
                                       {entry.sourceType === "copied_from_planner" && (
                                         <Badge variant="outline" className="text-[10px] py-0 px-1 text-muted-foreground border-muted-foreground/30 shrink-0">Planner</Badge>
                                       )}
-                                      <div className="opacity-0 group-hover:opacity-100 transition-opacity flex items-center gap-0.5 shrink-0">
-                                        <Button size="icon" variant="ghost" className="h-6 w-6" onClick={() => setEditingEntry({ id: entry.id, name: entry.name })} data-testid={`button-edit-entry-${entry.id}`}>
+                                      <div className="hover-reveal group-hover:opacity-100 transition-opacity flex items-center gap-0.5 shrink-0">
+                                        <Button size="icon" variant="ghost" className="h-6 w-6" onClick={() => setEditingEntry({ id: entry.id, name: entry.name })} aria-label="Edit entry" data-testid={`button-edit-entry-${entry.id}`}>
                                           <Pencil className="h-3 w-3" />
                                         </Button>
-                                        <Button size="icon" variant="ghost" className="h-6 w-6 hover:text-destructive" onClick={() => deleteEntryMut.mutate(entry.id)} data-testid={`button-delete-entry-${entry.id}`}>
+                                        <Button size="icon" variant="ghost" className="h-6 w-6 hover:text-destructive" onClick={() => deleteEntryMut.mutate(entry.id)} aria-label="Delete entry" data-testid={`button-delete-entry-${entry.id}`}>
                                           <Trash2 className="h-3 w-3" />
                                         </Button>
                                       </div>
@@ -1739,7 +1802,7 @@ export default function FoodDiaryPage() {
               </div>
 
               {/* ── Middle: Daily Signals ─────────────────────────── */}
-              <div className="mt-4 lg:mt-0">
+              <div className="diary-signals">
                 <DailySignalsPanel
                   metrics={diary?.metrics ?? null}
                   date={date}
@@ -1751,11 +1814,8 @@ export default function FoodDiaryPage() {
                   onCustomDefsChange={updateCustomDefs}
                   onWeightSaved={(kg) => updateProfileMutation.mutate({ weightKg: kg })}
                 />
-              </div>
-
-              {/* ── Right: Looking Forward ────────────────────────── */}
-              <div className="mt-3 lg:mt-0">
-                <LookingForwardWidget />
+                {/* ── Looking Forward ────────────────────────── */}
+                <LookingForwardWidget zone={householdZone} />
               </div>
             </div>
 
@@ -1765,19 +1825,24 @@ export default function FoodDiaryPage() {
 
       {/* ── Progress Tab ─────────────────────────────────────────── */}
       {activeTab === "progress" && (
-        <div className="space-y-5">
+        <div className="diary-journal-content diary-progress">
           {trends.length < 2 ? (
-            <div className="text-center py-16 space-y-2" data-testid="text-empty-trends">
-              <TrendingUp className="h-10 w-10 mx-auto text-muted-foreground/30" />
-              <p className="text-sm font-medium text-muted-foreground">When things drift, we help you find your way back - simply.</p>
-              <p className="text-xs text-muted-foreground/60">Record a few days to start seeing useful patterns emerge.</p>
-            </div>
+            /* UINORTH1 — the canonical empty-state owner (UIA §17), variant "empty".
+               Copy preserved verbatim (PRESENCE1); only the container is re-homed
+               onto the house's one empty treatment. */
+            <EmptyState
+              variant="empty"
+              icon={TrendingUp}
+              title="Not enough recorded yet"
+              description="Record a few days to start seeing useful patterns emerge."
+              data-testid="text-empty-trends"
+            />
           ) : (
             <>
-              <div className="flex items-start gap-2 px-3 py-2.5 rounded-md bg-primary/5 border border-primary/15" data-testid="text-insight">
-                <Sparkles className="h-4 w-4 text-primary flex-shrink-0 mt-0.5" />
-                <p className="text-sm text-foreground/80">{getInsightText(trends, progressRange)}</p>
-              </div>
+              {/* NSR1 Phase 2 (Diary): the authored "insight" line is removed — coaching keyed
+                  to logging consistency (advice is the Companion's, GEA8/9/22; rewarding logging
+                  frequency is engagement, GEA3). The progress view reports the household's own
+                  metrics and interprets none of them. */}
 
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-2" data-testid="progress-stats">
                 <MetricStatCard label="Current Weight" value={latestMetrics?.weightKg ?? null} unit="kg" />
@@ -1795,13 +1860,13 @@ export default function FoodDiaryPage() {
                   {latestMetrics.moodApples != null && (
                     <div className="flex items-center gap-2">
                       <span className="text-xs text-muted-foreground">Latest Mood</span>
-                      <ThaAppleScoreDisplay value={latestMetrics.moodApples} />
+                      <HowYouFeltDisplay value={latestMetrics.moodApples} />
                     </div>
                   )}
                   {latestMetrics.energyApples != null && (
                     <div className="flex items-center gap-2">
                       <span className="text-xs text-muted-foreground">Latest Energy</span>
-                      <ThaAppleScoreDisplay value={latestMetrics.energyApples} />
+                      <HowYouFeltDisplay value={latestMetrics.energyApples} />
                     </div>
                   )}
                 </div>
@@ -1813,7 +1878,7 @@ export default function FoodDiaryPage() {
                     <Weight className="h-4 w-4 text-muted-foreground" />
                     Weight (kg)
                   </p>
-                  <ResponsiveContainer width="100%" height={170}>
+                  <ResponsiveContainer width="100%" height={145}>
                     <LineChart data={trendChartData} margin={{ top: 4, right: 8, bottom: 4, left: 0 }}>
                       <CartesianGrid strokeDasharray="3 3" stroke="hsl(var(--border))" />
                       <XAxis dataKey="date" tick={{ fontSize: 10 }} stroke="hsl(var(--muted-foreground))" />
@@ -1831,7 +1896,7 @@ export default function FoodDiaryPage() {
                     <TrendingUp className="h-4 w-4 text-muted-foreground" />
                     BMI
                   </p>
-                  <ResponsiveContainer width="100%" height={170}>
+                  <ResponsiveContainer width="100%" height={145}>
                     <LineChart data={trendChartData} margin={{ top: 4, right: 8, bottom: 4, left: 0 }}>
                       <CartesianGrid strokeDasharray="3 3" stroke="hsl(var(--border))" />
                       <XAxis dataKey="date" tick={{ fontSize: 10 }} stroke="hsl(var(--muted-foreground))" />
@@ -1849,7 +1914,7 @@ export default function FoodDiaryPage() {
                     <Zap className="h-4 w-4 text-muted-foreground" />
                     Mood, Energy & Sleep
                   </p>
-                  <ResponsiveContainer width="100%" height={190}>
+                  <ResponsiveContainer width="100%" height={160}>
                     <LineChart data={trendChartData} margin={{ top: 4, right: 8, bottom: 4, left: 0 }}>
                       <CartesianGrid strokeDasharray="3 3" stroke="hsl(var(--border))" />
                       <XAxis dataKey="date" tick={{ fontSize: 10 }} stroke="hsl(var(--muted-foreground))" />
@@ -1857,13 +1922,13 @@ export default function FoodDiaryPage() {
                       <Tooltip contentStyle={{ fontSize: 12 }} />
                       <Legend wrapperStyle={{ fontSize: 11 }} />
                       {trendChartData.some((d) => d.mood != null) && (
-                        <Line type="monotone" dataKey="mood" name="Mood" stroke="#e88c4a" strokeWidth={2} dot={false} connectNulls />
+                        <Line type="monotone" dataKey="mood" name="Mood" stroke="hsl(var(--secondary))" strokeWidth={2} dot={false} connectNulls />
                       )}
                       {trendChartData.some((d) => d.energy != null) && (
-                        <Line type="monotone" dataKey="energy" name="Energy" stroke="#5aad6f" strokeWidth={2} dot={false} connectNulls />
+                        <Line type="monotone" dataKey="energy" name="Energy" stroke="hsl(var(--primary))" strokeWidth={2} dot={false} connectNulls />
                       )}
                       {trendChartData.some((d) => d.sleep != null) && (
-                        <Line type="monotone" dataKey="sleep" name="Sleep (hrs)" stroke="#7c9fcb" strokeWidth={2} dot={false} connectNulls />
+                        <Line type="monotone" dataKey="sleep" name="Sleep (hrs)" stroke="hsl(var(--muted-foreground))" strokeWidth={2} dot={false} connectNulls />
                       )}
                     </LineChart>
                   </ResponsiveContainer>

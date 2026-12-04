@@ -15,8 +15,13 @@ import {
   FlaskConical, Leaf, AlertTriangle, Home,
   CheckCircle2, ClipboardList, ShoppingCart, ShoppingBag, Clock,
   RefreshCw, Scale, Search, ScanLine, Maximize2, Minimize2,
-  Download, ExternalLink, Trash2, Columns2, Copy, Store, Check, Plus,
+  Download, ExternalLink, Trash2, Copy, Store, Check, Plus,
   Loader2, Sparkles, Mic, Camera, ImageUp, RotateCcw, X,
+  // PROD1 — the mark for "a filter is hiding this", distinct from ShoppingCart's
+  // "there is genuinely nothing here". The icon carries the difference too, so the
+  // two absences are never mistaken for each other at a glance.
+  Filter,
+  MoreVertical,
 } from "lucide-react";
 import { api, buildUrl } from "@shared/routes";
 import { apiRequest } from "@/lib/queryClient";
@@ -24,13 +29,27 @@ import { parseIngredient } from "@shared/parse-ingredient";
 import { useToast } from "@/hooks/use-toast";
 import { formatItemDisplay, formatQuantityMetric, formatQuantityImperial, getLiquidDisplayMl } from "@/lib/unit-display";
 import { deriveQuantityConfidence } from "@/lib/quantity-confidence";
-import ScoreBadge from "@/components/ui/score-badge";
+import AppleRating from "@/components/AppleRating";
 import { canShowScoreForItem } from "@/lib/basket-item-classifier";
-import type { ShoppingListItem, IngredientSource } from "@shared/schema";
+import type { ShoppingListItem, IngredientSource, ProductMatch } from "@shared/schema";
+import { estimateFallbackPrice } from "@shared/price-estimates";
 import type { HouseholdEater } from "@shared/household-eater";
 import { WorkspaceAnalyserSheet } from "@/components/WorkspaceAnalyserSheet";
-import { WorkspaceHeader } from "@/components/workspace-header";
-import thaAppleSrc from "@/assets/icons/tha-apple.png";
+// PROD1 — adopt the canonical owner of "there is nothing here"
+// (`components/ui/empty-state.tsx`, PX1-W4.8). This room hand-rolled five
+// absences as bare `<p>` tags, and — the reason this matters beyond consistency —
+// rendered TWO DIFFERENT TRUTHS identically: "your list is empty" (nothing exists
+// yet) and "no items match this filter" (things exist; your filter hides them).
+// A household reading the second one as the first believes it has lost its
+// shopping list. EmptyState's `variant` discriminator makes that confusion
+// structurally impossible.
+import { EmptyState } from "@/components/ui/empty-state";
+import { Skeleton } from "@/components/ui/skeleton";
+// PROD1 — the canonical error presentation, adopted as the PAIR of EmptyState.
+// Adopting one without the other is what turned a server outage into a confident,
+// well-designed lie about the household's own data.
+import { LoadError } from "@/components/ui/load-error";
+import { pageContainerClass } from "@/components/workspace-header";
 import {
   Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter,
 } from "@/components/ui/dialog";
@@ -38,6 +57,8 @@ import {
   Select, SelectContent, SelectItem, SelectTrigger, SelectValue,
 } from "@/components/ui/select";
 import { Button } from "@/components/ui/button";
+import { Card } from "@/components/ui/card";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import RetailerLogo from "@/components/RetailerLogo";
 import { CameraModal } from "@/components/camera-modal";
 import { ShoppingListScanReview, type ShoppingListScanData } from "@/components/ShoppingListScanReview";
@@ -90,6 +111,10 @@ const SHOPPING_UNITS: { value: string; label: string }[] = [
 type WorkspaceMode = "add" | "review" | "prep" | "shop";
 
 type WorkspaceItem = ShoppingListItem & {
+  /** Underlying shopping rows represented by one visible ingredient row. */
+  duplicateItemIds?: number[];
+  /** Preserves distinct quantities when the stored measures cannot be converted safely. */
+  groupedQuantityLabel?: string;
   addedByDisplayName?: string | null;
   sources?: Array<{
     mealId: number;
@@ -119,6 +144,11 @@ type PrepAction =
 
 type SourceFilter = "all" | "planned" | "extras" | "home" | "quick_list";
 type SortOrder = "default" | "apple_score" | "price" | "item" | "item_category";
+/** SHOP3 — canonical here now that the duplicate Shopping surface is retired. */
+type PriceTier = "budget" | "standard" | "premium" | "organic";
+/** A saved household staple from the `shopping_list_extras` table. */
+type ShoppingExtra = { id: number; name: string; category: string; alwaysAdd: boolean; inBasket: boolean };
+const PRICE_TIERS: readonly PriceTier[] = ["budget", "standard", "premium", "organic"] as const;
 
 type PrepSummary = {
   pantryTotal: number;
@@ -267,63 +297,6 @@ function capitalizeWords(str: string): string {
   return str.replace(/\b\w/g, (c) => c.toUpperCase());
 }
 
-// ── Store category grouping ────────────────────────────────────────────────────
-
-const STORE_CATEGORY_ORDER = [
-  "fruit_veg", "dairy_eggs", "meat", "fish", "bakery", "grains",
-  "pantry", "tinned", "condiments", "herbs", "oils", "nuts",
-  "legumes", "snacks", "frozen", "drinks", "ready_meals", "household", "other",
-];
-
-const STORE_CATEGORY_DISPLAY: Record<string, string> = {
-  fruit_veg:  "Fruit & Vegetables",
-  dairy_eggs: "Dairy & Eggs",
-  meat:       "Meat & Poultry",
-  fish:       "Fish & Seafood",
-  bakery:     "Bakery",
-  grains:     "Grains & Cereals",
-  pantry:     "Pantry Staples",
-  tinned:     "Tinned & Canned",
-  condiments: "Condiments & Sauces",
-  herbs:      "Herbs & Spices",
-  oils:       "Oils & Vinegars",
-  nuts:       "Nuts & Seeds",
-  legumes:    "Pulses & Legumes",
-  snacks:     "Snacks",
-  frozen:     "Frozen",
-  drinks:     "Drinks",
-  ready_meals:"Ready Meals",
-  household:  "Household",
-  other:      "Other",
-};
-
-function getStoreCategoryKey(item: WorkspaceItem): string {
-  const raw = (item.category ?? "other").toLowerCase();
-  if (raw === "fruit" || raw === "produce") return "fruit_veg";
-  if (raw === "dairy" || raw === "eggs" || raw === "dairy-eggs") return "dairy_eggs";
-  return STORE_CATEGORY_DISPLAY[raw] ? raw : "other";
-}
-
-// Partition items into in-store category groups, ordered by STORE_CATEGORY_ORDER.
-// Uncategorised items fall under "other" so they always remain visible.
-function groupByStoreCategory(
-  items: WorkspaceItem[],
-): { key: string; label: string; items: WorkspaceItem[] }[] {
-  const map = new Map<string, WorkspaceItem[]>();
-  for (const item of items) {
-    const key = getStoreCategoryKey(item);
-    if (!map.has(key)) map.set(key, []);
-    map.get(key)!.push(item);
-  }
-  return STORE_CATEGORY_ORDER
-    .filter((key) => map.has(key))
-    .map((key) => ({
-      key,
-      label: STORE_CATEGORY_DISPLAY[key] ?? "Other",
-      items: map.get(key)!,
-    }));
-}
-
 function applySortOrder(items: WorkspaceItem[], order: SortOrder): WorkspaceItem[] {
   if (order === "default") return items;
   const arr = [...items];
@@ -341,8 +314,20 @@ function applySortOrder(items: WorkspaceItem[], order: SortOrder): WorkspaceItem
       if (b.matchedPrice == null) return -1;
       return a.matchedPrice - b.matchedPrice;
     });
-  } else if (order === "item" || order === "item_category") {
+  } else if (order === "item") {
     arr.sort((a, b) => a.productName.localeCompare(b.productName, undefined, { sensitivity: "base" }));
+  } else if (order === "item_category") {
+    const categoryOrder = ["fruit_veg", "dairy_eggs", "meat", "fish", "bakery", "grains", "pantry", "tinned", "condiments", "herbs", "oils", "nuts", "legumes", "snacks", "frozen", "drinks", "ready_meals", "household", "other"];
+    const categoryKey = (item: WorkspaceItem) => {
+      const raw = (item.category ?? "other").toLowerCase();
+      if (raw === "fruit" || raw === "produce") return "fruit_veg";
+      if (raw === "dairy" || raw === "eggs" || raw === "dairy-eggs") return "dairy_eggs";
+      return categoryOrder.includes(raw) ? raw : "other";
+    };
+    arr.sort((a, b) => {
+      const categoryDelta = categoryOrder.indexOf(categoryKey(a)) - categoryOrder.indexOf(categoryKey(b));
+      return categoryDelta || a.productName.localeCompare(b.productName, undefined, { sensitivity: "base" });
+    });
   }
   return arr;
 }
@@ -388,7 +373,7 @@ function getOperationalHint(
     if (prepState?.pantryDecision === "need_to_buy") {
       return null;
     }
-    return { text: "Have you run out of this?", tone: "amber" };
+    return { text: "May already be in your larder", tone: "amber" };
   }
 
   if (prepState?.quantityDecision === "accepted") {
@@ -466,6 +451,7 @@ function PrepActionPanel({
               type="number"
               min="0"
               step="any"
+              aria-label="Quantity to buy"
               value={prepState.editValue ?? (item.quantityValue?.toString() ?? "")}
               onChange={(e) => onPrepAction({ type: "editValue", value: e.target.value })}
               className="w-24 text-sm px-2.5 py-2 rounded-lg border border-border bg-background focus:outline-none focus:ring-2 focus:ring-primary/30"
@@ -567,6 +553,7 @@ function PrepActionPanel({
               type="number"
               min="0"
               step="any"
+              aria-label="Quantity"
               value={prepState.editValue ?? (item.quantityValue?.toString() ?? "")}
               onChange={(e) => onPrepAction({ type: "editValue", value: e.target.value })}
               className="w-24 text-sm px-2.5 py-2 rounded-lg border border-border bg-background focus:outline-none focus:ring-2 focus:ring-primary/30"
@@ -653,6 +640,8 @@ function WorkspaceRow({
   onAddItem,
   onConfirmSuggestions,
   onUpdateMeasurement,
+  onRemoveItem,
+  priceInfo,
 }: {
   item: WorkspaceItem;
   sources: IngredientSource[];
@@ -670,6 +659,12 @@ function WorkspaceRow({
   onAddItem?: (name: string) => void;
   onConfirmSuggestions?: (picks: string[]) => void;
   onUpdateMeasurement?: (qty: number | null, unit: string | null) => void;
+  /** Remove this item from the shopping list entirely. */
+  onRemoveItem?: () => void;
+  /** SHOP3 — price for this line at its effective tier. `price: null` means
+   *  no match was found; an estimate is flagged so it is never read as a
+   *  matched price. */
+  priceInfo?: { price: number | null; isEstimate: boolean; onCompare: () => void };
 }) {
   const [editVal, setEditVal] = useState("");
   const [editMode, setEditMode] = useState(false);
@@ -677,6 +672,31 @@ function WorkspaceRow({
   const [qtyEditMode, setQtyEditMode] = useState(false);
   const [qtyEditQty, setQtyEditQty] = useState("");
   const [qtyEditUnit, setQtyEditUnit] = useState("");
+  const [recipeContextOpen, setRecipeContextOpen] = useState(false);
+  const recipeContextCloseTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => () => {
+    if (recipeContextCloseTimer.current) clearTimeout(recipeContextCloseTimer.current);
+  }, []);
+
+  const sourceMealNames = Array.from(
+    new Map(
+      sources
+        .filter((source) => source.mealName.trim())
+        .map((source) => [source.mealId, source.mealName.trim()] as const),
+    ).values(),
+  );
+
+  function keepRecipeContextOpen() {
+    if (recipeContextCloseTimer.current) clearTimeout(recipeContextCloseTimer.current);
+    recipeContextCloseTimer.current = null;
+    setRecipeContextOpen(true);
+  }
+
+  function scheduleRecipeContextClose() {
+    if (recipeContextCloseTimer.current) clearTimeout(recipeContextCloseTimer.current);
+    recipeContextCloseTimer.current = setTimeout(() => setRecipeContextOpen(false), 120);
+  }
 
   // Parse suggestions once at component scope — used by both inline strip and expanded pane
   const isAmbiguous = item.reviewReason === "ambiguous_term";
@@ -745,9 +765,10 @@ function WorkspaceRow({
   const effectiveShopState = shopState ?? "need";
   const shopConfig = SHOP_STATE_CONFIG[effectiveShopState];
   const qtyLabel = (() => {
+    if (item.groupedQuantityLabel) return item.groupedQuantityLabel;
     // Primary path: structured quantity + unit → canonical formatter
     if (item.quantityValue != null && item.unit && item.unit !== "descriptive") {
-      const display = formatItemDisplay(item.productName, item.quantityValue, item.unit, measurementPref);
+      const display = formatItemDisplay(item.productName, item.quantityValue, item.unit, measurementPref, item.quantityInGrams);
       // split on em-dash separator; rejoin in case name contains em-dash
       const parts = display.split("—");
       return parts.length > 1 ? parts.slice(1).join("—").trim() : "";
@@ -816,6 +837,7 @@ function WorkspaceRow({
               checked={item.checked || false}
               onCheckedChange={(v) => onToggleChecked(!!v)}
               className="border-primary/50 data-[state=checked]:bg-primary data-[state=checked]:text-primary-foreground"
+              aria-label={`Mark ${item.productName} as done`}
               data-testid={`ws-checkbox-${item.id}`}
             />
           )}
@@ -824,13 +846,51 @@ function WorkspaceRow({
         {/* ── Row 1, Col 2: Item name + qty chip ── */}
         <div className="flex-1 min-w-0">
           <div className="flex items-baseline gap-1.5 min-w-0 flex-wrap">
-            <span className={`text-sm font-semibold leading-snug ${
-              shopMode
-                ? effectiveShopState !== "need" ? "text-muted-foreground" : "text-foreground"
-                : item.checked ? "line-through text-muted-foreground" : "text-foreground"
-            }`}>
-              {capitalizeWords(item.productName)}
-            </span>
+            {sourceMealNames.length > 0 ? (
+              <Popover open={recipeContextOpen} onOpenChange={setRecipeContextOpen}>
+                <PopoverTrigger asChild>
+                  <button
+                    type="button"
+                    onMouseEnter={keepRecipeContextOpen}
+                    onMouseLeave={scheduleRecipeContextClose}
+                    className={`text-sm font-medium italic leading-snug text-left rounded-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50 hover:underline decoration-dotted underline-offset-2 ${
+                      shopMode
+                        ? effectiveShopState !== "need" ? "text-muted-foreground" : "text-foreground"
+                        : item.checked ? "line-through text-muted-foreground" : "text-foreground"
+                    }`}
+                    aria-label={`Show meals that need ${item.productName}`}
+                    data-testid={`recipe-context-trigger-${item.id}`}
+                  >
+                    {capitalizeWords(item.productName)}
+                  </button>
+                </PopoverTrigger>
+                <PopoverContent
+                  align="start"
+                  side="bottom"
+                  sideOffset={0}
+                  onMouseEnter={keepRecipeContextOpen}
+                  onMouseLeave={scheduleRecipeContextClose}
+                  className="w-64 p-3"
+                  aria-label={`Meals that need ${item.productName}`}
+                  data-testid={`recipe-context-popup-${item.id}`}
+                >
+                  <p className="mb-1.5 text-xs font-semibold text-foreground">Needed for</p>
+                  <ul className="space-y-1 text-sm text-muted-foreground">
+                    {sourceMealNames.map((mealName, index) => (
+                      <li key={`${mealName}-${index}`}>{mealName}</li>
+                    ))}
+                  </ul>
+                </PopoverContent>
+              </Popover>
+            ) : (
+              <span className={`text-sm font-medium italic leading-snug ${
+                shopMode
+                  ? effectiveShopState !== "need" ? "text-muted-foreground" : "text-foreground"
+                  : item.checked ? "line-through text-muted-foreground" : "text-foreground"
+              }`}>
+                {capitalizeWords(item.productName)}
+              </span>
+            )}
             {/* Qty — edit controls inline when editing, chip when not */}
             {qtyEditMode && !item.checked ? (
               <>
@@ -847,11 +907,13 @@ function WorkspaceRow({
                   className="w-16 h-8 text-xs px-2 rounded-md border border-border bg-background focus:outline-none focus:ring-1 focus:ring-primary/30 tabular-nums shrink-0"
                   autoFocus
                   placeholder="qty"
+                  aria-label="Quantity"
                 />
                 <select
                   value={qtyEditUnit}
                   onChange={(e) => setQtyEditUnit(e.target.value)}
                   className="h-8 text-xs pl-2 pr-6 rounded-md border border-border bg-background focus:outline-none focus:ring-1 focus:ring-primary/30 cursor-pointer shrink-0"
+                  aria-label="Unit"
                 >
                   {SHOPPING_UNITS.map((u) => (
                     <option key={u.value} value={u.value}>{u.label}</option>
@@ -903,7 +965,7 @@ function WorkspaceRow({
          (hint && !item.checked && !shopMode) ? (
           <div className="col-start-2 flex items-center gap-2 min-w-0 sm:hidden">
             {canShowScoreForItem(item) && item.thaRating != null && (shopMode || !item.checked) && (
-              <ScoreBadge score={item.thaRating} size={20} />
+              <AppleRating rating={item.thaRating} sizePx={20} showTooltip={false} animate={false} />
             )}
             {hint && !item.checked && !shopMode && (
               <div className="flex items-center gap-1 min-w-0 overflow-hidden">
@@ -994,12 +1056,43 @@ function WorkspaceRow({
               </button>
             ) : null
           )}
+          {/* SHOP3 — price for this line. Tap to compare across shops. */}
+          {priceInfo && (
+            <button
+              type="button"
+              onClick={priceInfo.onCompare}
+              className="flex items-center gap-1 tabular-nums text-xs px-1.5 py-1 rounded-md hover:bg-muted/60 transition-colors whitespace-nowrap"
+              aria-label={priceInfo.price != null ? `Compare prices, £${priceInfo.price.toFixed(2)}` : "Compare prices"}
+              data-testid={`ws-price-${item.id}`}
+            >
+              {priceInfo.price != null ? (
+                <>
+                  <span className={priceInfo.isEstimate ? "text-muted-foreground" : "text-foreground font-medium"}>
+                    {priceInfo.isEstimate ? "~" : ""}£{priceInfo.price.toFixed(2)}
+                  </span>
+                </>
+              ) : (
+                <span className="text-muted-foreground">-</span>
+              )}
+            </button>
+          )}
+          {/* Remove — the household's way to take one line off the list. */}
+          {!shopMode && !prepMode && onRemoveItem && (
+            <button
+              onClick={onRemoveItem}
+              className="flex items-center gap-1 px-2 py-1 text-xs font-medium rounded-md border border-transparent text-muted-foreground/70 hover:text-destructive hover:border-destructive/30 hover:bg-destructive/5 transition-colors touch-manipulation whitespace-nowrap"
+              aria-label={`Remove ${item.productName} from the shopping list`}
+              data-testid={`ws-remove-btn-${item.id}`}
+            >
+              <Trash2 className="h-3 w-3 shrink-0" />
+            </button>
+          )}
         </div>
 
         {/* ── Desktop only: Score pinned right (hidden on mobile) ── */}
         <div className="hidden sm:flex sm:items-center sm:justify-center sm:shrink-0 sm:w-[78px]">
           {canShowScoreForItem(item) && item.thaRating != null && (shopMode || !item.checked) && (
-            <ScoreBadge score={item.thaRating} size={22} />
+            <AppleRating rating={item.thaRating} sizePx={22} showTooltip={false} animate={false} />
           )}
         </div>
 
@@ -1054,6 +1147,7 @@ function WorkspaceRow({
             className="flex-1 text-xs h-8 px-2.5 rounded-md border border-border bg-background text-foreground focus:outline-none focus:ring-1 focus:ring-primary/30"
             autoFocus
             placeholder="Correct item name…"
+            aria-label="Correct item name"
           />
           <button
             onClick={() => { if (editVal.trim()) { onCorrectItem?.(editVal.trim()); setEditMode(false); } }}
@@ -1097,10 +1191,7 @@ function ModeSwitcher({
   onChange: (m: WorkspaceMode) => void;
 }) {
   return (
-    <div
-      className="flex items-center gap-0.5 rounded-lg bg-muted/50 p-1 shrink-0"
-      role="tablist"
-    >
+    <div className="shopping-stage-tabs flex items-center gap-0.5 shrink-0" role="tablist" aria-label="Shopping stages">
       {MODES.map(({ id, label, Icon }) => (
         <button
           key={id}
@@ -1108,87 +1199,17 @@ function ModeSwitcher({
           aria-selected={mode === id}
           onClick={() => onChange(id)}
           aria-label={label}
-          className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-sm font-medium transition-all whitespace-nowrap shrink-0 ${
+          className={`shopping-stage-tab flex items-center gap-1 sm:gap-1.5 px-1.5 sm:px-3 py-2 text-xs sm:text-sm font-medium transition-colors whitespace-nowrap shrink-0 border-b-2 min-h-11 ${
             mode === id
-              ? "shadow-sm realm-banner-btn"
-              : "text-muted-foreground hover:text-foreground"
+              ? "border-primary text-primary"
+              : "border-transparent text-muted-foreground hover:text-foreground hover:border-border"
           }`}
           data-testid={`ws-mode-${id}`}
         >
           <Icon className="h-3.5 w-3.5 shrink-0" />
-          <span className="hidden sm:inline">{label}</span>
+          <span>{label}</span>
         </button>
       ))}
-    </div>
-  );
-}
-
-// ── Prep group header ─────────────────────────────────────────────────────────
-
-function PrepGroupHeader({
-  label,
-  count,
-  resolvedCount,
-}: {
-  label: string;
-  count: number;
-  resolvedCount?: number;
-}) {
-  const isComplete = resolvedCount !== undefined && resolvedCount === count;
-  return (
-    <div className="px-4 py-1.5 border-t border-border/30 bg-[hsl(26,15%,96%)] dark:bg-[hsl(26,8%,15%)] flex items-center justify-between">
-      <span className="text-[10px] uppercase tracking-wide text-muted-foreground font-medium flex items-center gap-1.5">
-        {isComplete && <CheckCircle2 className="h-3 w-3 text-emerald-500" />}
-        {label}
-      </span>
-      <span
-        className={`text-[10px] font-medium tabular-nums ${
-          isComplete
-            ? "text-emerald-600 dark:text-emerald-400"
-            : "text-muted-foreground/60"
-        }`}
-      >
-        {resolvedCount !== undefined ? `${resolvedCount}/${count}` : count}
-      </span>
-    </div>
-  );
-}
-
-// ── Shop group header ─────────────────────────────────────────────────────────
-
-function ShopGroupHeader({
-  label,
-  count,
-  variant = "need",
-}: {
-  label: string;
-  count: number;
-  variant?: ShopItemState;
-}) {
-  const colorClass = SHOP_STATE_CONFIG[variant].groupClass;
-  return (
-    <div className="px-4 py-1.5 border-t border-border/30 bg-[hsl(26,15%,96%)] dark:bg-[hsl(26,8%,15%)] flex items-center justify-between">
-      <span className={`text-[10px] uppercase tracking-wide font-medium ${colorClass}`}>
-        {label}
-      </span>
-      <span className={`text-[10px] font-medium tabular-nums ${colorClass}`}>
-        {count}
-      </span>
-    </div>
-  );
-}
-
-// ── Shop category header ──────────────────────────────────────────────────────
-
-function ShopCategoryHeader({ label, count }: { label: string; count: number }) {
-  return (
-    <div className="px-4 py-1.5 border-t border-border/30 bg-[hsl(26,12%,97%)] dark:bg-[hsl(26,5%,13%)] flex items-center justify-between">
-      <span className="text-[10px] uppercase tracking-wide font-semibold text-muted-foreground/80">
-        {label}
-      </span>
-      <span className="text-[10px] font-medium tabular-nums text-muted-foreground/60">
-        {count}
-      </span>
     </div>
   );
 }
@@ -1223,7 +1244,6 @@ export default function ShoppingWorkspacePage() {
 
   // ── Parity features (ported from old Basket page) ──────────────────────────
   const [isFullscreen, setIsFullscreen] = useState(false);
-  const [splitByShop, setSplitByShop] = useState(false);
   const [exportDialogOpen, setExportDialogOpen] = useState(false);
   const [exportSupermarket, setExportSupermarket] = useState("Tesco");
   const [basketDialogOpen, setBasketDialogOpen] = useState(false);
@@ -1242,6 +1262,42 @@ export default function ShoppingWorkspacePage() {
   const [slCameraOpen, setSlCameraOpen] = useState(false);
   const [clearDialogOpen, setClearDialogOpen] = useState(false);
   const slFileRef = useRef<HTMLInputElement>(null);
+
+  // ── SHOP3: pricing layer ───────────────────────────────────────────────
+  // Ported wholesale from the retired /basket surface, which was the only
+  // room that rendered cost. localStorage keys are kept identical so a
+  // household's saved retailers, tier and category defaults survive the move.
+  const [selectedRetailers, setSelectedRetailers] = useState<string[]>(() => {
+    try { return JSON.parse(localStorage.getItem("tha-basket-retailers") || '["Tesco","Sainsbury\'s","Asda"]'); }
+    catch { return ["Tesco", "Sainsbury's", "Asda"]; }
+  });
+  const [globalBasketTier, setGlobalBasketTier] = useState<PriceTier | "item">(
+    () => (localStorage.getItem("tha-basket-tier") as PriceTier | "item") || "item",
+  );
+  const [categoryDefaults, setCategoryDefaultsState] = useState<Record<string, { supermarket: string; tier: string }>>(() => {
+    try { return JSON.parse(localStorage.getItem("tha-basket-category-defaults") || "{}"); } catch { return {}; }
+  });
+  const [comparisonItem, setComparisonItem] = useState<WorkspaceItem | null>(null);
+
+  useEffect(() => {
+    localStorage.setItem("tha-basket-retailers", JSON.stringify(selectedRetailers));
+  }, [selectedRetailers]);
+  useEffect(() => {
+    localStorage.setItem("tha-basket-tier", globalBasketTier);
+  }, [globalBasketTier]);
+  useEffect(() => {
+    localStorage.setItem("tha-basket-category-defaults", JSON.stringify(categoryDefaults));
+  }, [categoryDefaults]);
+
+  const toggleRetailer = useCallback((name: string) => {
+    setSelectedRetailers((prev) => {
+      if (prev.includes(name)) {
+        if (prev.length <= 1) return prev; // never leave the household with no shop
+        return prev.filter((r) => r !== name);
+      }
+      return [...prev, name];
+    });
+  }, []);
 
   const [sourceFilter, setSourceFilter] = useState<SourceFilter>(() => {
     const params = new URLSearchParams(search);
@@ -1419,7 +1475,9 @@ export default function ShoppingWorkspacePage() {
 
       setAddRawText("");
       setMode("review");
-      setSourceFilter("quick_list");
+      // Quick entry adds rows to the canonical list. Return to the complete
+      // household list so the new rows appear alongside existing items.
+      setSourceFilter("all");
 
       const addedCount = merged.size;
       toast({ title: `${addedCount} item${addedCount !== 1 ? "s" : ""} added`, description: "Switched to review" });
@@ -1427,7 +1485,7 @@ export default function ShoppingWorkspacePage() {
       fetch("/api/events/track", { method: "POST", headers: { "Content-Type": "application/json" }, credentials: "include",
         body: JSON.stringify({ eventType: "quicklist_sent_to_cyc", metadata: { itemCount: addedCount, source: "shopping_workspace_add" } }) }).catch(() => {});
     } catch (err: any) {
-      toast({ title: "Failed to process list", description: err?.message ?? "Please try again.", variant: "destructive" });
+      toast({ title: "Couldn't read that list", description: err?.message ?? "Try again in a moment.", variant: "destructive" });
     } finally {
       setIsAddProcessing(false);
     }
@@ -1436,7 +1494,16 @@ export default function ShoppingWorkspacePage() {
   const measurementPref: "metric" | "imperial" =
     (user?.measurementPreference as "metric" | "imperial") || "metric";
 
-  const { data: items = [], isPending: isLoading } = useQuery<WorkspaceItem[]>({
+  // PROD1 — `isError`/`refetch` are destructured because WITHOUT them this room's
+  // worst failure is silent and confident. `queryClient.ts` sets `retry: false`, so
+  // a single failed request leaves `data` undefined forever; the `= []` default
+  // then swallows it, `items.length === 0` is true, and the household is shown
+  // "Your shopping list is empty" — with an "Add items" button — while standing in
+  // the supermarket with a list the server simply failed to return. They would
+  // retype a list they never lost. This is the exact confusion `LoadError` was
+  // built to make impossible (see its header: "The household could not tell 'the
+  // server is down' from 'you have nothing'").
+  const { data: items = [], isPending: isLoading, isError, refetch } = useQuery<WorkspaceItem[]>({
     queryKey: [api.shoppingList.list.path],
   });
 
@@ -1605,8 +1672,290 @@ export default function ShoppingWorkspacePage() {
       toast({ title: "Shopping list cleared" });
       setClearDialogOpen(false);
     },
-    onError: () => toast({ title: "Failed to clear list", variant: "destructive" }),
+    onError: () => toast({ title: "Couldn't clear the list", description: "Try again in a moment.", variant: "destructive" }),
   });
+
+  // ── SHOP3: price data ──────────────────────────────────────────────────
+  const { data: allPriceMatches = [] } = useQuery<ProductMatch[]>({
+    queryKey: [api.shoppingList.prices.path],
+  });
+
+  const currentTier = (user?.preferredPriceTier as PriceTier) || "standard";
+
+  const getCategoryDefault = useCallback((cat: string): { supermarket: string; tier: string } => {
+    const saved = categoryDefaults[cat];
+    const defaultTier = globalBasketTier !== "item" ? globalBasketTier : "standard";
+    return { supermarket: saved?.supermarket ?? "", tier: saved?.tier ?? defaultTier };
+  }, [categoryDefaults, globalBasketTier]);
+
+  const setCategoryDefault = useCallback((cat: string, field: "supermarket" | "tier", value: string) => {
+    setCategoryDefaultsState((prev) => {
+      const current = prev[cat] ?? { supermarket: "", tier: globalBasketTier !== "item" ? globalBasketTier : "standard" };
+      return { ...prev, [cat]: { ...current, [field]: value } };
+    });
+  }, [globalBasketTier]);
+
+  const getEffectiveTier = useCallback((item: WorkspaceItem): PriceTier => {
+    const catTier = getCategoryDefault(item.category || "other").tier;
+    return (item.selectedTier as PriceTier) || (catTier as PriceTier) || currentTier;
+  }, [getCategoryDefault, currentTier]);
+
+  const hasPrices = allPriceMatches.length > 0;
+
+  // Items with no real price contribute a category estimate, so the visible
+  // total covers every line the household can see. Estimates are declared as
+  // estimates — never presented as a matched price.
+  const estimatedExtra = useMemo(() => {
+    let extra = 0;
+    for (const item of items) {
+      const hasReal = allPriceMatches.some(
+        (m) => m.shoppingListItemId === item.id && m.price !== null && m.price !== undefined,
+      );
+      if (hasReal) continue;
+      const est = estimateFallbackPrice(item.category, item.quantityValue, item.unit);
+      if (est != null) extra += est;
+    }
+    return extra;
+  }, [items, allPriceMatches]);
+
+  const hasAnyEstimateInTotal = estimatedExtra > 0;
+
+  const clientBestTotal = useMemo(() => {
+    if (items.length === 0) return null;
+    let total = 0;
+    let anyContribution = hasAnyEstimateInTotal;
+    if (hasPrices) {
+      for (const item of items) {
+        const tier = getEffectiveTier(item);
+        let best: number | null = null;
+        for (const retailer of selectedRetailers) {
+          const match = allPriceMatches.find(
+            (m) => m.shoppingListItemId === item.id && m.supermarket === retailer && m.tier === tier,
+          );
+          if (match?.price !== null && match?.price !== undefined) {
+            if (best === null || match.price < best) best = match.price;
+          }
+        }
+        if (best !== null) { total += best; anyContribution = true; }
+      }
+    }
+    total += estimatedExtra;
+    return anyContribution ? total : null;
+  }, [hasPrices, items, allPriceMatches, selectedRetailers, getEffectiveTier, estimatedExtra, hasAnyEstimateInTotal]);
+
+  // NSR1 Phase 2 (Shopping): the basket-average Apple Score computation is removed with
+  // the footer mark it fed (GEA13 — a basket-level average grades the household's choices,
+  // where a per-item rating merely informs). Dead code deleted (CRAFT1 §6 delete before adding).
+
+  // Retailer × tier matrix behind the comparison strip.
+  const comparisonMatrix = useMemo(() => {
+    const matrix: Record<string, Record<PriceTier, number>> = {};
+    for (const retailer of selectedRetailers) {
+      matrix[retailer] = { budget: 0, standard: 0, premium: 0, organic: 0 };
+      for (const tier of PRICE_TIERS) {
+        let sum = 0;
+        for (const item of items) {
+          const match = allPriceMatches.find(
+            (m) => m.shoppingListItemId === item.id && m.supermarket === retailer && m.tier === tier,
+          );
+          if (match?.price != null) sum += match.price;
+        }
+        matrix[retailer][tier] = sum;
+      }
+    }
+    return matrix;
+  }, [selectedRetailers, items, allPriceMatches]);
+
+  const currentByRetailer = useMemo(() => {
+    const out: Record<string, number> = {};
+    for (const retailer of selectedRetailers) {
+      let sum = 0;
+      for (const item of items) {
+        const tier = getEffectiveTier(item);
+        const match = allPriceMatches.find(
+          (m) => m.shoppingListItemId === item.id && m.supermarket === retailer && m.tier === tier,
+        );
+        if (match?.price != null) sum += match.price;
+      }
+      out[retailer] = sum;
+    }
+    return out;
+  }, [selectedRetailers, items, allPriceMatches, getEffectiveTier]);
+
+  // ── SHOP3: "Always in basket" staples ──────────────────────────────────
+  // The `shopping_list_extras` table had NO reader on this surface before
+  // convergence. Note the name collision: the `extras` *source filter* above
+  // means "manually added list item" and is an entirely different concept
+  // from this table. They are deliberately kept apart.
+  const EXTRAS_KEY = ["/api/shopping-list/extras"] as const;
+  const { data: shoppingExtras = [] } = useQuery<ShoppingExtra[]>({ queryKey: EXTRAS_KEY });
+
+  const addExtra = useMutation({
+    mutationFn: ({ name, category, alwaysAdd }: { name: string; category: string; alwaysAdd?: boolean }) =>
+      apiRequest("POST", "/api/shopping-list/extras", { name, category, alwaysAdd }),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: EXTRAS_KEY }),
+    onError: () => toast({ title: "Couldn't save that staple", variant: "destructive" }),
+  });
+
+  const deleteExtra = useMutation({
+    mutationFn: (id: number) => apiRequest("DELETE", `/api/shopping-list/extras/${id}`),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: EXTRAS_KEY }),
+    onError: () => toast({ title: "Couldn't remove that staple", variant: "destructive" }),
+  });
+
+  const updateExtra = useMutation({
+    mutationFn: ({ id, alwaysAdd, inBasket }: { id: number; alwaysAdd?: boolean; inBasket?: boolean }) =>
+      apiRequest("PATCH", `/api/shopping-list/extras/${id}`, { alwaysAdd, inBasket }),
+    onMutate: async ({ id, alwaysAdd, inBasket }) => {
+      await queryClient.cancelQueries({ queryKey: EXTRAS_KEY });
+      const snapshot = queryClient.getQueryData<ShoppingExtra[]>(EXTRAS_KEY);
+      queryClient.setQueryData<ShoppingExtra[]>(EXTRAS_KEY, (old) =>
+        old ? old.map((e) => e.id === id ? {
+          ...e,
+          ...(alwaysAdd !== undefined ? { alwaysAdd } : {}),
+          ...(inBasket !== undefined ? { inBasket } : {}),
+        } : e) : old,
+      );
+      return { snapshot };
+    },
+    onError: (_err, _vars, ctx) => {
+      if (ctx?.snapshot !== undefined) queryClient.setQueryData(EXTRAS_KEY, ctx.snapshot);
+      // PX1-W0: an optimistic write that silently snaps back reads as a broken
+      // control. Disclose the failure rather than just reverting.
+      toast({ title: "That didn't save", description: "Your change was undone.", variant: "destructive" });
+    },
+    onSettled: () => queryClient.invalidateQueries({ queryKey: EXTRAS_KEY }),
+  });
+
+  const [newExtraName, setNewExtraName] = useState("");
+
+  // Best real price for one line at its effective tier, falling back to a
+  // category estimate. The estimate is returned flagged, never disguised.
+  const resolveItemPrice = useCallback((item: WorkspaceItem): { price: number | null; isEstimate: boolean } => {
+    const tier = getEffectiveTier(item);
+    let best: number | null = null;
+    for (const retailer of selectedRetailers) {
+      const match = allPriceMatches.find(
+        (m) => m.shoppingListItemId === item.id && m.supermarket === retailer && m.tier === tier,
+      );
+      if (match?.price != null && (best === null || match.price < best)) best = match.price;
+    }
+    if (best !== null) return { price: best, isEstimate: false };
+    const est = estimateFallbackPrice(item.category, item.quantityValue, item.unit);
+    return { price: est ?? null, isEstimate: est != null };
+  }, [selectedRetailers, allPriceMatches, getEffectiveTier]);
+
+  // Global tier preference — persisted on the user, as on the retired surface.
+  const updatePriceTier = useMutation({
+    mutationFn: async (tier: PriceTier) => {
+      const res = await fetch(api.priceTier.update.path, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ tier }),
+        credentials: "include",
+      });
+      if (!res.ok) throw new Error("Failed to update price tier");
+      return res.json();
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["/api/user"] });
+      queryClient.invalidateQueries({ queryKey: [api.shoppingList.totalCost.path] });
+    },
+    onError: () => toast({ title: "Couldn't change price tier", variant: "destructive" }),
+  });
+
+  // Per-item tier override.
+  const updateItemTier = useMutation({
+    mutationFn: async ({ id, tier }: { id: number; tier: string }) => {
+      const res = await fetch(buildUrl(api.shoppingList.update.path, { id }), {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ selectedTier: tier }),
+        credentials: "include",
+      });
+      if (!res.ok) throw new Error("Failed to update item tier");
+      return res.json();
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: [api.shoppingList.list.path] });
+      queryClient.invalidateQueries({ queryKey: [api.shoppingList.totalCost.path] });
+    },
+    onError: () => toast({ title: "Couldn't change that item's tier", variant: "destructive" }),
+  });
+
+  // SHOP3 — single-item removal. Before convergence this existed only on the
+  // retired /basket surface, so the canonical room had no way to delete one
+  // line from the list.
+  const removeItem = useMutation({
+    mutationFn: async (id: number) => {
+      const res = await fetch(buildUrl(api.shoppingList.remove.path, { id }), {
+        method: "DELETE",
+        credentials: "include",
+      });
+      if (!res.ok) throw new Error("Failed to remove item");
+    },
+    onMutate: async (id) => {
+      const snapshot = queryClient.getQueryData<WorkspaceItem[]>([api.shoppingList.list.path]);
+      queryClient.setQueryData<WorkspaceItem[]>([api.shoppingList.list.path], (old) =>
+        old ? old.filter((it) => it.id !== id) : old,
+      );
+      await queryClient.cancelQueries({ queryKey: [api.shoppingList.list.path] });
+      return { snapshot };
+    },
+    onError: (_err, _id, ctx) => {
+      if (ctx?.snapshot !== undefined) {
+        queryClient.setQueryData([api.shoppingList.list.path], ctx.snapshot);
+      }
+      toast({ title: "Couldn't remove that item", variant: "destructive" });
+    },
+    onSettled: () => {
+      queryClient.invalidateQueries({ queryKey: [api.shoppingList.list.path] });
+      queryClient.invalidateQueries({ queryKey: [api.shoppingList.prices.path] });
+      queryClient.invalidateQueries({ queryKey: [api.shoppingList.totalCost.path] });
+      queryClient.invalidateQueries({ queryKey: [api.shoppingList.sources.path] });
+    },
+  });
+
+  // SHOP3 — clear by source. Purely client-side: the server's clear endpoint
+  // removes everything, so a scoped clear is a filtered set of single deletes,
+  // exactly as the retired surface did it.
+  const clearBySource = useCallback(async (source: "all" | "planned" | "quick_list") => {
+    setClearDialogOpen(false);
+    if (source === "all") {
+      clearAll.mutate();
+      return;
+    }
+    const idsToRemove = items
+      .filter((i) => source === "quick_list"
+        ? i.basketLabel?.startsWith("quick_list_")
+        : !i.basketLabel?.startsWith("quick_list_"))
+      .map((i) => i.id);
+    if (idsToRemove.length === 0) {
+      toast({ title: source === "quick_list" ? "No quick list items" : "No planned items" });
+      return;
+    }
+    try {
+      await Promise.all(idsToRemove.map((id) =>
+        fetch(buildUrl(api.shoppingList.remove.path, { id }), { method: "DELETE", credentials: "include" }),
+      ));
+      toast({ title: source === "quick_list" ? "Quick list cleared" : "Planned items cleared" });
+    } catch {
+      toast({ title: "Couldn't clear those items", description: "Try again in a moment.", variant: "destructive" });
+    } finally {
+      queryClient.invalidateQueries({ queryKey: [api.shoppingList.list.path] });
+      queryClient.invalidateQueries({ queryKey: [api.shoppingList.prices.path] });
+      queryClient.invalidateQueries({ queryKey: [api.shoppingList.totalCost.path] });
+      queryClient.invalidateQueries({ queryKey: [api.shoppingList.sources.path] });
+    }
+  }, [items, clearAll, queryClient, toast]);
+
+  // Quick list rows carry a `quick_list_` basket label; everything else came
+  // from the Planner. Same rule the retired surface used.
+  const quickListCount = useMemo(
+    () => items.filter((i) => i.basketLabel?.startsWith("quick_list_")).length,
+    [items],
+  );
+  const plannedCount = items.length - quickListCount;
 
   const updateMeasurement = useMutation({
     mutationFn: async ({ id, qty, unit }: { id: number; qty: number | null; unit: string | null }) => {
@@ -1791,7 +2140,7 @@ export default function ShoppingWorkspacePage() {
     lines.push(`Supermarket: ${exportSupermarket}`);
     lines.push("");
     for (const item of items) {
-      const display = formatItemDisplay(item.productName, item.quantityValue, item.unit, measurementPref);
+      const display = formatItemDisplay(item.productName, item.quantityValue, item.unit, measurementPref, item.quantityInGrams);
       const parts = display.split(" — ");
       const qty = parts[1] ?? "";
       lines.push(`${capitalizeWords(item.productName)}${qty ? ` | ${qty}` : ""}`);
@@ -1902,7 +2251,6 @@ export default function ShoppingWorkspacePage() {
   const parsedAddItems = useMemo(() => parseAddList(addRawText), [addRawText]);
 
   const uncheckedItems = useMemo(() => items.filter((i) => !i.checked), [items]);
-  const checkedItems = useMemo(() => items.filter((i) => i.checked), [items]);
 
   const hasMatchedPrices = useMemo(() => items.some((i) => i.matchedPrice != null), [items]);
 
@@ -1922,6 +2270,62 @@ export default function ShoppingWorkspacePage() {
     [items, sourceFilter, pantryKeySet, sourcesByItem],
   );
 
+  // Shop is a household-facing view of ingredients, so repeated canonical names
+  // occupy one row even when their source rows use different measures. Matching
+  // units are summed; unlike units remain visible together instead of being
+  // silently converted without an approved ingredient-specific conversion.
+  const shopDisplayItems = useMemo(() => {
+    const groups = new Map<string, WorkspaceItem[]>();
+    for (const item of filteredItems) {
+      const key = (item.normalizedName ?? item.productName).trim().toLocaleLowerCase();
+      const group = groups.get(key) ?? [];
+      group.push(item);
+      groups.set(key, group);
+    }
+    return Array.from(groups.values()).map((group) => {
+      if (group.length === 1) return group[0];
+      const primary = group[0];
+      const sameUnit = group.every((item) => item.unit === primary.unit);
+      let groupedQuantityLabel = "";
+      const canSumAsGrams = group.every((item) => item.quantityInGrams != null)
+        && group.every((item) => item.unit === "g" || item.unit === "ml");
+      if (sameUnit && group.every((item) => item.quantityValue != null)) {
+        const total = group.reduce((sum, item) => sum + (item.quantityValue ?? 0), 0);
+        const totalGrams = group.every((item) => item.quantityInGrams != null)
+          ? group.reduce((sum, item) => sum + (item.quantityInGrams ?? 0), 0)
+          : primary.quantityInGrams;
+        const display = formatItemDisplay(primary.productName, total, primary.unit ?? "", measurementPref, totalGrams);
+        groupedQuantityLabel = display.split("—").slice(1).join("—").trim();
+      } else if (canSumAsGrams) {
+        const totalGrams = group.reduce((sum, item) => sum + (item.quantityInGrams ?? 0), 0);
+        const display = formatItemDisplay(primary.productName, totalGrams, "g", measurementPref, totalGrams);
+        groupedQuantityLabel = display.split("—").slice(1).join("—").trim();
+      } else {
+        groupedQuantityLabel = Array.from(new Set(group.map((item) => {
+          if (item.quantityValue != null && item.unit && item.unit !== "descriptive") {
+            const display = formatItemDisplay(item.productName, item.quantityValue, item.unit, measurementPref, item.quantityInGrams);
+            return display.split("—").slice(1).join("—").trim();
+          }
+          if (item.quantityInGrams != null && item.quantityInGrams > 0) {
+            return measurementPref === "metric"
+              ? formatQuantityMetric(item.quantityInGrams, "g")
+              : formatQuantityImperial(item.quantityInGrams, "g");
+          }
+          return "";
+        }).filter(Boolean))).join(" + ");
+      }
+      const shopPriority: ShopItemState[] = ["need", "defer", "found", "have"];
+      const groupShopState = shopPriority.find((state) => group.some((item) => getShopState(item) === state)) ?? "need";
+      return {
+        ...primary,
+        checked: group.every((item) => item.checked),
+        shopStatus: toServerShopStatus(groupShopState) as WorkspaceItem["shopStatus"],
+        duplicateItemIds: group.map((item) => item.id),
+        groupedQuantityLabel,
+      };
+    });
+  }, [filteredItems, measurementPref]);
+
   const filteredUncheckedItems = useMemo(
     () => filteredItems.filter((i) => !i.checked),
     [filteredItems],
@@ -1932,14 +2336,15 @@ export default function ShoppingWorkspacePage() {
     [filteredItems],
   );
 
-  const sortedFilteredItems = useMemo(
-    () => applySortOrder(filteredUncheckedItems, sortOrder),
-    [filteredUncheckedItems, sortOrder],
+  // Review, Prep and Shop share the same ordered list. Stage changes add
+  // context and controls to each row without moving it to another section.
+  const stableListItems = useMemo(
+    () => applySortOrder(mode === "shop" ? shopDisplayItems : filteredItems, sortOrder),
+    [mode, shopDisplayItems, filteredItems, sortOrder],
   );
-
   // Shop mode groups — source-filtered items sorted then partitioned by shopStatus
   const shopGroups = useMemo(() => {
-    const sorted = applySortOrder(filteredItems, sortOrder);
+    const sorted = applySortOrder(shopDisplayItems, sortOrder);
     const need: WorkspaceItem[] = [];
     const found: WorkspaceItem[] = [];
     const defer: WorkspaceItem[] = [];
@@ -1952,31 +2357,15 @@ export default function ShoppingWorkspacePage() {
       else need.push(item);
     }
     return { need, found, defer, have };
-  }, [filteredItems, sortOrder]);
-
-  // Shop "need" items grouped by in-store category — memoized for performance
-  const shopNeedByCategory = useMemo(
-    () => groupByStoreCategory(shopGroups.need),
-    [shopGroups.need],
-  );
-
-  // Review unchecked items: grouped by in-store category (default) or flat A–Z when splitByShop is on
-  const reviewUncheckedByCategory = useMemo(
-    () => groupByStoreCategory(sortedFilteredItems),
-    [sortedFilteredItems],
-  );
-  const reviewUncheckedAlpha = useMemo(
-    () => [...filteredUncheckedItems].sort((a, b) => a.productName.localeCompare(b.productName)),
-    [filteredUncheckedItems],
-  );
+  }, [shopDisplayItems, sortOrder]);
 
   const shopSummary = useMemo((): ShopSummary => ({
     needCount: shopGroups.need.length,
     foundCount: shopGroups.found.length,
     deferCount: shopGroups.defer.length,
     haveCount: shopGroups.have.length,
-    total: filteredItems.length,
-  }), [shopGroups, filteredItems]);
+    total: shopDisplayItems.length,
+  }), [shopGroups, shopDisplayItems]);
 
   // Prep mode grouping — source-filtered unchecked items
   const prepGroups = useMemo(() => {
@@ -1984,7 +2373,7 @@ export default function ShoppingWorkspacePage() {
     const uncertain: WorkspaceItem[] = [];
     const attention: WorkspaceItem[] = [];
     const ready: WorkspaceItem[] = [];
-    for (const item of sortedFilteredItems) {
+    for (const item of applySortOrder(filteredUncheckedItems, sortOrder)) {
       const key = (item.normalizedName ?? item.productName).toLowerCase();
       const group = getPrepGroup(item, pantryKeySet.has(key));
       if (group === "pantry") pantry.push(item);
@@ -1993,7 +2382,7 @@ export default function ShoppingWorkspacePage() {
       else ready.push(item);
     }
     return { pantry, uncertain, attention, ready };
-  }, [sortedFilteredItems, pantryKeySet]);
+  }, [filteredUncheckedItems, sortOrder, pantryKeySet]);
 
   const prepSummary = useMemo((): PrepSummary => {
     const pantryTotal = prepGroups.pantry.length;
@@ -2023,13 +2412,15 @@ export default function ShoppingWorkspacePage() {
       <WorkspaceRow
         key={item.id}
         item={item}
-        sources={sourcesByItem.get(item.id) ?? []}
+        sources={item.duplicateItemIds
+          ? item.duplicateItemIds.flatMap((id) => sourcesByItem.get(id) ?? [])
+          : sourcesByItem.get(item.id) ?? []}
         pantryKeySet={pantryKeySet}
         measurementPref={measurementPref}
-        onToggleChecked={(checked) => toggleChecked.mutate({ id: item.id, checked })}
+        onToggleChecked={(checked) => (item.duplicateItemIds ?? [item.id]).forEach((id) => toggleChecked.mutate({ id, checked }))}
         shopMode={isShopMode}
         shopState={isShopMode ? getShopState(item) : undefined}
-        onShopStateChange={isShopMode ? (state) => handleShopStateChange(item.id, state) : undefined}
+        onShopStateChange={isShopMode ? (state) => (item.duplicateItemIds ?? [item.id]).forEach((id) => handleShopStateChange(id, state)) : undefined}
         prepMode={isPrepMode}
         prepState={isPrepMode ? (prepStates.get(item.id) ?? {}) : undefined}
         onPrepAction={isPrepMode ? (action) => handlePrepAction(item.id, action) : undefined}
@@ -2037,6 +2428,8 @@ export default function ShoppingWorkspacePage() {
         onCorrectItem={!isShopMode && !isPrepMode ? (newName) => correctItem.mutate({ id: item.id, productName: newName }) : undefined}
         onAddItem={!isShopMode && !isPrepMode ? (name) => addShoppingItem.mutate({ productName: name }) : undefined}
         onUpdateMeasurement={!item.checked ? (qty, unit) => updateMeasurement.mutate({ id: item.id, qty, unit }) : undefined}
+        onRemoveItem={!isShopMode && !isPrepMode ? () => removeItem.mutate(item.id) : undefined}
+        priceInfo={!item.duplicateItemIds && (hasPrices || estimatedExtra > 0) ? { ...resolveItemPrice(item), onCompare: () => setComparisonItem(item) } : undefined}
         onConfirmSuggestions={!isShopMode && !isPrepMode ? async (picks) => {
           if (picks.length === 0) return;
           // Carry qty/unit from the parent ambiguous item to all derived items
@@ -2078,7 +2471,7 @@ export default function ShoppingWorkspacePage() {
           className="inline-flex items-center justify-center p-1 rounded-md transition-colors hover:bg-accent/40"
           data-testid="button-workspace-menu"
         >
-          <img src={thaAppleSrc} alt="Menu" className="h-9 w-9 object-contain" />
+          <MoreVertical className="h-4 w-4 text-muted-foreground" aria-label="Menu" />
         </button>
       </DropdownMenuTrigger>
       <DropdownMenuContent align="end" className="w-56">
@@ -2090,12 +2483,6 @@ export default function ShoppingWorkspacePage() {
           {lookupPrices.isPending ? <RefreshCw className="h-4 w-4 mr-2 animate-spin" /> : <Search className="h-4 w-4 mr-2" />}
           {lookupPrices.isPending ? "Matching products…" : "Match Products"}
         </DropdownMenuItem>
-        <DropdownMenuItem onClick={() => setSplitByShop((v) => !v)} data-testid="toggle-split-by-shop">
-          <Columns2 className="h-4 w-4 mr-2" />
-          Split by shop
-          {splitByShop && <Check className="h-3.5 w-3.5 ml-auto text-primary" />}
-        </DropdownMenuItem>
-        <DropdownMenuSeparator />
         <DropdownMenuItem
           onClick={() => setSlCameraOpen(true)}
           disabled={slScanLoading}
@@ -2143,13 +2530,9 @@ export default function ShoppingWorkspacePage() {
           <RefreshCw className={`h-4 w-4 mr-2 ${recalculateScores.isPending ? "animate-spin" : ""}`} />
           {recalculateScores.isPending ? "Recalculating…" : "Recalculate Scores"}
         </DropdownMenuItem>
-        <DropdownMenuSeparator />
-        <Link href="/shopping" asChild>
-          <DropdownMenuItem data-testid="button-open-basket">
-            <ShoppingBasket className="h-4 w-4 mr-2 text-primary/70" />
-            <span className="flex-1">Basket</span>
-          </DropdownMenuItem>
-        </Link>
+        {/* SHOP3 — the "Basket" item pointed at the duplicate Shopping room
+            from inside the canonical one. There is now one room, so there is
+            nowhere for it to go. */}
         <DropdownMenuSeparator />
         <DropdownMenuItem
           onClick={() => setClearDialogOpen(true)}
@@ -2166,9 +2549,7 @@ export default function ShoppingWorkspacePage() {
 
   // ── Compact header status text ─────────────────────────────────────────────
   let headerStatusText: string | null = null;
-  if (mode === "add" && items.length > 0 && !isLoading) {
-    headerStatusText = `${items.length} item${items.length !== 1 ? "s" : ""} in list`;
-  } else if (items.length > 0 && !isLoading) {
+  if (mode !== "add" && items.length > 0 && !isLoading) {
     if (mode === "shop" && shopSummary) {
       const { needCount, total, foundCount, haveCount } = shopSummary;
       const resolved = foundCount + haveCount;
@@ -2192,10 +2573,10 @@ export default function ShoppingWorkspacePage() {
   }
 
   // ── Workspace control bar (filters + status + sort) — hidden in add mode ──
-  const workspaceControlBar = mode !== "add" && items.length > 0 && !isLoading ? (
+  const workspaceControlBar = items.length > 0 && !isLoading ? (
     <div className="flex items-center gap-2 min-w-0">
       {/* Source filter pills — horizontally scrollable */}
-      <div className="flex items-center gap-1 min-w-0 flex-1 overflow-x-auto no-scrollbar">
+      <div className="flex items-center gap-1 min-w-0 flex-1 overflow-x-auto scrollbar-hide">
         {SOURCE_FILTERS.map(({ id, label }) => {
           const count = filterCounts[id];
           if (id !== "all" && count === 0) return null;
@@ -2228,7 +2609,7 @@ export default function ShoppingWorkspacePage() {
       {/* Sort dropdown */}
       <div className="shrink-0 border-l border-border/30 pl-2">
         <Select value={sortOrder} onValueChange={(v) => setSortOrder(v as SortOrder)}>
-          <SelectTrigger className="h-6 text-[11px] w-[120px] border-border/50 bg-transparent px-2">
+          <SelectTrigger className="h-6 text-[11px] w-[5.5rem] sm:w-[120px] border-border/50 bg-transparent px-2" aria-label="Sort order">
             <SelectValue />
           </SelectTrigger>
           <SelectContent align="end">
@@ -2245,507 +2626,439 @@ export default function ShoppingWorkspacePage() {
 
   return (
     <>
-      {!isFullscreen && (
-        <WorkspaceHeader
-          title="Shopping"
-          realm="shopping"
-          wide
-          contextBar={
-            <div className="flex items-center gap-2 w-full overflow-x-auto no-scrollbar">
-              <ModeSwitcher mode={mode} onChange={(m) => { setMode(m); }} />
-              {workspaceControlBar && (
-                <div className="flex-1 min-w-0">
-                  {workspaceControlBar}
-                </div>
-              )}
-            </div>
-          }
-          actions={menuDropdown}
-        />
-      )}
-      <div className={isFullscreen
-        ? "fixed inset-0 z-50 bg-background overflow-auto flex flex-col"
-        : "max-w-screen-2xl 3xl:max-w-[1920px] mx-auto px-4 sm:px-6 lg:px-8 pt-4 sm:pt-6 pb-20"}
+      <div
+        data-realm="shopping"
+        className={`shopping-notepad-scene ${isFullscreen
+        ? "fixed inset-0 z-50 flex min-h-0 flex-col overflow-hidden"
+        : "flex flex-1 min-h-0 w-full flex-col overflow-hidden px-3 sm:px-5 lg:px-8 pt-3 pb-0"}`}
       >
-      {isFullscreen && (
-        <div className="border-b border-border/50 bg-background shrink-0">
-          <div className="flex items-center justify-between px-4 sm:px-6 py-3">
-            <div className="flex items-center gap-2">
-              <ShoppingCart className="h-4 w-4 text-primary" />
-              <span className="font-semibold text-sm">Shopping</span>
-            </div>
-            <div className="flex items-center gap-2">
-              <ModeSwitcher mode={mode} onChange={(m) => { setMode(m); }} />
-              {menuDropdown}
-            </div>
-          </div>
-          {workspaceControlBar && (
-            <div className="px-4 sm:px-6 pb-2.5">
-              {workspaceControlBar}
-            </div>
-          )}
+      {/* PX1-W2 (fnd-px-shop-mode-row-under-nav) — fullscreen escapes `.main-safe`
+          via `fixed inset-0`, so the scroller adopts the class itself: the last
+          row clears the fixed BottomNav instead of sitting under it. */}
+      <div className={isFullscreen ? "flex flex-1 min-h-0 flex-col overflow-hidden px-4 pt-4 sm:px-6 sm:pt-6 main-safe" : "flex flex-1 min-h-0 flex-col overflow-hidden"}>
+
+      {/* PLANNERPERF5 — one row, not two: splitting the filters onto their own
+          row below the tabs fixed the tabs' position but cost real vertical
+          space from the list. Instead, the tabs (shrink-0, always their own
+          natural width) and the menu trigger (shrink-0, a fixed-size icon
+          button — its open dropdown is positioned absolutely and doesn't
+          affect this row) sit at the two ends; the filters/status/sort — the
+          one thing that actually varies in width stage to stage — live in a
+          flex-1 min-w-0 middle slot that is ALWAYS present (empty on Add,
+          which has no list to filter) so it, not the tabs, absorbs every
+          width change and scrolls internally if it ever runs out of room. */}
+      <div className="shopping-stage-tools w-full max-w-4xl mx-auto flex items-center gap-2 mb-3 px-2" data-testid="shopping-stage-tools">
+        <ModeSwitcher mode={mode} onChange={(m) => { setMode(m); }} />
+        <div className="flex-1 min-w-0 overflow-x-auto scrollbar-hide" data-testid="shopping-toolbar-list-controls-row">
+          {mode !== "add" && workspaceControlBar}
+        </div>
+        <div className="shopping-stage-menu shrink-0">{menuDropdown}</div>
+      </div>
+
+      <div className="shopping-paper-scroll" role="region" tabIndex={0} data-testid="shopping-paper-scroll" aria-label="Shopping content on notepad">
+
+      {/* UX3 — the ambient strip and the noticed-patterns panel are the
+          Companion's now. The list keeps the list. */}
+
+      {/* PROD1 — the failed load is announced ACROSS EVERY MODE, not inside one.
+          This was caught by the acceptance capture rather than by reading the
+          code: the first fix put the error branch inside the `mode !== "add"`
+          block, and this room DEFAULTS to "add" mode (see the `useState`
+          initialiser — an absent `?stage=` lands on "add"). So on a failed load
+          the household was dropped silently into the "add items" composer, which
+          says, by its mere presence, "your list is empty — start typing". The
+          error was correct, well-worded, and unreachable at the one moment it
+          mattered most.
+          A load error belongs to the ROOM, not to a mode. The composer below stays
+          usable — adding items never needed the read that failed — so this informs
+          without blocking. */}
+      {isError && !isLoading && (
+        <div className="mb-4" data-testid="error-shopping-list-banner">
+          <LoadError
+            what="your shopping list"
+            onRetry={() => refetch()}
+            description="Nothing has been lost — your list is safe. This is a problem at our end. You can still add items below."
+            data-testid="error-shopping-list"
+          />
         </div>
       )}
-      <div className={isFullscreen ? "flex-1 overflow-auto px-4 py-4 sm:px-6 sm:py-6" : ""}>
 
-      {/* ── Add mode ──────────────────────────────────────────────────── */}
+      {/* Add is a separate page on the blotter. The other stages show the
+          canonical list directly beneath the shared stage controls. */}
       {mode === "add" && (
-        <div className="flex gap-6 items-start">
-
-          {/* Main Add UI — always left/primary column */}
-          <div className="flex-1 min-w-0 space-y-4">
-
-            {/* Writing surface */}
-            <div
-              className="w-full flex flex-col relative overflow-hidden"
-              style={{
-                backgroundImage: "url('/orchard-bg.png')",
-                backgroundSize: "cover",
-                backgroundPosition: "center",
-                borderRadius: 20,
-                boxShadow: "0 4px 32px rgba(0,0,0,0.09), 0 1px 6px rgba(0,0,0,0.05)",
-              }}
-            >
-              {/* Soft orchard tint overlay */}
-              <div aria-hidden style={{ position: "absolute", inset: 0, background: "rgba(255,255,255,0.80)", borderRadius: 20, pointerEvents: "none" }} />
-
-              <div className="relative z-10 flex flex-col">
-                {/* Textarea */}
-                <div className="relative px-6 pt-6 pb-3">
-                  <textarea
-                    ref={addTextareaRef}
-                    value={addRawText}
-                    onChange={(e) => { setAddRawText(e.target.value); resizeAddTextarea(); }}
-                    placeholder={"milk, eggs\noven chips\nbananas, yoghurt"}
-                    rows={6}
-                    className="w-full resize-none bg-transparent text-[15px] leading-loose placeholder:text-foreground/25 placeholder:italic focus:outline-none text-foreground font-medium"
-                    style={{ minHeight: 140 }}
-                    data-testid="textarea-add-items"
-                  />
-                  {addRawText.length > 0 && (
-                    <button
-                      onClick={() => { setAddRawText(""); if (addTextareaRef.current) addTextareaRef.current.style.height = "auto"; setTimeout(() => addTextareaRef.current?.focus(), 50); }}
-                      className="absolute top-6 right-6 p-1 rounded-md text-muted-foreground/35 hover:text-muted-foreground transition-colors"
-                      aria-label="Clear"
-                      data-testid="button-add-clear"
-                    >
-                      <X className="h-3.5 w-3.5" />
-                    </button>
-                  )}
-                </div>
-
-                {/* Parsed item chips */}
-                {parsedAddItems.length > 0 && (
-                  <div className="px-6 pb-3 flex flex-wrap gap-1.5" data-testid="parsed-add-items">
-                    {parsedAddItems.map((item, i) => (
-                      <span key={i} className="inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-medium" style={{ background: "rgba(0,0,0,0.055)", color: "hsl(var(--foreground))" }}>
-                        {parseIngredient(item).productName}
-                      </span>
-                    ))}
-                  </div>
-                )}
-
-                {/* Divider */}
-                <div style={{ height: 1, background: "rgba(0,0,0,0.055)", marginInline: 24 }} />
-
-                {/* Toolbar */}
-                <div className="px-5 py-3.5 flex items-center gap-1">
-                  <button
-                    onClick={toggleAddSpeech}
-                    className={`p-2 rounded-full transition-colors ${isAddListening ? "bg-red-50 text-red-500" : "text-muted-foreground/45 hover:text-foreground hover:bg-black/[0.05]"}`}
-                    title={isAddListening ? "Stop listening" : "Speak your list"}
-                    aria-label={isAddListening ? "Stop listening" : "Speak your list"}
-                    data-testid="button-add-speech"
-                  >
-                    <Mic className={`h-4 w-4 ${isAddListening ? "animate-pulse" : ""}`} />
-                  </button>
-                  <button
-                    onClick={() => addCameraInputRef.current?.click()}
-                    disabled={isAddScanning}
-                    className="p-2 rounded-full text-muted-foreground/45 hover:text-foreground hover:bg-black/[0.05] transition-colors disabled:opacity-30"
-                    title="Scan a handwritten list"
-                    aria-label="Scan a handwritten list"
-                    data-testid="button-add-camera"
-                  >
-                    {isAddScanning ? <Loader2 className="h-4 w-4 animate-spin" /> : <Camera className="h-4 w-4" />}
-                  </button>
-                  <label
-                    className="p-2 rounded-full text-muted-foreground/45 hover:text-foreground hover:bg-black/[0.05] transition-colors cursor-pointer"
-                    title="Upload a photo of your list"
-                    aria-label="Upload a photo of your list"
-                    data-testid="label-add-image-upload"
-                  >
-                    <ImageUp className="h-4 w-4" />
-                    <input
-                      ref={addFileInputRef}
-                      type="file"
-                      accept="image/*"
-                      className="sr-only"
-                      onChange={(e) => { const f = e.target.files?.[0]; if (f) handleAddImageCapture(f); e.target.value = ""; }}
-                      data-testid="input-add-image-upload"
-                    />
-                  </label>
+        <section className="shopping-add-page mx-auto" data-testid="shopping-add-page" aria-label="Add items">
+          <div className="shopping-add-blotter" data-testid="shopping-add-blotter">
+            <div className="relative">
+              <textarea
+                ref={addTextareaRef}
+                value={addRawText}
+                onChange={(e) => { setAddRawText(e.target.value); resizeAddTextarea(); }}
+                placeholder={"milk, eggs\noven chips\nbananas, yoghurt"}
+                rows={3}
+                className="shopping-add-input w-full resize-none bg-transparent text-[15px] leading-relaxed placeholder:text-muted-foreground placeholder:italic focus:outline-none text-foreground font-medium"
+                style={{ minHeight: "clamp(12rem, 34vh, 20rem)", maxHeight: "45vh" }}
+                aria-label="Add items"
+                data-testid="textarea-add-items"
+              />
+              {addRawText.length > 0 && (
+                <button
+                  onClick={() => { setAddRawText(""); if (addTextareaRef.current) addTextareaRef.current.style.height = "auto"; setTimeout(() => addTextareaRef.current?.focus(), 50); }}
+                  className="absolute top-1 right-1 p-1 rounded-md text-muted-foreground/50 hover:text-foreground transition-colors"
+                  aria-label="Clear"
+                  data-testid="button-add-clear"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </div>
+            <div className="shopping-add-tools flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1">
+                <button
+                  onClick={toggleAddSpeech}
+                  className={`p-2 rounded-full transition-colors ${isAddListening ? "bg-red-50 text-red-500" : "text-muted-foreground/55 hover:text-foreground hover:bg-black/[0.05]"}`}
+                  title={isAddListening ? "Stop listening" : "Speak your list"}
+                  aria-label={isAddListening ? "Stop listening" : "Speak your list"}
+                  data-testid="button-add-speech"
+                >
+                  <Mic className={`h-4 w-4 ${isAddListening ? "animate-pulse" : ""}`} />
+                </button>
+                <button
+                  onClick={() => addCameraInputRef.current?.click()}
+                  disabled={isAddScanning}
+                  className="p-2 rounded-full text-muted-foreground/55 hover:text-foreground hover:bg-black/[0.05] transition-colors disabled:opacity-30"
+                  title="Scan a handwritten list"
+                  aria-label="Scan a handwritten list"
+                  data-testid="button-add-camera"
+                >
+                  {isAddScanning ? <Loader2 className="h-4 w-4 animate-spin" /> : <Camera className="h-4 w-4" />}
+                </button>
+                <label
+                  className="p-2 rounded-full text-muted-foreground/55 hover:text-foreground hover:bg-black/[0.05] transition-colors cursor-pointer"
+                  title="Upload a photo of your list"
+                  aria-label="Upload a photo of your list"
+                  data-testid="label-add-image-upload"
+                >
+                  <ImageUp className="h-4 w-4" />
                   <input
-                    ref={addCameraInputRef}
+                    ref={addFileInputRef}
                     type="file"
                     accept="image/*"
-                    capture="environment"
                     className="sr-only"
-                    aria-hidden="true"
-                    tabIndex={-1}
                     onChange={(e) => { const f = e.target.files?.[0]; if (f) handleAddImageCapture(f); e.target.value = ""; }}
-                    data-testid="input-add-camera-capture"
+                    data-testid="input-add-image-upload"
                   />
-                </div>
-
-                {/* Submit section */}
+                </label>
+                <input
+                  ref={addCameraInputRef}
+                  type="file"
+                  accept="image/*"
+                  capture="environment"
+                  className="sr-only"
+                  aria-hidden="true"
+                  tabIndex={-1}
+                  onChange={(e) => { const f = e.target.files?.[0]; if (f) handleAddImageCapture(f); e.target.value = ""; }}
+                  data-testid="input-add-camera-capture"
+                />
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                {addHistory.length > 0 && (
+                  <DropdownMenu>
+                    <DropdownMenuTrigger asChild>
+                      <Button variant="ghost" size="sm" className="gap-1.5 text-muted-foreground" data-testid="button-add-recent-lists">
+                        <Clock className="h-3.5 w-3.5" />Recent
+                      </Button>
+                    </DropdownMenuTrigger>
+                    <DropdownMenuContent align="end" className="w-64">
+                      {addHistory.map((basket) => (
+                        <DropdownMenuItem
+                          key={basket.id}
+                          onClick={() => { setAddRawText(basket.rawText); setTimeout(resizeAddTextarea, 50); addTextareaRef.current?.focus(); }}
+                          data-testid={`add-history-${basket.id}`}
+                        >
+                          <span className="flex flex-col min-w-0">
+                            <span className="truncate">{basket.parsedItems.slice(0, 3).join(", ")}{basket.parsedItems.length > 3 ? ` +${basket.parsedItems.length - 3}` : ""}</span>
+                            <span className="text-[10px] text-muted-foreground">{basket.parsedItems.length} items · {formatRelativeTime(basket.createdAt)}</span>
+                          </span>
+                        </DropdownMenuItem>
+                      ))}
+                    </DropdownMenuContent>
+                  </DropdownMenu>
+                )}
                 {parsedAddItems.length > 0 && (
-                  <>
-                    <div style={{ height: 1, background: "rgba(0,0,0,0.055)", marginInline: 24 }} />
-                    <div className="px-3 pt-4 pb-3">
-                      <button
-                        onClick={processAndAddToList}
-                        disabled={isAddProcessing}
-                        className="group flex items-center gap-3 w-full rounded-xl border border-primary/30 bg-primary/[0.06] px-4 py-3 text-left hover:bg-primary/[0.12] transition-colors disabled:opacity-60"
-                        data-testid="button-add-to-list"
-                      >
-                        <div className="flex items-center justify-center h-9 w-9 rounded-full bg-primary/15 text-primary shrink-0">
-                          {isAddProcessing ? <Loader2 className="h-4 w-4 animate-spin" /> : <Sparkles className="h-4 w-4" />}
-                        </div>
-                        <div className="flex-1 min-w-0">
-                          <p className="text-sm font-semibold text-primary leading-tight">Add to shopping list</p>
-                          <p className="text-[11px] text-muted-foreground mt-0.5">
-                            {parsedAddItems.length} item{parsedAddItems.length !== 1 ? "s" : ""} — THA will organise and score them
-                          </p>
-                        </div>
-                      </button>
-                    </div>
-                  </>
+                  <Button variant="default" onClick={processAndAddToList} disabled={isAddProcessing} size="sm" data-testid="button-add-to-list">
+                    {isAddProcessing ? <Loader2 className="h-4 w-4 animate-spin" /> : <Plus className="h-4 w-4" />}
+                    Add {parsedAddItems.length} item{parsedAddItems.length !== 1 ? "s" : ""}
+                  </Button>
                 )}
               </div>
             </div>
-
-            {/* Recent Lists — mobile (desktop uses sidebar) */}
-            {addHistory.length > 0 && (
-              <div className="lg:hidden">
-                <div className="flex items-center gap-1.5 mb-2 px-1">
-                  <Clock className="h-3 w-3 text-muted-foreground/40" />
-                  <span className="text-[10px] tracking-widest uppercase font-medium text-muted-foreground/40 select-none">Recent lists</span>
-                </div>
-                <div className="rounded-2xl overflow-hidden" style={{ background: "rgba(253,251,246,0.88)", backdropFilter: "blur(6px)", boxShadow: "0 2px 16px rgba(0,0,0,0.06)" }}>
-                  {addHistory.map((basket, idx) => (
-                    <button
-                      key={basket.id}
-                      onClick={() => { setAddRawText(basket.rawText); setTimeout(resizeAddTextarea, 50); addTextareaRef.current?.focus(); }}
-                      className={`flex items-start justify-between gap-3 w-full px-4 py-3.5 text-left transition-colors hover:bg-black/[0.035] ${idx > 0 ? "border-t border-black/[0.04]" : ""}`}
-                      data-testid={`add-history-mobile-${basket.id}`}
-                    >
-                      <div className="flex-1 min-w-0">
-                        <p className="text-[13px] font-medium truncate text-foreground/80">
-                          {basket.parsedItems.slice(0, 4).join(", ")}{basket.parsedItems.length > 4 ? ` +${basket.parsedItems.length - 4} more` : ""}
-                        </p>
-                        <p className="text-[11px] text-muted-foreground/50 mt-0.5">
-                          {basket.parsedItems.length} item{basket.parsedItems.length !== 1 ? "s" : ""} · {formatRelativeTime(basket.createdAt)}
-                        </p>
-                      </div>
-                      <RotateCcw className="h-3.5 w-3.5 shrink-0 text-muted-foreground/30 mt-0.5" />
-                    </button>
-                  ))}
-                </div>
-              </div>
-            )}
-
-            {/* Current list count — mobile (desktop uses sidebar) */}
-            {items.length > 0 && (
-              <div className="lg:hidden">
-                <button
-                  onClick={() => setMode("review")}
-                  className="w-full flex items-center gap-2 px-4 py-2.5 rounded-lg bg-card/60 border border-border/50 hover:bg-accent/30 transition-colors text-left"
-                >
-                  <ClipboardList className="h-3.5 w-3.5 text-muted-foreground/60 shrink-0" />
-                  <span className="text-xs text-muted-foreground">
-                    {items.length} item{items.length !== 1 ? "s" : ""} in list
-                  </span>
-                  <span className="ml-auto text-[10px] text-primary font-medium">Review →</span>
-                </button>
-              </div>
-            )}
-
-          </div>{/* /main add UI */}
-
-          {/* Right sidebar — Recent Lists + list status (desktop only) */}
-          {(addHistory.length > 0 || items.length > 0) && (
-            <div className="hidden lg:flex flex-col gap-3 w-64 shrink-0">
-              {addHistory.length > 0 && (
-                <div className="rounded-xl overflow-hidden bg-card/60 border border-border/50">
-                  <div className="px-4 py-3 border-b border-border/30 flex items-center gap-2">
-                    <Clock className="h-3.5 w-3.5 text-muted-foreground/50" />
-                    <span className="text-xs font-semibold text-muted-foreground/60 uppercase tracking-wide">Recent Lists</span>
-                  </div>
-                  {addHistory.map((basket, idx) => (
-                    <button
-                      key={basket.id}
-                      onClick={() => { setAddRawText(basket.rawText); setTimeout(resizeAddTextarea, 50); addTextareaRef.current?.focus(); }}
-                      className={`flex items-start justify-between gap-3 w-full px-4 py-3 text-left hover:bg-accent/30 transition-colors ${idx > 0 ? "border-t border-border/30" : ""}`}
-                      data-testid={`add-history-${basket.id}`}
-                    >
-                      <div className="flex-1 min-w-0">
-                        <p className="text-xs font-medium text-foreground/80 truncate">
-                          {basket.parsedItems.slice(0, 3).join(", ")}{basket.parsedItems.length > 3 ? ` +${basket.parsedItems.length - 3}` : ""}
-                        </p>
-                        <p className="text-[10px] text-muted-foreground/50 mt-0.5">
-                          {basket.parsedItems.length} item{basket.parsedItems.length !== 1 ? "s" : ""} · {formatRelativeTime(basket.createdAt)}
-                        </p>
-                      </div>
-                      <RotateCcw className="h-3 w-3 shrink-0 text-muted-foreground/30 mt-0.5" />
-                    </button>
-                  ))}
-                </div>
-              )}
-              {items.length > 0 && (
-                <button
-                  onClick={() => setMode("review")}
-                  className="w-full flex items-center gap-2 px-4 py-2.5 rounded-lg bg-card/60 border border-border/50 hover:bg-accent/30 transition-colors text-left"
-                >
-                  <ClipboardList className="h-3.5 w-3.5 text-muted-foreground/60 shrink-0" />
-                  <span className="text-xs text-muted-foreground">
-                    {items.length} item{items.length !== 1 ? "s" : ""} in list
-                  </span>
-                  <span className="ml-auto text-[10px] text-primary font-medium">Review →</span>
-                </button>
-              )}
-            </div>
-          )}
-
-        </div>
+          </div>
+        </section>
       )}
-
       {/* ── Shopping rows ─────────────────────────────────────────────── */}
       {mode !== "add" && (isLoading ? (
         <div className="space-y-2">
           {[1, 2, 3, 4, 5].map((i) => (
-            <div key={i} className="h-14 rounded-lg bg-muted/40 animate-pulse" />
+            <Skeleton key={i} className="h-14 rounded-lg" />
           ))}
         </div>
+      ) : isError ? (
+        // ORDER IS LOAD-BEARING: tested BEFORE `items.length === 0`, because on
+        // error `items` IS empty (the `= []` default) and the empty state would
+        // otherwise win and lie. "We couldn't load your shopping list" and "your
+        // shopping list is empty" are different sentences about different worlds,
+        // and only one of them is ever true.
+        //
+        // Nothing is rendered here: the banner above already carries the error for
+        // every mode. This branch exists to STOP the empty state below from
+        // claiming the list is empty when the truth is that it failed to load.
+        null
       ) : items.length === 0 ? (
-        <div className="rounded-xl border border-border/50 bg-card/60 px-4 py-8 text-center">
-          <ShoppingCart className="h-8 w-8 text-muted-foreground/30 mx-auto mb-2" />
-          <p className="text-sm text-muted-foreground">Your shopping list is empty.</p>
-          <p className="text-xs text-muted-foreground/70 mt-1">
-            <button onClick={() => setMode("add")} className="text-primary hover:underline">Add items</button>
-            {" "}to get started.
-          </p>
-        </div>
+        // PROD1 — the room's primary absence, and the one a household meets first.
+        // It keeps its own call to action (EmptyState §"the one next action"): an
+        // empty list that does not offer the way out is a dead end, not a state.
+        <EmptyState
+          variant="empty"
+          icon={ShoppingCart}
+          title="Your shopping list is empty"
+          description="Add what you need, and THA will check it against your pantry and your household as you shop."
+          action={
+            <Button variant="default" onClick={() => setMode("add")} data-testid="button-empty-add-items">
+              Add items
+            </Button>
+          }
+          data-testid="empty-list-primary"
+        />
       ) : (
         <>
 
-        <div className="rounded-xl border border-border/50 bg-card/60 overflow-hidden mb-6">
+        <div className="max-w-4xl mx-auto rounded-xl border border-amber-900/10 bg-[rgba(255,250,235,0.22)] overflow-hidden mb-6 shadow-sm">
 
-          {/* ── Review mode: flat list ─────────────────────────────── */}
-          {mode === "review" && (
-            <>
-              {uncheckedItems.length === 0 && checkedItems.length === 0 ? (
-                <div className="px-4 py-8 text-center text-sm text-muted-foreground">
-                  Your basket is empty.
-                </div>
-              ) : (
-                <>
-                  {sortedFilteredItems.length === 0 && sourceFilter !== "all" ? (
-                    <div className="px-4 py-8 text-center text-sm text-muted-foreground">
-                      No items match this filter.
-                    </div>
-                  ) : sortOrder === "item"
-                    ? sortedFilteredItems.map(renderRow)
-                    : sortOrder === "item_category" || !splitByShop
-                      ? reviewUncheckedByCategory.length >= 1
-                        ? reviewUncheckedByCategory.map(({ key, label, items: catItems }) => (
-                            <div key={key}>
-                              <ShopCategoryHeader label={label} count={catItems.length} />
-                              {catItems.map(renderRow)}
-                            </div>
-                          ))
-                        : sortedFilteredItems.map(renderRow)
-                      : reviewUncheckedAlpha.map(renderRow)
-                  }
-                  {filteredCheckedItems.length > 0 && (
-                    <>
-                      <div className="px-4 py-1.5 border-t border-border/30 bg-[hsl(26,15%,96%)] dark:bg-[hsl(26,8%,15%)]">
-                        <span className="text-[10px] uppercase tracking-wide text-muted-foreground font-medium">
-                          Checked ({filteredCheckedItems.length})
-                        </span>
-                      </div>
-                      {filteredCheckedItems.map(renderRow)}
-                    </>
-                  )}
-                </>
-              )}
-            </>
-          )}
+          {/* Review, Prep and Shop keep one list with stable membership and
+              order. Add is its own page and does not render list rows. */}
+          {filteredItems.length === 0 && sourceFilter !== "all" ? (
+            <EmptyState
+              variant="filtered"
+              icon={Filter}
+              title="No items match this filter."
+              description="Your list still has items — this filter is hiding them."
+              data-testid="empty-filtered-shopping"
+            />
+          ) : stableListItems.map(renderRow)}
 
-          {/* ── Shop mode: category groups + status groups ────────── */}
-          {mode === "shop" && (
-            <>
-              {items.length === 0 ? (
-                <div className="px-4 py-8 text-center text-sm text-muted-foreground">
-                  Your shopping list is empty.
-                </div>
-              ) : filteredItems.length === 0 && sourceFilter !== "all" ? (
-                <div className="px-4 py-8 text-center text-sm text-muted-foreground">
-                  No items match this filter.
-                </div>
-              ) : (
-                <>
-                  {/* Still need — grouped by in-store category */}
-                  {shopGroups.need.length > 0 && (
-                    <>
-                      {(shopGroups.found.length > 0 || shopGroups.defer.length > 0 || shopGroups.have.length > 0) && (
-                        <ShopGroupHeader
-                          label="Still need"
-                          count={shopGroups.need.length}
-                          variant="need"
-                        />
-                      )}
-                      {sortOrder === "item"
-                        ? shopGroups.need.map(renderRow)
-                        : shopNeedByCategory.length >= 1
-                          ? shopNeedByCategory.map(({ key, label, items: catItems }) => (
-                              <div key={key}>
-                                <ShopCategoryHeader label={label} count={catItems.length} />
-                                {catItems.map(renderRow)}
-                              </div>
-                            ))
-                          : shopGroups.need.map(renderRow)
-                      }
-                    </>
-                  )}
-
-                  {/* Found it */}
-                  {shopGroups.found.length > 0 && (
-                    <>
-                      <ShopGroupHeader
-                        label="Found it"
-                        count={shopGroups.found.length}
-                        variant="found"
-                      />
-                      {shopGroups.found.map(renderRow)}
-                    </>
-                  )}
-
-                  {/* Next shop */}
-                  {shopGroups.defer.length > 0 && (
-                    <>
-                      <ShopGroupHeader
-                        label="Next shop"
-                        count={shopGroups.defer.length}
-                        variant="defer"
-                      />
-                      {shopGroups.defer.map(renderRow)}
-                    </>
-                  )}
-
-                  {/* Already have (set via Prep stage) */}
-                  {shopGroups.have.length > 0 && (
-                    <>
-                      <ShopGroupHeader
-                        label="Already have"
-                        count={shopGroups.have.length}
-                        variant="have"
-                      />
-                      {shopGroups.have.map(renderRow)}
-                    </>
-                  )}
-
-                  {/* All accounted for */}
-                  {shopGroups.need.length === 0 && filteredItems.length > 0 && (
-                    <div className="px-4 py-4 text-center">
-                      <CheckCircle2 className="h-6 w-6 text-emerald-500 mx-auto mb-1.5" />
-                      <p className="text-sm font-medium text-foreground">
-                        All items accounted for
-                      </p>
-                      <p className="text-xs text-muted-foreground mt-0.5">
-                        Great shop — nothing left to find
-                      </p>
-                    </div>
-                  )}
-                </>
-              )}
-            </>
-          )}
-
-          {/* ── Prep mode: grouped list ────────────────────────────── */}
-          {mode === "prep" && (
-            <>
-              {filteredUncheckedItems.length === 0 && filteredCheckedItems.length === 0 && sourceFilter !== "all" && (
-                <div className="px-4 py-8 text-center text-sm text-muted-foreground">
-                  No items match this filter.
-                </div>
-              )}
-              {prepGroups.pantry.length > 0 && (
-                <>
-                  <PrepGroupHeader
-                    label="Check at home first"
-                    count={prepGroups.pantry.length}
-                    resolvedCount={prepSummary.pantryReviewed}
-                  />
-                  {prepGroups.pantry.map(renderRow)}
-                </>
-              )}
-              {prepGroups.uncertain.length > 0 && (
-                <>
-                  <PrepGroupHeader
-                    label="Quantities to confirm"
-                    count={prepGroups.uncertain.length}
-                    resolvedCount={prepSummary.uncertainResolved}
-                  />
-                  {prepGroups.uncertain.map(renderRow)}
-                </>
-              )}
-              {prepGroups.attention.length > 0 && (
-                <>
-                  <PrepGroupHeader
-                    label="Needs a closer look"
-                    count={prepGroups.attention.length}
-                  />
-                  {prepGroups.attention.map(renderRow)}
-                </>
-              )}
-              {prepGroups.ready.length > 0 && (
-                <>
-                  <PrepGroupHeader
-                    label="Ready to buy"
-                    count={prepGroups.ready.length}
-                  />
-                  {prepGroups.ready.map(renderRow)}
-                </>
-              )}
-              {filteredCheckedItems.length > 0 && (
-                <>
-                  <div className="px-4 py-1.5 border-t border-border/30 bg-muted/20">
-                    <span className="text-[10px] uppercase tracking-wide text-muted-foreground font-medium">
-                      Checked ({filteredCheckedItems.length})
-                    </span>
-                  </div>
-                  {filteredCheckedItems.map(renderRow)}
-                </>
-              )}
-            </>
-          )}
+          {/* ── SHOP3: basket total ──────────────────────────────────
+              Cost was invisible on this surface before convergence. An
+              estimate is labelled as one; a total with nothing behind it
+              shows "-" rather than £0.00. */}
+          <div
+            className="px-4 py-2.5 border-t-2 border-border bg-muted/20 flex items-center gap-3 flex-wrap"
+            data-testid="section-basket-totals"
+          >
+            <span className="text-xs font-semibold text-muted-foreground">
+              {hasAnyEstimateInTotal ? "Basket total incl. estimates" : "Basket total"} · {items.length} {items.length === 1 ? "item" : "items"}
+            </span>
+            <div className="flex-1" />
+            <div className="flex items-center gap-3">
+              <span className="text-sm font-semibold tabular-nums" data-testid="text-basket-total-price">
+                {clientBestTotal !== null
+                  ? `£${clientBestTotal.toFixed(2)}`
+                  : <span className="text-muted-foreground font-normal">-</span>}
+              </span>
+              {/* NSR1 Phase 2 (Shopping): the basket AVERAGE Apple rating is removed. A
+                  per-item rating is information ("a rating on a jar" — GEA13's own allowance);
+                  averaged into one mark over the whole basket it becomes a verdict on the
+                  household's choices, which GEA13 forbids. Per-item ratings remain on items. */}
+            </div>
+          </div>
 
         </div>
+
+        {/* ── SHOP3: price comparison across shops and tiers ───────────── */}
+        {hasPrices && selectedRetailers.length > 0 && (
+          <div className="max-w-4xl mx-auto rounded-xl border border-border/50 bg-card/60 px-4 py-4 mb-6" data-testid="section-comparison-strip">
+            <div className="flex items-center justify-between gap-2 mb-3 flex-wrap">
+              <p className="text-[10px] uppercase tracking-[0.12em] text-muted-foreground/70">Price comparison</p>
+              {hasAnyEstimateInTotal && (
+                <p className="text-[10px] italic text-muted-foreground/80" data-testid="text-comparison-excludes-estimates">
+                  Store comparison excludes estimated items
+                </p>
+              )}
+            </div>
+            <div className="overflow-x-auto rounded-md border border-border">
+              <table className="text-xs" style={{ borderCollapse: "separate", borderSpacing: 0, minWidth: "480px" }} data-testid="table-comparison-strip">
+                <thead>
+                  <tr className="bg-muted/30">
+                    <th className="px-3 py-2 text-left font-medium text-muted-foreground whitespace-nowrap sticky left-0 z-20 bg-muted/30 border-b border-r border-border">Shop</th>
+                    {PRICE_TIERS.map((tier) => (
+                      <th key={tier} className="px-3 py-2 text-right font-medium text-muted-foreground whitespace-nowrap border-b border-border capitalize">{tier}</th>
+                    ))}
+                    <th className="px-3 py-2 text-right font-medium text-muted-foreground whitespace-nowrap sticky right-0 z-20 bg-muted/30 border-b border-l border-border">Current</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {selectedRetailers.map((retailer) => (
+                    <tr key={retailer} className="group" data-testid={`row-comparison-${retailer.replace(/[\s']/g, "-").toLowerCase()}`}>
+                      <td className="px-3 py-2 font-medium text-foreground whitespace-nowrap sticky left-0 z-10 bg-background border-b border-r border-border/50 group-hover:bg-muted/20">{retailer}</td>
+                      {PRICE_TIERS.map((tier) => {
+                        const val = comparisonMatrix[retailer]?.[tier] ?? 0;
+                        return <td key={tier} className="px-3 py-2 text-right tabular-nums text-foreground border-b border-border/50">{val > 0 ? `£${val.toFixed(2)}` : "-"}</td>;
+                      })}
+                      <td className="px-3 py-2 text-right tabular-nums font-semibold text-foreground whitespace-nowrap sticky right-0 z-10 bg-background border-b border-l border-border/50 group-hover:bg-muted/20">
+                        {(currentByRetailer[retailer] ?? 0) > 0 ? `£${(currentByRetailer[retailer] ?? 0).toFixed(2)}` : "-"}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+
+            {/* Which shops to compare, and the household's default tier. */}
+            <div className="flex items-center gap-2 flex-wrap mt-3">
+              <span className="text-[10px] uppercase tracking-[0.12em] text-muted-foreground/70 mr-1">Shops</span>
+              {enhancedSupermarkets.map((s) => (
+                <button
+                  key={s.name}
+                  onClick={() => toggleRetailer(s.name)}
+                  className={`text-xs px-2 py-1 rounded-md border transition-colors ${
+                    selectedRetailers.includes(s.name)
+                      ? "border-primary/40 bg-primary/10 text-foreground font-medium"
+                      : "border-border/50 text-muted-foreground hover:text-foreground"
+                  }`}
+                  data-testid={`toggle-retailer-${s.name.replace(/[\s']/g, "-").toLowerCase()}`}
+                >
+                  {s.name}
+                </button>
+              ))}
+              <div className="flex-1" />
+              <span className="text-[10px] uppercase tracking-[0.12em] text-muted-foreground/70 mr-1">Tier</span>
+              <select
+                value={globalBasketTier}
+                onChange={(e) => {
+                  const v = e.target.value as PriceTier | "item";
+                  setGlobalBasketTier(v);
+                  if (v !== "item") updatePriceTier.mutate(v);
+                }}
+                className="text-xs rounded-md border border-border/50 bg-background px-2 py-1"
+                aria-label="Default price tier for the basket"
+                data-testid="select-basket-tier"
+              >
+                <option value="item">Per item</option>
+                {PRICE_TIERS.map((t) => (
+                  <option key={t} value={t} className="capitalize">{t}</option>
+                ))}
+              </select>
+            </div>
+          </div>
+        )}
         </>
       ))}
 
+      {/* ── SHOP3: Always in basket ────────────────────────────────────
+          The household's saved staples. Before convergence this table was
+          readable only from the retired surface, so these rows were
+          stranded off-nav (DCA1). */}
+      {mode !== "add" && !isLoading && !isError && (
+        <div className="max-w-4xl mx-auto rounded-xl border border-border/50 bg-card/60 px-4 py-4 mb-6" data-testid="section-always-in-basket">
+          <p className="text-[10px] uppercase tracking-[0.12em] text-muted-foreground/70 mb-3">Always in basket</p>
+          {shoppingExtras.length === 0 ? (
+            <p className="text-xs text-muted-foreground mb-3">
+              Staples you save here are offered every time you shop.
+            </p>
+          ) : (
+            <div className="flex flex-col gap-1.5 mb-3">
+              {shoppingExtras.map((extra) => (
+                <div
+                  key={extra.id}
+                  className="flex items-center gap-2 text-sm"
+                  data-testid={`extra-row-${extra.id}`}
+                >
+                  <Checkbox
+                    checked={extra.inBasket}
+                    onCheckedChange={(v) => updateExtra.mutate({ id: extra.id, inBasket: !!v })}
+                    aria-label={`Add ${extra.name} to this shopping list`}
+                    data-testid={`extra-in-basket-${extra.id}`}
+                  />
+                  <span className={extra.inBasket ? "text-foreground" : "text-muted-foreground"}>
+                    {capitalizeWords(extra.name)}
+                  </span>
+                  <button
+                    onClick={() => updateExtra.mutate({ id: extra.id, alwaysAdd: !extra.alwaysAdd })}
+                    className={`text-[10px] px-1.5 py-0.5 rounded border transition-colors ${
+                      extra.alwaysAdd
+                        ? "border-primary/40 bg-primary/10 text-foreground font-medium"
+                        : "border-border/50 text-muted-foreground hover:text-foreground"
+                    }`}
+                    aria-label={extra.alwaysAdd ? `Stop always adding ${extra.name}` : `Always add ${extra.name}`}
+                    data-testid={`extra-always-${extra.id}`}
+                  >
+                    Always
+                  </button>
+                  <div className="flex-1" />
+                  <button
+                    onClick={() => deleteExtra.mutate(extra.id)}
+                    className="text-muted-foreground/70 hover:text-destructive transition-colors"
+                    aria-label={`Remove ${extra.name} from staples`}
+                    data-testid={`extra-delete-${extra.id}`}
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+          <form
+            className="flex items-center gap-2"
+            onSubmit={(e) => {
+              e.preventDefault();
+              const name = newExtraName.trim();
+              if (!name) return;
+              addExtra.mutate({ name, category: "other" });
+              setNewExtraName("");
+            }}
+          >
+            <input
+              value={newExtraName}
+              onChange={(e) => setNewExtraName(e.target.value)}
+              placeholder="Add a staple"
+              className="flex-1 text-sm rounded-md border border-border/50 bg-background px-2.5 py-1.5"
+              aria-label="Add a staple to always keep in the basket"
+              data-testid="input-add-extra"
+            />
+            <Button type="submit" variant="outline" size="sm" disabled={!newExtraName.trim() || addExtra.isPending} data-testid="button-add-extra">
+              Add
+            </Button>
+          </form>
+        </div>
+      )}
+
       {/* ── Fallback footer ────────────────────────────────────────────── */}
-      <div className="flex items-center gap-2 text-xs text-muted-foreground/50 px-1">
+      {/* UX_REFINE1 (D2, accessibility) — was `text-muted-foreground/50`, i.e. a
+          half-opacity muted token, which compounds two dimmings. The token alone
+          is already the design system's secondary-text value. */}
+      <div className="flex items-center gap-2 text-xs text-muted-foreground px-1">
         <FlaskConical className="h-3.5 w-3.5 shrink-0" />
         <span>
-          Full product database also available in{" "}
-          <Link href="/basket" className="hover:text-muted-foreground hover:underline">
-            Basket
+          {/* SHOP3 — re-pointed at the Analyser, which is where the full
+              product database actually lives. The old target was the retired
+              Shopping duplicate, whose own browse panel was a third copy of
+              this same capability. */}
+          {/* PRESENCE1: this read "Full product database also available in the
+              Analyser." — the only sentence in the calmest room in the house,
+              and it was written in the builders' language, not the household's.
+              "Product database" belongs to the people who made this; a family
+              writing "bananas, yoghurt" on a note does not have one. It is the
+              plumbing on the outside of the wall (§ 16.1), stranded alone under
+              the note. The door it opens is genuinely useful and is kept — it
+              now says what a person would say. */}
+          Want to check a label?{" "}
+          <Link href="/analyser" className="hover:text-muted-foreground hover:underline">
+            Look it up in the Analyser
           </Link>
           .
         </span>
       </div>
+
+      </div>{/* /bounded notepad paper scroll area */}
 
       {/* ── In-workspace analyser sheet ─────────────────────────────────── */}
       <WorkspaceAnalyserSheet
@@ -2769,9 +3082,9 @@ export default function ShoppingWorkspacePage() {
           </DialogHeader>
           <div className="space-y-4 py-2">
             <div className="space-y-2">
-              <label className="text-sm font-medium">Choose Supermarket</label>
+              <label className="text-sm font-medium" htmlFor="ws-select-export-supermarket">Choose Supermarket</label>
               <Select value={exportSupermarket} onValueChange={setExportSupermarket}>
-                <SelectTrigger data-testid="select-export-supermarket">
+                <SelectTrigger id="ws-select-export-supermarket" data-testid="select-export-supermarket">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
@@ -2794,7 +3107,7 @@ export default function ShoppingWorkspacePage() {
               <Download className="h-4 w-4" />
               Download
             </Button>
-            <Button onClick={() => handleExport("links")} className="gap-1" data-testid="button-export-links">
+            <Button variant="default" onClick={() => handleExport("links")} className="gap-1" data-testid="button-export-links">
               <ExternalLink className="h-4 w-4" />
               Search Pages
             </Button>
@@ -2882,6 +3195,13 @@ export default function ShoppingWorkspacePage() {
                 <div className="flex items-center gap-2 text-xs text-muted-foreground">
                   <span>{basketResult.matchedCount} product links</span>
                   <span>{basketResult.totalCount - basketResult.matchedCount} search pages</span>
+                  {/* SHOP3 — the field was already carried in state here and
+                      simply never rendered; the retired surface showed it. */}
+                  {basketResult.estimatedTotal != null && (
+                    <span className="tabular-nums" data-testid="text-basket-estimated-total">
+                      Est. total £{basketResult.estimatedTotal.toFixed(2)}
+                    </span>
+                  )}
                 </div>
                 {basketResult.itemUrls.length > 8 && (
                   <Button
@@ -2915,6 +3235,108 @@ export default function ShoppingWorkspacePage() {
         </DialogContent>
       </Dialog>
 
+      {/* ── SHOP3: per-item price comparison ──────────────────────────
+          Ported from the retired surface. Shows every matched product for
+          one line across the household's chosen shops and tiers, and lets
+          them pin a tier for this item or for its whole category. */}
+      <Dialog open={comparisonItem !== null} onOpenChange={(o) => !o && setComparisonItem(null)}>
+        <DialogContent className="sm:max-w-[560px]" data-testid="dialog-price-comparison">
+          <DialogHeader>
+            <DialogTitle className="text-base">
+              {comparisonItem ? capitalizeWords(comparisonItem.productName) : ""}
+            </DialogTitle>
+          </DialogHeader>
+          {comparisonItem && (() => {
+            const matches = allPriceMatches.filter((m) => m.shoppingListItemId === comparisonItem.id);
+            const effTier = getEffectiveTier(comparisonItem);
+            const cat = comparisonItem.category || "other";
+            if (matches.length === 0) {
+              const est = estimateFallbackPrice(comparisonItem.category, comparisonItem.quantityValue, comparisonItem.unit);
+              return (
+                <div className="py-3 space-y-2">
+                  <p className="text-sm text-muted-foreground">
+                    No matched products for this item yet.
+                  </p>
+                  {est != null && (
+                    <p className="text-xs text-muted-foreground">
+                      The basket total uses a category estimate of ~£{est.toFixed(2)} for this line.
+                    </p>
+                  )}
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={() => { lookupPrices.mutate(); setComparisonItem(null); }}
+                    data-testid="button-compare-match-products"
+                  >
+                    Match products
+                  </Button>
+                </div>
+              );
+            }
+            return (
+              <div className="space-y-3 py-1">
+                <div className="overflow-x-auto rounded-md border border-border">
+                  <table className="w-full text-xs" data-testid="table-item-comparison">
+                    <thead>
+                      <tr className="bg-muted/30">
+                        <th className="px-3 py-2 text-left font-medium text-muted-foreground">Shop</th>
+                        <th className="px-3 py-2 text-left font-medium text-muted-foreground">Product</th>
+                        <th className="px-3 py-2 text-left font-medium text-muted-foreground">Tier</th>
+                        <th className="px-3 py-2 text-right font-medium text-muted-foreground">Price</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {matches.map((m) => (
+                        <tr
+                          key={m.id}
+                          className={`border-t border-border/40 ${m.tier === effTier ? "bg-primary/5" : ""}`}
+                          data-testid={`row-item-price-${m.id}`}
+                        >
+                          <td className="px-3 py-2 whitespace-nowrap">{m.supermarket}</td>
+                          <td className="px-3 py-2">{m.productName ?? "-"}</td>
+                          <td className="px-3 py-2 capitalize whitespace-nowrap">{m.tier ?? "-"}</td>
+                          <td className="px-3 py-2 text-right tabular-nums">
+                            {m.price != null ? `£${m.price.toFixed(2)}` : "-"}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className="text-[10px] uppercase tracking-[0.12em] text-muted-foreground/70">Tier for this item</span>
+                  <select
+                    value={comparisonItem.selectedTier ?? ""}
+                    onChange={(e) => updateItemTier.mutate({ id: comparisonItem.id, tier: e.target.value })}
+                    className="text-xs rounded-md border border-border/50 bg-background px-2 py-1"
+                    aria-label="Price tier for this item"
+                    data-testid="select-item-tier"
+                  >
+                    <option value="">Use default ({effTier})</option>
+                    {PRICE_TIERS.map((t) => (
+                      <option key={t} value={t} className="capitalize">{t}</option>
+                    ))}
+                  </select>
+                  <div className="flex-1" />
+                  <span className="text-[10px] uppercase tracking-[0.12em] text-muted-foreground/70">All {cat}</span>
+                  <select
+                    value={getCategoryDefault(cat).tier}
+                    onChange={(e) => setCategoryDefault(cat, "tier", e.target.value)}
+                    className="text-xs rounded-md border border-border/50 bg-background px-2 py-1"
+                    aria-label={`Default price tier for ${cat}`}
+                    data-testid="select-category-tier"
+                  >
+                    {PRICE_TIERS.map((t) => (
+                      <option key={t} value={t} className="capitalize">{t}</option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+            );
+          })()}
+        </DialogContent>
+      </Dialog>
+
       {/* ── Clear confirmation dialog ──────────────────────────────── */}
       <Dialog open={clearDialogOpen} onOpenChange={setClearDialogOpen}>
         <DialogContent className="sm:max-w-[360px]" data-testid="dialog-clear-list">
@@ -2922,18 +3344,39 @@ export default function ShoppingWorkspacePage() {
             <DialogTitle>Clear shopping list?</DialogTitle>
           </DialogHeader>
           <p className="text-sm text-muted-foreground py-2">
-            This will remove all {items.length} item{items.length !== 1 ? "s" : ""} from your shopping list. This cannot be undone.
+            Clear the whole list, or just one source. This cannot be undone.
           </p>
+          {/* SHOP3 — source granularity, ported from the retired /basket surface.
+              Planned items came from the Planner; quick list items were added by
+              hand. Clearing one should not take the other. */}
+          <div className="flex flex-col gap-2">
+            <Button
+              variant="outline"
+              onClick={() => clearBySource("planned")}
+              disabled={plannedCount === 0}
+              data-testid="button-clear-planned"
+            >
+              Clear planned items ({plannedCount})
+            </Button>
+            <Button
+              variant="outline"
+              onClick={() => clearBySource("quick_list")}
+              disabled={quickListCount === 0}
+              data-testid="button-clear-quick-list"
+            >
+              Clear quick list ({quickListCount})
+            </Button>
+          </div>
           <DialogFooter className="gap-2">
             <Button variant="outline" onClick={() => setClearDialogOpen(false)}>Cancel</Button>
             <Button
               variant="destructive"
-              onClick={() => clearAll.mutate()}
+              onClick={() => clearBySource("all")}
               disabled={clearAll.isPending}
               data-testid="button-confirm-clear"
             >
               {clearAll.isPending ? <RefreshCw className="h-4 w-4 mr-2 animate-spin" /> : <Trash2 className="h-4 w-4 mr-2" />}
-              Clear List
+              Clear all {items.length}
             </Button>
           </DialogFooter>
         </DialogContent>

@@ -30,6 +30,12 @@ export default {
           DEFAULT: "hsl(var(--primary) / <alpha-value>)",
           foreground: "hsl(var(--primary-foreground) / <alpha-value>)",
           border: "var(--primary-border)",
+          // UX2 — the house green as a SURFACE and as INK ON that surface, each
+          // resolved per mode in index.css. These exist so intelligence tints stop
+          // reaching for Tailwind's `green-*`, which was a second platform green
+          // answering to nothing. Not a severity scale and not a status colour.
+          tint: "hsl(var(--primary-tint) / <alpha-value>)",
+          ink: "hsl(var(--primary-ink) / <alpha-value>)",
         },
         secondary: {
           DEFAULT: "hsl(var(--secondary) / <alpha-value>)",
@@ -87,6 +93,12 @@ export default {
         display: ["var(--font-display)"],
         serif: ["var(--font-serif)"],
         mono: ["var(--font-mono)"],
+        // UIA §8 — the signature voice. Deliberately NOT exposed as a Tailwind
+        // utility: `font-signature` would be a one-token door into the third
+        // typeface from any surface in the product, which is the exact spread
+        // §8 forbids. The one sanctioned entry point is the `.text-signature`
+        // role in index.css. This comment exists so the next person to notice
+        // the gap knows it is a decision, not an omission.
       },
       keyframes: {
         "accordion-down": {
@@ -102,6 +114,9 @@ export default {
         "accordion-down": "accordion-down 0.2s ease-out",
         "accordion-up": "accordion-up 0.2s ease-out",
       },
+      // PX1-W2 (fnd-px-breakpoint-six-truths): the default sm/md/lg screens stand
+      // unchanged — `md` (768px) is the CSS face of MOBILE_BREAKPOINT, owned by
+      // client/src/hooks/use-adaptive-density.tsx. Change them together or not at all.
       screens: {
         "3xl": "1920px",
       },

@@ -1,10 +1,13 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useToast } from "@/hooks/use-toast";
+import { useTrackedMutation } from "@/hooks/use-tracked-mutation";
 import { apiRequest } from "@/lib/queryClient";
 import { api } from "@shared/routes";
 import type { FullWeek, FullDay } from "@/lib/planner-types";
 import type { PlannerEntry } from "@shared/schema";
 import type { EntryTarget } from "@/components/PlannerMealPickerPanel";
+import { invalidateMealLibrary } from "@/hooks/use-meals";
+import type { PlanShoppingSelection } from "@/lib/plan-to-shopping-review-model";
 
 export interface FreezerDeduction {
   mealId: number;
@@ -13,10 +16,24 @@ export interface FreezerDeduction {
   portionsDeducted: number;
 }
 
+/**
+ * 2026-11-27 (P3) — the household told the review dialog how many servings of this
+ * meal's cook are destined for the freezer (toFreeze), separate from what's deducted
+ * FROM existing frozen stock (FreezerDeduction, above). Aggregated by mealId in case
+ * the same meal was planned on more than one day this batch — one freezer-recording
+ * prompt per meal, not one per planner entry.
+ */
+export interface FreezerTarget {
+  mealId: number;
+  mealName: string;
+  toFreeze: number;
+}
+
 export interface ShoppingHandoffData {
   itemCount: number;
   needsReviewCount: number;
   freezerDeductions: FreezerDeduction[];
+  freezerTargets: FreezerTarget[];
 }
 
 // Minimal duplicates of page-level slot helpers — kept local to avoid a shared-utils file
@@ -112,6 +129,8 @@ export function usePlannerOperations({
     },
     onSettled: () => {
       qc.invalidateQueries({ queryKey: ["/api/planner/full"] });
+      // RM4: recency/frequency ordering of the ready-meal library follows planning
+      qc.invalidateQueries({ queryKey: ["/api/planner/ready-meal-library"] });
     },
   });
 
@@ -220,7 +239,11 @@ export function usePlannerOperations({
     },
   });
 
-  const duplicateEntryMutation = useMutation({
+  // PX1-W0 (fnd-px-technical-errors-to-household): this toast forwarded err.message,
+  // which queryClient.ts throws as `${status}: ${rawBody}` — the household read
+  // "500: Internal Server Error". Feedback now belongs to the mutation (declared copy
+  // only), and the technical detail goes to the console for us.
+  const duplicateEntryMutation = useTrackedMutation({
     mutationFn: async (params: { entryId: number; targetDayId?: number }) => {
       const body: Record<string, number> = {};
       if (params.targetDayId !== undefined) body.targetDayId = params.targetDayId;
@@ -231,12 +254,16 @@ export function usePlannerOperations({
       }
       return res.json();
     },
-    onSuccess: (_data, params) => {
-      qc.invalidateQueries({ queryKey: ["/api/planner/full"] });
-      toast({ title: params.targetDayId ? "Meal copied" : "Duplicated" });
+    feedback: {
+      success: (_data, params) => (params.targetDayId ? "Meal copied" : "Duplicated"),
+      failure: "Couldn't copy that meal",
+      failureDescription: "Your planner hasn't changed — the meal is still only where it was. Please try again.",
     },
-    onError: (err: Error) => {
-      toast({ title: "Failed to duplicate", description: err.message, variant: "destructive" });
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["/api/planner/full"] });
+    },
+    onError: (err) => {
+      console.error("[planner:duplicate-entry]", err);
     },
   });
 
@@ -300,7 +327,7 @@ export function usePlannerOperations({
   });
 
   const addToBasketMutation = useMutation({
-    mutationFn: async (mealSelections: { mealId: number; count: number }[]) => {
+    mutationFn: async (mealSelections: PlanShoppingSelection[]) => {
       const res = await apiRequest("POST", api.shoppingList.generateFromMeals.path, { mealSelections });
       return res.json();
     },
@@ -316,10 +343,23 @@ export function usePlannerOperations({
       const deductions: FreezerDeduction[] = Array.isArray(data) ? [] : (data?.freezerDeductions ?? []);
       const needsReviewCount = items.filter(i => i.needsReview).length;
 
+      // P3 — toFreeze is computed client-side only (in the review dialog), never sent
+      // back by the server, so it's aggregated from the ORIGINAL selections here, not
+      // from `data`. Summed by mealId: the same meal planned on more than one day this
+      // batch should prompt the household to record ONE freezer total, not several.
+      const freezerTargetsByMeal = new Map<number, FreezerTarget>();
+      for (const sel of mealSelections) {
+        if (!sel.toFreeze || sel.toFreeze <= 0) continue;
+        const existing = freezerTargetsByMeal.get(sel.mealId);
+        if (existing) existing.toFreeze += sel.toFreeze;
+        else freezerTargetsByMeal.set(sel.mealId, { mealId: sel.mealId, mealName: sel.mealName, toFreeze: sel.toFreeze });
+      }
+      const freezerTargets = Array.from(freezerTargetsByMeal.values());
+
       if (onShoppingHandoff && items.length > 0) {
-        onShoppingHandoff({ itemCount: items.length, needsReviewCount, freezerDeductions: deductions });
+        onShoppingHandoff({ itemCount: items.length, needsReviewCount, freezerDeductions: deductions, freezerTargets });
       } else {
-        const totalServings = mealSelections.reduce((sum, s) => sum + s.count, 0);
+        const totalServings = mealSelections.reduce((sum, s) => sum + s.servingsNeeded, 0);
         toast({ title: "Added to basket", description: `${totalServings} meal serving${totalServings !== 1 ? "s" : ""}` });
       }
     },
@@ -328,22 +368,30 @@ export function usePlannerOperations({
     },
   });
 
-  const addToFreezerMutation = useMutation({
-    mutationFn: async (mealId: number) => {
-      const today = new Date().toISOString().split("T")[0];
-      const res = await apiRequest("POST", "/api/freezer", { mealId, totalPortions: 1, remainingPortions: 1, frozenDate: today });
+  // PX1-W0 (fnd-px-technical-errors-to-household): was printing the raw response body
+  // ("500: Internal Server Error") into the freezer toast. Declared copy only now.
+  const addToFreezerMutation = useTrackedMutation({
+    mutationFn: async ({ mealId, servings }: { mealId: number; servings: number }) => {
+      // CONV1 P6 / BEH-6: `frozenDate` is NOT sent — the server stamps the
+      // household's civil day (HT12). This was the second copy of the client's
+      // UTC "today"; both are retired.
+      const res = await apiRequest("POST", "/api/freezer", { mealId, totalPortions: servings, remainingPortions: servings });
       if (!res.ok) {
         const b = await res.json().catch(() => ({}));
         throw new Error(b.message ?? "Failed to add to freezer");
       }
       return res.json();
     },
+    feedback: {
+      success: "Added to freezer",
+      failure: "Couldn't add that to the freezer",
+      failureDescription: "Nothing has been added — your freezer is as it was. Please try again.",
+    },
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["/api/freezer"] });
-      toast({ title: "Added to freezer" });
     },
-    onError: (err: Error) => {
-      toast({ title: "Could not add to freezer", description: err.message, variant: "destructive" });
+    onError: (err) => {
+      console.error("[planner:add-to-freezer]", err);
     },
   });
 
@@ -396,11 +444,15 @@ export function usePlannerOperations({
       }
 
       qc.invalidateQueries({ queryKey: ["/api/planner/full"] });
-      qc.invalidateQueries({ queryKey: ["/api/meals"] });
+      invalidateMealLibrary(qc);
       toast({ title: `"${trimmedName}" added`, description: "Appears as unresolved — link a recipe when ready." });
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : undefined;
-      toast({ title: "Failed to add meal idea", description: msg ?? "Please try again.", variant: "destructive" });
+      // PX1-W0 (fnd-px-technical-errors-to-household): err.message here is whatever the
+      // server returned verbatim (apiRequest throws `${status}: ${body}`). The meal is
+      // rolled back above when the planner write fails, so the household can be told
+      // plainly that nothing was added. Detail stays in the console, for us.
+      console.error("[planner:create-planner-intent]", err);
+      toast({ title: "Couldn't add that meal idea", description: "Nothing has been added to your planner. Please try again.", variant: "destructive" });
     }
   };
 
@@ -424,44 +476,6 @@ export function usePlannerOperations({
     duplicateEntryMutation.mutate({ entryId: entry.id, targetDayId: sortedDays[idx + 1].id });
   };
 
-  const collectMealSelections = (days: FullDay[], mealTypeFilter?: string): { mealId: number; count: number }[] => {
-    const counts = new Map<number, number>();
-    for (const day of days) {
-      for (const entry of day.entries) {
-        if (mealTypeFilter && entry.mealType !== mealTypeFilter) continue;
-        counts.set(entry.mealId, (counts.get(entry.mealId) ?? 0) + 1);
-      }
-    }
-    return Array.from(counts.entries()).map(([mealId, count]) => ({ mealId, count }));
-  };
-
-  const addDayToBasket = (day: FullDay) => {
-    const selections = collectMealSelections([day]);
-    if (selections.length === 0) {
-      toast({ title: "No meals to add for this day" });
-      return;
-    }
-    addToBasketMutation.mutate(selections);
-  };
-
-  const addSlotToBasket = (mealType: string, sortedDays: FullDay[]) => {
-    const selections = collectMealSelections(sortedDays, mealType);
-    if (selections.length === 0) {
-      toast({ title: "No meals in this slot" });
-      return;
-    }
-    addToBasketMutation.mutate(selections);
-  };
-
-  const addAllToBasket = (sortedDays: FullDay[]) => {
-    const selections = collectMealSelections(sortedDays);
-    if (selections.length === 0) {
-      toast({ title: "No meals planned this week" });
-      return;
-    }
-    addToBasketMutation.mutate(selections);
-  };
-
   return {
     upsertEntryMutation,
     addEntryMutation,
@@ -477,9 +491,5 @@ export function usePlannerOperations({
     createPlannerIntent,
     clearEntry,
     handleRepeatTomorrow,
-    collectMealSelections,
-    addDayToBasket,
-    addSlotToBasket,
-    addAllToBasket,
   };
 }

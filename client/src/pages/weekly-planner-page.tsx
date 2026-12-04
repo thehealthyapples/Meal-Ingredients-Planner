@@ -1,6 +1,12 @@
-import React, { useState, useEffect, useMemo, useRef, useCallback } from "react";
+import { Skeleton } from "@/components/ui/skeleton";
+// PROD1 — the canonical error presentation, adopted beside the Skeleton PX1
+// already brought to this room. Loading had an owner here; failure did not.
+import { LoadError } from "@/components/ui/load-error";
+import { EmptyState } from "@/components/ui/empty-state";
+import React, { useState, useEffect, useMemo, useRef, useCallback, Fragment } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { useLocation } from "wouter";
+import { safetyUnavailableNote } from "@shared/explanations/household-withholding";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogFooter } from "@/components/ui/dialog";
@@ -10,11 +16,12 @@ import { Input } from "@/components/ui/input";
 import { Badge } from "@/components/ui/badge";
 import { Tabs, TabsContent } from "@/components/ui/tabs";
 import { Checkbox } from "@/components/ui/checkbox";
-import { X, Plus, Coffee, Sun, Moon, Cookie, Search, Loader2, ChefHat, ShoppingBasket, Copy, Calendar, CalendarDays, UtensilsCrossed, Snowflake, Baby, PersonStanding, Wine, LayoutGrid, Share2, LayoutList, Flame, Pencil, ExternalLink, AlertTriangle, ShoppingCart, ChevronLeft, ChevronRight, Trash2, Sparkles, Lock, DollarSign, Shield, Fish, Beef, Salad, HelpCircle, ChevronDown, ChevronUp, RefreshCw, Microscope, Wheat, Droplets, Droplet, Globe, Package, Store, Users, Wand2, Camera, BookOpen, MoreHorizontal, Check, GripVertical } from "lucide-react";
+import { X, Plus, Coffee, Sun, Moon, Cookie, Search, Loader2, ChefHat, ShoppingBasket, Copy, Calendar, CalendarDays, UtensilsCrossed, Snowflake, Baby, PersonStanding, Wine, LayoutGrid, Share2, LayoutList, Flame, Pencil, ExternalLink, AlertTriangle, ShoppingCart, ChevronLeft, ChevronRight, Trash2, Sparkles, Lock, DollarSign, Shield, ShieldAlert, Fish, Beef, Salad, HelpCircle, ChevronDown, ChevronUp, RefreshCw, Microscope, Wheat, Droplets, Droplet, Globe, Package, Store, Users, Wand2, Camera, BookOpen, MoreHorizontal, Check, GripVertical, Zap, Leaf } from "lucide-react";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Switch } from "@/components/ui/switch";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuSub, DropdownMenuSubContent, DropdownMenuSubTrigger, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
+import { ContextMenu, ContextMenuTrigger, ContextMenuContent, ContextMenuItem, ContextMenuSeparator, ContextMenuSub, ContextMenuSubContent, ContextMenuSubTrigger } from "@/components/ui/context-menu";
 import { Sheet, SheetContent } from "@/components/ui/sheet";
 import { usePlannerContext } from "@/contexts/PlannerContext";
 import { PlannerWorkspaceContext } from "@/contexts/PlannerWorkspaceContext";
@@ -23,35 +30,39 @@ import { usePlannerScan } from "@/hooks/use-planner-scan";
 import { usePlannerOperations, type ShoppingHandoffData } from "@/hooks/use-planner-operations";
 import { PlannerAssistantPanel } from "@/components/PlannerAssistantPanel";
 import type { ResolveTarget, PlaceholderItem } from "@/components/PlannerAssistantPanel";
+import { usePublishCompanionContext } from "@/components/conversation/companion-context";
 import { SmartReviewPanelContent } from "@/components/SmartReviewPanelContent";
 import type { FullDay, FullWeek, SmartCandidate, MealExplanation, SmartSuggestEntry, SmartSuggestResult } from "@/lib/planner-types";
 import type { EntryTarget, PlannerProductResult } from "@/components/PlannerMealPickerPanel";
 import { SharePlanDialog } from "@/components/share-plan-dialog";
+import { PlanToShoppingReviewDialog } from "@/components/plan-to-shopping-review-dialog";
+import { buildPlanToShoppingReview, type PlanToShoppingReviewItem, type PlanShoppingSelection } from "@/lib/plan-to-shopping-review-model";
 import { PlannerScanReview, type PlannerScanData, type PlannerDayEntry } from "@/components/PlannerScanReview";
 import { RecipeScanReview, type RecipeScanData } from "@/components/RecipeScanReview";
 import { emitStageProposal } from "@/lib/planner-staging-bus";
-import { computeMealVariety, EMPTY_VARIETY_SCORE } from "@shared/canonical/plant-classifier";
-import { getMealNutrients } from "@/lib/nutrition-insights";
+// PLAN2 — `computeMealVariety`, `EMPTY_VARIETY_SCORE`, `getMealNutrients` and
+// `MealNutrientTags` were imported here and never used: the per-meal nutrient and
+// variety render was wired as far as the import line and no further. The imports are
+// removed rather than completed, because the renders they were for now live in the
+// components that own them (`PlannerMealCard` draws the variety dots,
+// `nutrition-variety-chips` the chips). Completing them here would have put a second
+// per-meal nutrition render on the page that already delegates it.
 import PlannerIntelligenceStrip from "@/components/PlannerIntelligenceStrip";
 import { CookbookMealIntelligenceStrip } from "@/components/CookbookMealIntelligenceStrip";
-import { getMealBoosts } from "@/lib/nutrition-boosts";
-import { MealNutrientTags } from "@/components/nutrition-insights-panel";
 import { useUser } from "@/hooks/use-user";
-import { apiRequest, queryClient } from "@/lib/queryClient";
-import { FirstVisitHint } from "@/components/first-visit-hint";
-import { MealUpliftPanel, UpliftCardIndicator, SHOPPING_LIST_KEYS, selectVisibleBoosts } from "@/components/MealUpliftPanel";
+import { apiRequest, fetchPlannerFull, queryClient } from "@/lib/queryClient";
+import { MealUpliftPanel, SHOPPING_LIST_KEYS, selectVisibleBoosts } from "@/components/MealUpliftPanel";
 import type { UpliftMatchResult } from "@/components/MealUpliftPanel";
-import { buildWeeklyReuseMap, normaliseForReuse } from "@/lib/ingredient-reuse";
+import { buildWeeklyReuseMap } from "@/lib/ingredient-reuse";
 import { useToast } from "@/hooks/use-toast";
+import { useTrackedMutation } from "@/hooks/use-tracked-mutation";
 import { ToastAction } from "@/components/ui/toast";
 import { api } from "@shared/routes";
 import type { PlannerWeek, PlannerDay, PlannerEntry, Meal, FreezerMeal, Nutrition, MealCategory, WeekEaterOverride, MealUpliftApplication } from "@shared/schema";
 import type { HouseholdEater, GuestEater } from "@shared/household-eater";
 import type { AdaptationResult, HouseholdSafePreview } from "@shared/meal-adaptation";
-import { computeRestrictionSafety, type EaterProfile } from "@shared/restrictions/restriction-safety";
-import { shouldExcludeRecipe } from "@shared/dietRules";
 import { ONBOARDING_DIET_OPTIONS, DIET_PATTERN_OPTIONS, ALLERGY_INTOLERANCE_OPTIONS } from "@/lib/diets";
-import { WorkspaceHeader } from "@/components/workspace-header";
+import { WorkspaceHeader, pageContainerClass } from "@/components/workspace-header";
 import { AdaptationReviewSheet } from "@/components/AdaptationReviewSheet";
 import {
   DndContext,
@@ -72,7 +83,8 @@ import {
 import { sortableKeyboardCoordinates, SortableContext, verticalListSortingStrategy, arrayMove } from "@dnd-kit/sortable";
 import { DroppablePlannerCell, SortablePlannerEntry, MobileSortableMealEntry, MobileDayDropTarget, DroppableProvisioning, type DragItemData, type DropZoneData } from "@/components/PlannerDragDrop";
 import { PlannerMealCardContent } from "@/components/PlannerMealCard";
-import thaAppleSrc from "@/assets/icons/tha-apple.png";
+import { invalidateMealLibrary } from "@/hooks/use-meals";
+import "@/styles/planner-physical.css";
 
 interface MatrixRow {
   id: string;
@@ -83,6 +95,11 @@ interface MatrixRow {
   addMealType: string;
   icon: React.ElementType;
   iconColor: string;
+  // Desktop hanging-planner presentation: Breakfast/Lunch/Dinner are the three
+  // principal rows the physical planner is built around. Every other row
+  // (snacks, drinks, kids, baby) stays fully present and functional but reads
+  // as a lighter, secondary addition rather than a fourth+ principal row.
+  isPrincipal: boolean;
 }
 
 
@@ -108,11 +125,18 @@ const MEAL_TYPES = [
 ];
 
 const BASE_MATRIX_ROWS: MatrixRow[] = [
-  { id: "breakfast", label: "Breakfast", mealType: "breakfast", audience: "adult", isDrink: false, addMealType: "breakfast", icon: Coffee, iconColor: "text-amber-500" },
-  { id: "lunch",     label: "Lunch",     mealType: "lunch",     audience: "adult", isDrink: false, addMealType: "lunch",      icon: Sun,    iconColor: "text-orange-500" },
-  { id: "dinner",    label: "Dinner",    mealType: "dinner",    audience: "adult", isDrink: false, addMealType: "dinner",     icon: Moon,   iconColor: "text-indigo-500" },
-  { id: "snacks",    label: "Snacks",    mealType: "snacks",    audience: "adult", isDrink: false, addMealType: "snacks",     icon: Cookie, iconColor: "text-green-500" },
+  { id: "breakfast", label: "Breakfast", mealType: "breakfast", audience: "adult", isDrink: false, addMealType: "breakfast", icon: Coffee, iconColor: "text-amber-500", isPrincipal: true },
+  { id: "lunch",     label: "Lunch",     mealType: "lunch",     audience: "adult", isDrink: false, addMealType: "lunch",      icon: Sun,    iconColor: "text-orange-500", isPrincipal: true },
+  { id: "dinner",    label: "Dinner",    mealType: "dinner",    audience: "adult", isDrink: false, addMealType: "dinner",     icon: Moon,   iconColor: "text-indigo-500", isPrincipal: true },
+  { id: "snacks",    label: "Snacks",    mealType: "snacks",    audience: "adult", isDrink: false, addMealType: "snacks",     icon: Cookie, iconColor: "text-green-500", isPrincipal: false },
 ];
+
+/** "Add {label}s to basket" — naive suffixing produced "Lunchs" and "Snackss". */
+function pluralizeMealLabel(label: string): string {
+  if (label.endsWith("Snacks")) return label;
+  if (label.endsWith("Lunch")) return `${label}es`;
+  return `${label}s`;
+}
 
 function findEntry(entries: PlannerEntry[], mealType: string, audience: string, isDrink: boolean = false): PlannerEntry | undefined {
   return entries.find(e => e.mealType === mealType && e.audience === audience && e.isDrink === isDrink);
@@ -141,18 +165,10 @@ function getCellEntries(entries: PlannerEntry[], row: MatrixRow): PlannerEntry[]
     .sort((a, b) => a.position !== b.position ? a.position - b.position : a.id - b.id);
 }
 
-function getUPFColorFn(score?: number) {
-  if (!score) return "text-muted-foreground";
-  if (score <= 20) return "text-green-600 dark:text-green-400";
-  if (score <= 50) return "text-yellow-600 dark:text-yellow-400";
-  return "text-red-600 dark:text-red-400";
-}
-function getUPFLabelFn(score?: number) {
-  if (!score) return "Unknown";
-  if (score <= 20) return "Minimal";
-  if (score <= 50) return "Moderate";
-  return "High";
-}
+// NSR1 Phase 2 (Planner): getUPFColorFn/getUPFLabelFn deleted — a green/yellow/red
+// "Minimal/Moderate/High" traffic-light grade with ZERO call sites in this page (dead
+// code; SmartReviewPanelContent holds its own copies). CRAFT1 §6 (delete before adding;
+// components survive only if they strengthen) and GEA18 (no duplicate ownership).
 
 // Use pointer coordinates to detect day-nav drops (so finger-over-day triggers reliably),
 // then fall back to closestCenter for slot/entry targets.
@@ -272,6 +288,53 @@ function saveActiveWeek(value: string | null): void {
   } catch {}
 }
 
+// ── PLANNER1 — the continuous timeline's calendar labels ─────────────────────
+// A week is anchored to a civil Monday (`weekStartDate`, "YYYY-MM-DD"); it runs Monday→
+// Sunday. These render that anchor as a real date range ("20–26 July 2026"). Civil dates
+// are zone-less, so the arithmetic is UTC to avoid device-timezone drift. A week with no
+// anchor (a legacy week THA cannot date — HT7) has no range, and the caller shows its
+// name instead. No date is ever invented here — an absent anchor stays absent.
+const PLANNER_MONTH_NAMES = [
+  "January", "February", "March", "April", "May", "June",
+  "July", "August", "September", "October", "November", "December",
+];
+
+function parseIsoDate(value: string | null | undefined): { y: number; m: number; d: number } | null {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value ?? "");
+  if (!match) return null;
+  return { y: Number(match[1]), m: Number(match[2]), d: Number(match[3]) };
+}
+
+/** Shift a civil "YYYY-MM-DD" by whole days (UTC-based, so it never drifts by zone). */
+function shiftIsoDays(value: string, deltaDays: number): string {
+  const p = parseIsoDate(value);
+  if (!p) return value;
+  const dt = new Date(Date.UTC(p.y, p.m - 1, p.d));
+  dt.setUTCDate(dt.getUTCDate() + deltaDays);
+  const yy = dt.getUTCFullYear();
+  const mm = String(dt.getUTCMonth() + 1).padStart(2, "0");
+  const dd = String(dt.getUTCDate()).padStart(2, "0");
+  return `${yy}-${mm}-${dd}`;
+}
+
+/** "20–26 July 2026" · "29 June – 5 July 2026" · "28 Dec 2026 – 3 Jan 2027" · null if undated. */
+function formatWeekRange(weekStartDate: string | null | undefined): string | null {
+  const start = parseIsoDate(weekStartDate);
+  if (!start) return null;
+  const end = parseIsoDate(shiftIsoDays(weekStartDate as string, 6));
+  if (!end) return null;
+  const sM = PLANNER_MONTH_NAMES[start.m - 1];
+  const eM = PLANNER_MONTH_NAMES[end.m - 1];
+  if (start.y === end.y && start.m === end.m) return `${start.d}–${end.d} ${sM} ${start.y}`;
+  if (start.y === end.y) return `${start.d} ${sM} – ${end.d} ${eM} ${start.y}`;
+  return `${start.d} ${sM} ${start.y} – ${end.d} ${eM} ${end.y}`;
+}
+
+/** The short chip label for a week: its date range when anchored, else its name. */
+function weekLabel(week: { weekStartDate: string | null; weekName: string }): string {
+  return formatWeekRange(week.weekStartDate) ?? week.weekName;
+}
+
 // Phase 1 execution lifecycle: cooked-state helpers (localStorage, no schema migration needed)
 const COOKED_ENTRIES_KEY = "planner:cooked-entries";
 
@@ -291,82 +354,31 @@ function saveCookedEntries(ids: Set<number>): void {
   } catch {}
 }
 
-// ─── Fallback uplift helper ───────────────────────────────────────────────────
-// Converts deterministic boost suggestions from nutrition-boosts.ts into the
-// UpliftMatchResult shape consumed by MealUpliftPanel, applying household
-// filtering and deduplication against server-backed suggestions.
-
-function buildFallbackUpliftMatch(
-  mealName: string,
-  ingredients: string[],
-  householdEaters: HouseholdEater[],
-  serverKeys: Set<string>,
-): UpliftMatchResult | null {
-  const candidates = getMealBoosts(mealName, ingredients);
-
-  const eaterProfiles: EaterProfile[] = householdEaters.map((e) => ({
-    displayName: e.displayName,
-    hardRestrictions: e.hardRestrictions,
-  }));
-  const allDietTypes = householdEaters.flatMap((e) => e.defaultDietTypes);
-
-  const filtered = candidates.filter((boost) => {
-    if (eaterProfiles.length > 0) {
-      const safety = computeRestrictionSafety([boost.name], eaterProfiles);
-      if (safety.some((r) => r.status === "unsafe" || r.status === "warning")) return false;
-    }
-    for (const diet of allDietTypes) {
-      if (shouldExcludeRecipe(boost.name, { dietPattern: diet, dietRestrictions: [] })) return false;
-    }
-    return true;
-  });
-
-  // Suppress items already covered by server uplift (normalised key comparison)
-  const deduplicated = filtered.filter(
-    (boost) => !serverKeys.has(normaliseForReuse(boost.name)),
-  );
-
-  if (deduplicated.length === 0) return null;
-
-  return {
-    ruleId: "fallback-deterministic-boosts",
-    ruleName: "Nutrition Boost",
-    suggestions: deduplicated.map((boost) => ({
-      ingredient: boost.name,
-      action: "add" as const,
-      why: `A nutritious ${boost.category.replace("-", " ")} suggestion for this meal.`,
-    })),
-    nutritionTags: [],
-    confidence: "medium" as const,
-    priority: 0,
-  };
-}
-
-// Builds the merged uplift match list (server rules + deterministic fallback
-// boosts) shown for a meal. Used by both the planner card indicator and the
-// detail-dialog panel so they operate on identical data — the card previously
-// counted server matches only and omitted the fallback, undercounting the panel.
-function buildMergedMatches(
-  mealName: string,
-  ingredients: string[],
-  serverMatches: UpliftMatchResult[],
-  householdEaters: HouseholdEater[],
-): UpliftMatchResult[] {
-  const serverKeys = new Set(
-    serverMatches.flatMap((m) => m.suggestions.map((s) => normaliseForReuse(s.ingredient))),
-  );
-  const fallbackMatch = buildFallbackUpliftMatch(mealName, ingredients, householdEaters, serverKeys);
-  return fallbackMatch ? [...serverMatches, fallbackMatch] : serverMatches;
-}
+// ─── Uplift matches ───────────────────────────────────────────────────────────
+// The uplift suggestions shown for a meal are exactly the ones the canonical owner
+// authored and reviewed (server/lib/uplift-rules.ts, SoT Domain 17), matched by
+// server/lib/uplift-engine.ts. There is nothing to merge them with, and that is
+// the point.
+//
+// SEC4 retired a client-side fallback that ran nutrition-boosts.ts through a
+// browser-authored rule identity — a rule that existed nowhere on the server, with
+// a `why` string templated in the browser. It
+// was shown beside the reviewed rules and was indistinguishable from them, and on
+// accept it was persisted stamped as THA's own reviewed guidance. Nothing replaces
+// it: an unreviewed suggestion is not one THA is entitled to make
+// (ARCHITECTURE_PRINCIPLES.md Principle 6), and /api/uplift/accept now rejects it.
 
 export default function WeeklyPlannerPage() {
   const { toast } = useToast();
   const qc = useQueryClient();
   const [activeWeek, setActiveWeek] = useState<string>(() => loadActiveWeek());
+  const [archiveWeekId, setArchiveWeekId] = useState<number | null>(null);
+  const [archiveMenuOpen, setArchiveMenuOpen] = useState(false);
   const [renameWeekId, setRenameWeekId] = useState<number | null>(null);
   const [renameValue, setRenameValue] = useState("");
   const [clearWeekId, setClearWeekId] = useState<number | null>(null);
   const [mobileAssistantOpen, setMobileAssistantOpen] = useState(false);
+  const [workspaceOpen, setWorkspaceOpen] = useState(false);
   const [pickerTarget, setPickerTarget] = useState<EntryTarget | null>(null);
   const [sharePlanOpen, setSharePlanOpen] = useState(false);
   const [saveWeekOpen, setSaveWeekOpen] = useState(false);
@@ -419,6 +431,8 @@ export default function WeeklyPlannerPage() {
   const resolveTargetValidatedRef = useRef(false);
   // Active-week restore: guard so invalid-week correction only runs once after first load
   const activeWeekValidatedRef = useRef(false);
+  // PLANNER1 — land on the current week once per mount (the default landing view).
+  const plannerLandedRef = useRef(false);
   const { user } = useUser();
   const [, navigate] = useLocation();
 
@@ -450,12 +464,6 @@ export default function WeeklyPlannerPage() {
     // Fork case: if the system meal was forked, update mealDetail so the dialog
     // resolves the live meal by the new fork ID rather than the original meal ID.
     setMealDetail(prev => {
-      // PROOF STEP 4 — handleUpliftAccepted logic
-      console.log("[BOOST-PROOF] STEP4 handleUpliftAccepted:", {
-        incomingMealId: mealId,
-        currentMealDetailMealId: prev?.meal.id,
-        willUpdate: !(!prev || prev.meal.id === mealId),
-      });
       if (!prev || prev.meal.id === mealId) return prev;
       return { ...prev, meal: { ...prev.meal, id: mealId } };
     });
@@ -501,7 +509,7 @@ export default function WeeklyPlannerPage() {
       qc.invalidateQueries({ queryKey: ["/api/user/planner-settings"] });
     },
     onError: () => {
-      toast({ title: "Failed to update settings", variant: "destructive" });
+      toast({ title: "Couldn't update your settings", description: "Try again in a moment.", variant: "destructive" });
     },
   });
 
@@ -509,7 +517,10 @@ export default function WeeklyPlannerPage() {
     updateSettingsMutation.mutate({ [key]: value });
   };
 
-  const loadTemplateMutation = useMutation({
+  // PX1-W0 (fnd-px-technical-errors-to-household): the failure toast forwarded
+  // err.message, which is the raw response body from queryClient.ts. Declared copy only
+  // now; the underlying error is logged for us.
+  const loadTemplateMutation = useTrackedMutation({
     mutationFn: async () => {
       const defaultRes = await fetch("/api/plan-templates/default");
       if (!defaultRes.ok) throw new Error("No default template found");
@@ -518,21 +529,67 @@ export default function WeeklyPlannerPage() {
       if (!applyRes.ok) throw new Error("Failed to apply template");
       return applyRes.json();
     },
-    onSuccess: (data) => {
-      qc.invalidateQueries({ queryKey: ["/api/planner/full"] });
-      toast({
-        title: "Plan loaded!",
-        description: `${data.createdCount + data.updatedCount} meals added to your planner.`,
-      });
+    feedback: {
+      success: "Plan loaded!",
+      successDescription: (data) => `${data.createdCount + data.updatedCount} meals added to your planner.`,
+      failure: "Couldn't load this plan",
+      failureDescription: "The plan hasn't been added. Have a look at your planner, then please try again.",
     },
-    onError: (err: Error) => {
-      toast({ title: "Failed to load plan", description: err.message, variant: "destructive" });
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["/api/planner/full"] });
+    },
+    onError: (err) => {
+      console.error("[planner:load-default-template]", err);
     },
   });
 
-  const { data: fullPlanner = [], isPending: isLoading } = useQuery<FullWeek[]>({
-    queryKey: ["/api/planner/full"],
+  // PROD1 — without `isError`, the `= []` default swallows a failed load and the
+  // week grid paints seven blank days: the household is shown an empty plan and
+  // concludes their week's planning has been wiped. Nothing was lost; the request
+  // failed. Those are different sentences and the room must be able to say both.
+  const { data: fullPlanner = [], isPending: isLoading, isError: plannerError, refetch: refetchPlanner } = useQuery<FullWeek[]>({
+    queryKey: ["/api/planner/full", "recent", archiveWeekId],
+    queryFn: () => fetchPlannerFull<FullWeek>("recent", archiveWeekId),
   });
+
+  const { data: archiveWeekOptions = [], isLoading: archiveWeeksLoading } = useQuery<Pick<PlannerWeek, "id" | "weekNumber" | "weekName" | "weekStartDate">[]>({
+    queryKey: ["/api/planner/weeks"],
+    enabled: archiveMenuOpen,
+  });
+
+  // PLANNER1 — the household's real current dated week (created on demand server-side). The
+  // Planner LANDS on this: it is the present, resolved from the household's own clock, never
+  // from a device default. It is a concrete dated week (the six-slot window can no longer
+  // expire), so the landing never has to "pick" a week (BEH-3) — the server made the present.
+  const { data: currentWeek } = useQuery<{ weekId: number; weekNumber: number; weekName: string; weekStartDate: string | null }>({
+    queryKey: ["/api/planner/timeline/current"],
+  });
+
+  const recentWeekIds = new Set(fullPlanner.filter((week) => week.id !== archiveWeekId).map((week) => week.id));
+  const archivedWeeks = archiveWeekOptions
+    .filter((week) => !recentWeekIds.has(week.id) && (!week.weekStartDate || (currentWeek?.weekStartDate && week.weekStartDate < currentWeek.weekStartDate)))
+    .sort((a, b) => (b.weekStartDate ?? "").localeCompare(a.weekStartDate ?? "") || b.weekNumber - a.weekNumber);
+
+  // 2026-11-22 (owner-reported) — the Smart Suggest wizard's "Apply" button read
+  // "Apply to Week 23", a raw internal ordinal (PLANNER1 §; see plannerWeeks.weekNumber's
+  // own doc comment — "NOT a time coordinate") that appears NOWHERE else in the planner's
+  // own UI: every other week picker here already speaks through `weekLabel()` (the dated
+  // range, or the week's name when undated). "This week" / "next week" is friendlier still
+  // when the household IS anchored to a calendar (the common case once a week has a real
+  // start date) — computed from the SAME `currentWeek` resolution this page already reads
+  // for its own "today" landing, never re-derived.
+  const activeWeekObj = fullPlanner.find((week) => week.weekNumber === Number(activeWeek));
+  const activeWeekFriendlyLabel = (() => {
+    if (!activeWeekObj) return activeWeek ? `Week ${activeWeek}` : "this week";
+    if (currentWeek?.weekStartDate && activeWeekObj.weekStartDate) {
+      if (activeWeekObj.weekStartDate === currentWeek.weekStartDate) return "this week";
+      if (activeWeekObj.weekStartDate === shiftIsoDays(currentWeek.weekStartDate, 7)) return "next week";
+      if (activeWeekObj.weekStartDate === shiftIsoDays(currentWeek.weekStartDate, -7)) return "last week";
+    } else if (currentWeek?.weekNumber === activeWeekObj.weekNumber) {
+      return "this week";
+    }
+    return weekLabel(activeWeekObj);
+  })();
 
   const { data: meals = [] } = useQuery<Meal[]>({
     queryKey: ["/api/meals"],
@@ -579,11 +636,60 @@ export default function WeeklyPlannerPage() {
     return buildWeeklyReuseMap(mealsThisWeek);
   }, [activeWeekData, mealById]);
 
+  // ── Batch-cook label: a meal repeated across lunch/dinner this week ──────────
+  // 2026-11-22 (owner-requested) — "this needs to be displayed as such to make
+  // it a feature". Purely derived from whatever is actually on the week, so it
+  // labels a repeat honestly regardless of how it got there (the wizard's
+  // "batch cook lunches & dinners" toggle, or a household manually repeating a
+  // meal) — never breakfast, matching the owner's own framing that breakfast
+  // repetition doesn't need a feature, it's just breakfast.
+  const batchCookLabelByEntryId = useMemo<Map<number, string>>(() => {
+    const result = new Map<number, string>();
+    if (!activeWeekData) return result;
+    const occurrencesByMealId = new Map<number, number>();
+    for (const day of activeWeekData.days) {
+      for (const entry of day.entries) {
+        if (entry.mealType !== "lunch" && entry.mealType !== "dinner") continue;
+        occurrencesByMealId.set(entry.mealId, (occurrencesByMealId.get(entry.mealId) ?? 0) + 1);
+      }
+    }
+    for (const day of activeWeekData.days) {
+      for (const entry of day.entries) {
+        if (entry.mealType !== "lunch" && entry.mealType !== "dinner") continue;
+        const count = occurrencesByMealId.get(entry.mealId) ?? 0;
+        if (count >= 2) result.set(entry.id, `Batch cook ×${count}`);
+      }
+    }
+    return result;
+  }, [activeWeekData]);
+
   // ── Planner context (Phase 1A + 5B: assistant panel routing + selected day) ─
   const { assistantMode, setAssistantMode, selectedDayId, setSelectedDayId } = usePlannerContext();
+  const workspacePanelVisible = workspaceOpen || mobileAssistantOpen || assistantMode !== null;
+
+  const closePlannerWorkspace = () => {
+    if (plannerScanOpen) handlePlannerScanOpenChange(false);
+    if (assistantMode === "resolve") setResolveSession(null);
+    setAssistantMode(null);
+    setWorkspaceOpen(false);
+    setMobileAssistantOpen(false);
+  };
+
+  const togglePlannerWorkspace = () => {
+    if (workspacePanelVisible) {
+      closePlannerWorkspace();
+    } else {
+      setWorkspaceOpen(true);
+      setMobileAssistantOpen(true);
+    }
+  };
 
   // ── Shopping handoff state (Phase 3: post-generation continuity) ─────────────
   const [shoppingHandoff, setShoppingHandoff] = useState<ShoppingHandoffData | null>(null);
+  const [planShoppingReviewOpen, setPlanShoppingReviewOpen] = useState(false);
+  const [shoppingReviewItems, setShoppingReviewItems] = useState<PlanToShoppingReviewItem[]>([]);
+  const [freezerCandidate, setFreezerCandidate] = useState<Meal | null>(null);
+  const [frozenServings, setFrozenServings] = useState("");
 
   // Once planner data first loads, validate restored resolveSession. If the entry no longer
   // exists (deleted/stale), clear the session and exit resolve mode.
@@ -612,6 +718,47 @@ export default function WeeklyPlannerPage() {
     }
   }, [fullPlanner, activeWeek]);
 
+  // PLANNER1 — land on the household's current dated week once it and the timeline are
+  // known. This is the default landing view; navigation afterwards is the user's and is
+  // remembered within the session. We never "pick" a week — the server resolved the present
+  // from the household's own clock and created it, so the current week is always concrete.
+  useEffect(() => {
+    if (plannerLandedRef.current) return;
+    if (!currentWeek || !fullPlanner.length) return;
+    if (!fullPlanner.some(w => w.weekNumber === currentWeek.weekNumber)) return;
+    plannerLandedRef.current = true;
+    setActiveWeek(String(currentWeek.weekNumber));
+  }, [currentWeek, fullPlanner]);
+
+  // PLANNER1 — step the continuous timeline by one week in either direction, without limit.
+  // The target Monday is the active week's own anchor ±7 days. An existing dated week is
+  // selected; otherwise the server CREATES it (the household declaring that week — TIME1
+  // §6.2) and we land on it. Undated legacy weeks carry no anchor to step from, so date
+  // navigation is offered only when the active week is anchored — legacy weeks stay
+  // reachable through the selector.
+  const [navigatingWeek, setNavigatingWeek] = useState(false);
+  const goToAdjacentWeek = useCallback(async (direction: -1 | 1) => {
+    const anchor = activeWeekData?.weekStartDate;
+    if (!anchor || navigatingWeek) return; // an undated legacy week has no calendar step; use the selector
+    const targetMonday = shiftIsoDays(anchor, direction * 7);
+    const existing = fullPlanner.find(w => w.weekStartDate === targetMonday);
+    if (existing) {
+      const isDefaultWeek = fullPlanner.some((week) => week.id === existing.id && week.id !== archiveWeekId);
+      setArchiveWeekId(isDefaultWeek ? null : existing.id);
+      setActiveWeek(String(existing.weekNumber));
+      return;
+    }
+    setNavigatingWeek(true);
+    try {
+      const res = await apiRequest("POST", "/api/planner/timeline/week", { weekStartDate: targetMonday });
+      const week = (await res.json()) as { weekId: number; weekNumber: number };
+      setArchiveWeekId(week.weekId);
+      setActiveWeek(String(week.weekNumber));
+    } finally {
+      setNavigatingWeek(false);
+    }
+  }, [activeWeekData, archiveWeekId, fullPlanner, navigatingWeek]);
+
   // ── Smart Suggest domain ──────────────────────────────────────────────────
   const {
     smartLoading, smartResult,
@@ -633,6 +780,7 @@ export default function WeeklyPlannerPage() {
     clearSmartResult,
   } = useSmartSuggest({
     meals, fullPlanner, activeWeek, activeWeekData,
+    activeWeekLabel: activeWeekFriendlyLabel,
     onReviewReady: () => setAssistantMode("smart-review"),
     onApplied: () => setAssistantMode(null),
   });
@@ -763,7 +911,7 @@ export default function WeeklyPlannerPage() {
       qc.invalidateQueries({ queryKey: ["/api/planner/entries", mealDetail?.entry.id, "eaters"] });
     },
     onError: () => {
-      toast({ title: "Failed to update eaters", variant: "destructive" });
+      toast({ title: "Couldn't update who's eating", description: "Try again in a moment.", variant: "destructive" });
     },
   });
 
@@ -796,21 +944,29 @@ export default function WeeklyPlannerPage() {
     },
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["/api/meals", mealDetail?.meal.id, "uplift-applications"] });
-      qc.invalidateQueries({ queryKey: ["/api/meals"] });
+      invalidateMealLibrary(qc);
       qc.invalidateQueries({ queryKey: ["/api/planner/full"] });
       for (const key of SHOPPING_LIST_KEYS) {
         qc.invalidateQueries({ queryKey: key });
       }
     },
     onError: () => {
-      toast({ title: "Failed to remove boost", variant: "destructive" });
+      toast({ title: "Couldn't remove the boost", description: "Try again in a moment.", variant: "destructive" });
     },
   });
 
   // ── Week eater overrides (Phase 4) ───────────────────────────────────────────
   const [weekDietsOpen, setWeekDietsOpen] = useState(false);
 
-  const activeWeekId = fullPlanner.find((w) => w.weekNumber === Number(activeWeek))?.id;
+  // PLANNERPERF1 — prefer the already-resolved id from the lightweight
+  // /api/planner/timeline/current payload when it names the same week, so
+  // provisioning and eater-overrides don't have to wait on the much heavier
+  // /api/planner/full response just to learn a number they can get sooner.
+  // Converges to the identical value once fullPlanner resolves (the ?? never
+  // wins once activeWeekData exists), so no UI reads a different week id.
+  const activeWeekId =
+    fullPlanner.find((w) => w.weekNumber === Number(activeWeek))?.id ??
+    (currentWeek && currentWeek.weekNumber === Number(activeWeek) ? currentWeek.weekId : undefined);
 
   // ── Weekly provisioning (Phase 5) ─────────────────────────────────────────────
   const [provisioningOpen, setProvisioningOpen] = useState(false);
@@ -840,7 +996,7 @@ export default function WeeklyPlannerPage() {
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["/api/planner/weeks", activeWeekId, "provisioning"] });
     },
-    onError: () => toast({ title: "Failed to remove item", variant: "destructive" }),
+    onError: () => toast({ title: "Couldn't remove that item", description: "Try again in a moment.", variant: "destructive" }),
   });
 
   const addProvisioningFromDragMutation = useMutation({
@@ -870,7 +1026,7 @@ export default function WeeklyPlannerPage() {
       if (!res.ok) throw new Error("Failed to save override");
     },
     onSuccess: () => queryClient.invalidateQueries({ queryKey: ["/api/planner/weeks", activeWeekId, "eater-overrides"] }),
-    onError: () => toast({ title: "Failed to save diet override", variant: "destructive" }),
+    onError: () => toast({ title: "Couldn't save the diet change", description: "Try again in a moment.", variant: "destructive" }),
   });
 
   const deleteOverrideMutation = useMutation({
@@ -879,7 +1035,7 @@ export default function WeeklyPlannerPage() {
       if (!res.ok) throw new Error("Failed to remove override");
     },
     onSuccess: () => queryClient.invalidateQueries({ queryKey: ["/api/planner/weeks", activeWeekId, "eater-overrides"] }),
-    onError: () => toast({ title: "Failed to remove diet override", variant: "destructive" }),
+    onError: () => toast({ title: "Couldn't remove the diet change", description: "Try again in a moment.", variant: "destructive" }),
   });
 
   // ── Meal adaptation (Phase 3) ────────────────────────────────────────────────
@@ -889,7 +1045,9 @@ export default function WeeklyPlannerPage() {
   const [variantAccepted, setVariantAccepted] = useState(false);
   const [reviewSheetOpen, setReviewSheetOpen] = useState(false);
 
-  const adaptMutation = useMutation({
+  // PX1-W0 (fnd-px-technical-errors-to-household): "Adaptation failed / 500: Internal
+  // Server Error" was the household's whole explanation. Declared copy only now.
+  const adaptMutation = useTrackedMutation({
     mutationFn: async (entryId: number): Promise<AdaptationResult> => {
       const res = await apiRequest("POST", `/api/planner/entries/${entryId}/adapt`);
       if (!res.ok) {
@@ -898,6 +1056,10 @@ export default function WeeklyPlannerPage() {
       }
       return res.json();
     },
+    feedback: {
+      failure: "Couldn't adapt this meal",
+      failureDescription: "The meal is unchanged in your planner. Please try again.",
+    },
     onSuccess: () => {
       // Refresh the planner so the stored result is reflected
       qc.invalidateQueries({ queryKey: ["/api/planner/full"] });
@@ -905,8 +1067,8 @@ export default function WeeklyPlannerPage() {
       setHouseholdSafeChoice(null);
       setVariantAccepted(false);
     },
-    onError: (err: Error) => {
-      toast({ title: "Adaptation failed", description: err.message, variant: "destructive" });
+    onError: (err) => {
+      console.error("[planner:adapt-entry]", err);
     },
   });
 
@@ -939,7 +1101,7 @@ export default function WeeklyPlannerPage() {
       setGuestRestrictions([]);
       setAddGuestOpen(false);
     },
-    onError: () => toast({ title: "Failed to add guest", variant: "destructive" }),
+    onError: () => toast({ title: "Couldn't add the guest", description: "Try again in a moment.", variant: "destructive" }),
   });
 
   const removeGuestMutation = useMutation({
@@ -950,7 +1112,7 @@ export default function WeeklyPlannerPage() {
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["/api/planner/entries", mealDetail?.entry.id, "guests"] });
     },
-    onError: () => toast({ title: "Failed to remove guest", variant: "destructive" }),
+    onError: () => toast({ title: "Couldn't remove the guest", description: "Try again in a moment.", variant: "destructive" }),
   });
 
   const { data: myWeekTemplates = [] } = useQuery<any[]>({
@@ -980,7 +1142,11 @@ export default function WeeklyPlannerPage() {
       setSaveWeekOpen(false);
       setSaveWeekName("");
     },
-    onError: (err: Error) => toast({ title: "Couldn't save week", description: err.message, variant: "destructive" }),
+    // PX1-W0 (fnd-px-technical-errors-to-household): forwarded the raw response body.
+    onError: (err: Error) => {
+      console.error("[planner:save-week]", err);
+      toast({ title: "Couldn't save your week", description: "Your planner is unchanged — nothing has been lost. Please try again.", variant: "destructive" });
+    },
   });
 
   const loadWeekMutation = useMutation({
@@ -996,7 +1162,11 @@ export default function WeeklyPlannerPage() {
       toast({ title: "Week loaded", description: `${data.createdCount + data.updatedCount} meals added` });
       setLoadWeekOpen(false);
     },
-    onError: (err: Error) => toast({ title: "Couldn't load week", description: err.message, variant: "destructive" }),
+    // PX1-W0 (fnd-px-technical-errors-to-household): forwarded the raw response body.
+    onError: (err: Error) => {
+      console.error("[planner:load-week]", err);
+      toast({ title: "Couldn't load that week", description: "Your planner is unchanged. Please try again.", variant: "destructive" });
+    },
   });
 
   const renameMutation = useMutation({
@@ -1010,7 +1180,7 @@ export default function WeeklyPlannerPage() {
       setRenameValue("");
     },
     onError: () => {
-      toast({ title: "Failed to rename week", variant: "destructive" });
+      toast({ title: "Couldn't rename the week", description: "Try again in a moment.", variant: "destructive" });
     },
   });
 
@@ -1033,9 +1203,6 @@ export default function WeeklyPlannerPage() {
     addToFreezerMutation,
     createPlannerIntent,
     handleRepeatTomorrow,
-    addDayToBasket,
-    addSlotToBasket,
-    addAllToBasket,
   } = usePlannerOperations({
     fullPlanner,
     selectedDayId,
@@ -1065,7 +1232,9 @@ export default function WeeklyPlannerPage() {
       toast({ title: `Day copied`, description: `${data.created} meal${data.created !== 1 ? "s" : ""} added` });
     },
     onError: (err: Error) => {
-      toast({ title: "Failed to copy day", description: err.message, variant: "destructive" });
+      // PX1-W0 (fnd-px-technical-errors-to-household): forwarded the raw response body.
+      console.error("[planner:copy-day]", err);
+      toast({ title: "Couldn't copy that day", description: "Nothing has been added to the day you were copying into. Please try again.", variant: "destructive" });
     },
   });
 
@@ -1429,7 +1598,7 @@ export default function WeeklyPlannerPage() {
       },
       onError: () => {
         setResolveSession(prev => prev ? { ...prev, pendingRecipeLink: null } : null);
-        toast({ title: "Failed to link recipe", variant: "destructive" });
+        toast({ title: "Couldn't link the recipe", description: "Try again in a moment.", variant: "destructive" });
       },
     });
   };
@@ -1447,7 +1616,7 @@ export default function WeeklyPlannerPage() {
     params.set("dayId", String(target.dayId));
     params.set("entryId", String(target.entryId));
     setAssistantMode(null);
-    navigate(`/meals?${params.toString()}`);
+    navigate(`/cookbook/grid?${params.toString()}`);
   };
 
   const handleScanFromReview = (target: ResolveTarget) => {
@@ -1524,31 +1693,52 @@ export default function WeeklyPlannerPage() {
         barcode: product.barcode ?? undefined,
       });
       const meal = await mealRes.json();
-      qc.invalidateQueries({ queryKey: ["/api/meals"] });
+      invalidateMealLibrary(qc);
       selectMeal(meal.id);
     } catch {
       toast({ title: "Could not add product to planner", variant: "destructive" });
     }
   };
 
-  const getUPFColor = (score?: number) => {
-    if (!score) return "text-muted-foreground";
-    if (score <= 20) return "text-green-600 dark:text-green-400";
-    if (score <= 50) return "text-yellow-600 dark:text-yellow-400";
-    return "text-red-600 dark:text-red-400";
-  };
-  const getUPFLabel = (score?: number) => {
-    if (!score) return "Unknown";
-    if (score <= 20) return "Minimal";
-    if (score <= 50) return "Moderate";
-    return "High";
-  };
+  // NSR1 Phase 2 (Planner): the second dead copy of the UPF traffic-light grade
+  // (getUPFColor/getUPFLabel) is deleted — no call site here either (CRAFT1 §6, GEA18).
 
   const sortedDays = activeWeekData?.days?.slice().sort((a, b) => {
     const aIdx = MONDAY_FIRST_ORDER.indexOf(a.dayOfWeek);
     const bIdx = MONDAY_FIRST_ORDER.indexOf(b.dayOfWeek);
     return aIdx - bIdx;
   }) || [];
+  const planShoppingReviewItems = useMemo(
+    () => buildPlanToShoppingReview(sortedDays, meals, pantryNames),
+    [sortedDays, meals, pantryNames],
+  );
+  const openShoppingReview = (days: FullDay[], mealType?: string, entryId?: number) => {
+    const selectedDays = days.map(day => ({
+      ...day,
+      entries: day.entries.filter(entry => (!mealType || entry.mealType === mealType) && (entryId === undefined || entry.id === entryId)),
+    }));
+    const reviewItems = buildPlanToShoppingReview(selectedDays, meals, pantryNames);
+    if (reviewItems.length === 0) {
+      toast({ title: "No meals to add for this selection" });
+      return;
+    }
+    setShoppingReviewItems(reviewItems);
+    setPlanShoppingReviewOpen(true);
+  };
+  const confirmPlanShopping = (selections: PlanShoppingSelection[]) => {
+    addToBasketMutation.mutate(selections, { onSuccess: () => setPlanShoppingReviewOpen(false) });
+  };
+  const openFreezerConfirmation = (meal: Meal, prefillServings?: number) => {
+    setFreezerCandidate(meal);
+    setFrozenServings(prefillServings && prefillServings > 0 ? String(prefillServings) : "");
+  };
+
+  // HOUSE2: the Planner had a loading branch (PX1-W4.8) and a failed-load branch
+  // (PROD1) but no *empty* branch — so a household with no meals planned saw seven
+  // blank columns and no words. This is the room Home's primary CTA sends a new
+  // household to first.
+  const activeWeekIsEmpty =
+    !!activeWeekData && sortedDays.every((d) => d.entries.length === 0);
 
   const getNextDay = (currentDayId: number): FullDay | undefined => {
     const idx = sortedDays.findIndex((d) => d.id === currentDayId);
@@ -1617,36 +1807,85 @@ export default function WeeklyPlannerPage() {
   const visibleRows = useMemo((): MatrixRow[] => {
     const rows: MatrixRow[] = [...BASE_MATRIX_ROWS];
     if (plannerSettings?.enableDrinks) {
-      rows.push({ id: "drinks", label: "Drinks", mealType: undefined, audience: "adult", isDrink: true, addMealType: "snacks", icon: Wine, iconColor: "text-purple-400" });
+      rows.push({ id: "drinks", label: "Drinks", mealType: undefined, audience: "adult", isDrink: true, addMealType: "snacks", icon: Wine, iconColor: "text-purple-400", isPrincipal: false });
     }
     if (plannerSettings?.enableChildMeals) {
-      rows.push({ id: "child-breakfast", label: "Kids Breakfast", mealType: "breakfast", audience: "child", isDrink: false, addMealType: "breakfast", icon: PersonStanding, iconColor: "text-sky-500" });
-      rows.push({ id: "child-lunch",     label: "Kids Lunch",     mealType: "lunch",     audience: "child", isDrink: false, addMealType: "lunch",     icon: PersonStanding, iconColor: "text-sky-500" });
-      rows.push({ id: "child-dinner",    label: "Kids Dinner",    mealType: "dinner",    audience: "child", isDrink: false, addMealType: "dinner",    icon: PersonStanding, iconColor: "text-sky-500" });
+      rows.push({ id: "child-breakfast", label: "Kids Breakfast", mealType: "breakfast", audience: "child", isDrink: false, addMealType: "breakfast", icon: PersonStanding, iconColor: "text-sky-500", isPrincipal: false });
+      rows.push({ id: "child-lunch",     label: "Kids Lunch",     mealType: "lunch",     audience: "child", isDrink: false, addMealType: "lunch",     icon: PersonStanding, iconColor: "text-sky-500", isPrincipal: false });
+      rows.push({ id: "child-dinner",    label: "Kids Dinner",    mealType: "dinner",    audience: "child", isDrink: false, addMealType: "dinner",    icon: PersonStanding, iconColor: "text-sky-500", isPrincipal: false });
     }
     if (plannerSettings?.enableBabyMeals) {
-      rows.push({ id: "baby-breakfast", label: "Baby Breakfast", mealType: "breakfast", audience: "baby", isDrink: false, addMealType: "breakfast", icon: Baby, iconColor: "text-pink-500" });
-      rows.push({ id: "baby-lunch",     label: "Baby Lunch",     mealType: "lunch",     audience: "baby", isDrink: false, addMealType: "lunch",     icon: Baby, iconColor: "text-pink-500" });
-      rows.push({ id: "baby-dinner",    label: "Baby Dinner",    mealType: "dinner",    audience: "baby", isDrink: false, addMealType: "dinner",    icon: Baby, iconColor: "text-pink-500" });
+      rows.push({ id: "baby-breakfast", label: "Baby Breakfast", mealType: "breakfast", audience: "baby", isDrink: false, addMealType: "breakfast", icon: Baby, iconColor: "text-pink-500", isPrincipal: false });
+      rows.push({ id: "baby-lunch",     label: "Baby Lunch",     mealType: "lunch",     audience: "baby", isDrink: false, addMealType: "lunch",     icon: Baby, iconColor: "text-pink-500", isPrincipal: false });
+      rows.push({ id: "baby-dinner",    label: "Baby Dinner",    mealType: "dinner",    audience: "baby", isDrink: false, addMealType: "dinner",    icon: Baby, iconColor: "text-pink-500", isPrincipal: false });
     }
     return rows;
   }, [plannerSettings]);
 
+  // PRESENCE1: `total` is gone. It existed only to be the denominator of
+  // "14/28 meals planned", and with that retired there is no consumer for a
+  // number describing how full a household's week ought to be.
   const weekStats = useMemo(() => {
-    if (!sortedDays.length) return { filled: 0, total: sortedDays.length * MEAL_TYPES.length };
     let filled = 0;
     for (const day of sortedDays) {
       for (const slot of MEAL_TYPES) {
         if (findEntry(day.entries, slot.key, "adult")) filled++;
       }
     }
-    return { filled, total: sortedDays.length * MEAL_TYPES.length };
+    return { filled };
   }, [sortedDays]);
 
   const selectedDay = useMemo(() => {
     if (selectedDayId) return sortedDays.find(d => d.id === selectedDayId) ?? sortedDays[0] ?? null;
     return sortedDays[0] ?? null;
   }, [selectedDayId, sortedDays]);
+
+  // PHASE5D — Conversational Planner. Two pointers, and deliberately not a third.
+  //
+  //   activePlannerWeekId — the week ON SCREEN. Until now nothing published it, so
+  //     the assembler fell back to `getPlannerWeeks(userId)[0]` — ordered by
+  //     weekNumber, i.e. WEEK 1, FOREVER. The planner persona's own shipped quick
+  //     action ("What meals do I have this week?") answered about week 1 no matter
+  //     which week the household was reading. That is the bug this line closes.
+  //
+  //   selectedPlannerDayId — the day the household EXPLICITLY selected (the
+  //     PlannerContext selection, persisted). Never `selectedDay`, which falls back
+  //     to sortedDays[0] for the grid's benefit: that fallback is a fine thing to
+  //     RENDER and a dangerous thing to ACT on, and "add it to that day" must never
+  //     resolve to a day nobody chose (TIP3 Risk R6).
+  //
+  //   selectedMealSlot — NOT published, because the planner has no such state: slot
+  //     is chosen per-action, never "in view". Inventing one here is exactly the
+  //     guess companion-actions.ts:103 refuses to make, so the planner `add` action
+  //     stays an honest gap rather than a coin-flip about someone's dinner.
+  //
+  // COMP_ACT2 — a fourth pointer, and it does not weaken the third.
+  //
+  //   selectedPlannerEntry* — the entry whose sheet or detail dialog the household
+  //     has OPEN. Opening one is an unambiguous act ("I am working with this meal"),
+  //     which is what makes it safe to act on where an ambient "current entry" would
+  //     not be. It carries the entry's own id, its meal, its day and its slot — so
+  //     the Companion can offer Move (to the day they separately selected) and
+  //     Replace (with a meal they've just found) against a REAL target instead of a
+  //     guess. All four go together: a partial pointer is not a target.
+  //
+  //     Published only while the sheet is open, and cleared the moment it closes —
+  //     the household stops being offered an action on a meal they have put down.
+  //     `contextEntry` (long-press sheet) wins over `mealDetail` (tap dialog) when
+  //     both exist, because it is the more specific, more recent act.
+  //
+  //     Note this still publishes NO `selectedMealSlot`: the paragraph above stands
+  //     unchanged. An entry's OWN slot is a fact about that entry; it is not a claim
+  //     that any slot is "in view", and it is deliberately sent under its own name.
+  const openPlannerEntry = contextEntry ?? mealDetail;
+  usePublishCompanionContext({
+    activePlannerWeekId: activeWeekData?.id,
+    selectedPlannerDayId: selectedDayId ?? undefined,
+    selectedPlannerEntryId: openPlannerEntry?.entry.id,
+    selectedPlannerEntryMealId: openPlannerEntry?.meal.id,
+    selectedPlannerEntryDayId: openPlannerEntry?.dayId,
+    selectedPlannerEntrySlot: openPlannerEntry?.mealType,
+  });
 
   const placeholderItems = useMemo((): PlaceholderItem[] => {
     const items: PlaceholderItem[] = [];
@@ -1698,19 +1937,79 @@ export default function WeeklyPlannerPage() {
   ]);
 
   if (isLoading) {
+    // PX1-W4.8 (fnd-px-loading-vocabulary): the loading branch used to replace the
+    // ENTIRE page — header and week tabs included — with a lone spinner in an
+    // h-[60vh] void: maximal layout shift on the heaviest surface. The header now
+    // stays painted and the wait is content-shaped (Skeleton, the canonical owner).
     return (
-      <div className="flex items-center justify-center h-[60vh]">
-        <Loader2 className="h-8 w-8 animate-spin text-primary" />
-      </div>
+      <>
+        <WorkspaceHeader title="Planner" realm="planner" wide titleTestId="text-weekly-planner-title" />
+        <div className={`${pageContainerClass(true)} pb-4 space-y-3`} data-testid="loading-planner">
+          <Skeleton className="h-9 w-64" />
+          {/* FNDFIX5 (2026-11-03) — PX1-W4.8 made this content-shaped to stop
+              a full-page spinner void, but the shape it chose (a 7-column grid
+              of square cells) was never updated after the Planner's visual
+              design became one photographic wooden board hanging from a rope
+              (.planner-physical-stage, aspect-ratio 1836/856 on desktop,
+              4/3 below 1024px — see client/src/styles/planner-physical.css).
+              Loading as 7 small squares then snapping to one wide board was
+              exactly the dramatic shape-change PX1-W4.8 set out to avoid, just
+              moved from "spinner → grid" to "wrong grid → right board". One
+              skeleton now, sized to the real board's aspect ratio at each
+              breakpoint, so the shape doesn't change when data arrives. */}
+          <Skeleton className="hidden sm:block w-full rounded-xl" style={{ aspectRatio: "1836 / 856" }} />
+          <Skeleton className="sm:hidden w-full rounded-xl" style={{ aspectRatio: "4 / 3" }} />
+        </div>
+      </>
+    );
+  }
+
+  // PROD1 — the failed load, following the exact shape PX1-W4.8 established for
+  // the loading branch directly above: the header stays painted, and only the
+  // content region carries the state. Before this, a failed `/api/planner/full`
+  // fell through to the grid below and painted seven blank days — a household's
+  // whole week, apparently erased, with nothing to click and nothing to read.
+  if (plannerError) {
+    return (
+      <>
+        <WorkspaceHeader title="Planner" realm="planner" wide titleTestId="text-weekly-planner-title" />
+        <div className={`${pageContainerClass(true)} pb-4`} data-testid="error-planner">
+          <LoadError
+            what="your planner"
+            onRetry={() => refetchPlanner()}
+            description="Nothing has been lost — your week is safe. This is a problem at our end."
+            data-testid="error-planner-card"
+          />
+        </div>
+      </>
     );
   }
 
   return (
     <PlannerWorkspaceContext.Provider value={workspaceValue}>
     <>
+    <div
+      className={`${pageContainerClass(true)} planner-physical-surface`}
+      data-realm="planner"
+      data-workspace-open={workspacePanelVisible || undefined}
+    >
+    <DndContext
+      sensors={dndSensors}
+      collisionDetection={mobileFriendlyCollision}
+      onDragStart={handleDragStart}
+      onDragOver={handleDragOver}
+      onDragEnd={handleDragEnd}
+      onDragCancel={handleDragCancel}
+    >
+    <div className="planner-physical-layout">
+    <div className="planner-physical-scene-holder">
+    <div className="planner-physical-stage">
     <WorkspaceHeader
       title="Planner"
       realm="planner"
+      wide
+      inline
+      className="planner-workspace-header"
       titleTestId="text-weekly-planner-title"
       search={{
         placeholder: "Search meals...",
@@ -1719,10 +2018,11 @@ export default function WeeklyPlannerPage() {
         onSubmit: () => { navigate("/cookbook"); },
       }}
       contextBar={
-        <div className="flex items-center gap-1 flex-wrap overflow-x-auto no-scrollbar w-full">
+        <div className="planner-week-toolbar flex items-center gap-1 overflow-x-auto scrollbar-hide w-full">
           {renameWeekId === activeWeekData?.id ? (
             <input
               value={renameValue}
+              aria-label="Week name"
               onChange={(e) => setRenameValue(e.target.value)}
               className="h-7 text-sm border border-border rounded-md px-2.5 w-32 bg-background outline-none focus:ring-1 focus:ring-primary"
               autoFocus
@@ -1742,83 +2042,174 @@ export default function WeeklyPlannerPage() {
               data-testid="input-rename-week"
             />
           ) : (
-            <Select value={activeWeek} onValueChange={setActiveWeek}>
-              <SelectTrigger className="w-24 sm:w-28 h-7 text-xs" data-testid="tabs-weeks">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                {fullPlanner
-                  .slice()
-                  .sort((a, b) => a.weekNumber - b.weekNumber)
-                  .map((week) => (
-                    <SelectItem key={week.id} value={String(week.weekNumber)} data-testid={`tab-week-${week.weekNumber}`}>
-                      {week.weekName}
-                    </SelectItem>
-                  ))}
-              </SelectContent>
-            </Select>
+            <>
+              {/* PLANNER1 — step back one week on the continuous timeline (unbounded). Shown
+                  only when the active week is anchored; undated legacy weeks use the selector. */}
+              {activeWeekData?.weekStartDate && (
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  className="h-7 w-7 text-muted-foreground/60 hover:text-foreground"
+                  onClick={() => goToAdjacentWeek(-1)}
+                  disabled={navigatingWeek}
+                  title="Previous week"
+                  aria-label="Previous week"
+                  data-testid="button-prev-week"
+                >
+                  <ChevronLeft className="h-4 w-4" />
+                </Button>
+              )}
+              <ContextMenu onOpenChange={setArchiveMenuOpen}>
+                <ContextMenuTrigger asChild>
+                  <div className="inline-flex" data-testid="planner-week-date-context-trigger">
+                    <Select
+                      value={activeWeek}
+                      onValueChange={(value) => {
+                        const selected = fullPlanner.find((week) => week.weekNumber === Number(value));
+                        if (selected && selected.id !== archiveWeekId) setArchiveWeekId(null);
+                        setActiveWeek(value);
+                      }}
+                    >
+                      <SelectTrigger className="w-36 sm:w-48 h-7 text-xs" aria-label="Select week" data-testid="tabs-weeks">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        {fullPlanner
+                          .slice()
+                          .sort((a, b) => (a.weekStartDate ?? "").localeCompare(b.weekStartDate ?? "") || a.weekNumber - b.weekNumber)
+                          .map((week) => (
+                            <SelectItem key={week.id} value={String(week.weekNumber)} data-testid={`tab-week-${week.weekNumber}`}>
+                              {weekLabel(week)}
+                            </SelectItem>
+                          ))}
+                      </SelectContent>
+                    </Select>
+                  </div>
+                </ContextMenuTrigger>
+                <ContextMenuContent className="w-56">
+                  <ContextMenuSub>
+                    <ContextMenuSubTrigger>Archive</ContextMenuSubTrigger>
+                    <ContextMenuSubContent className="max-h-72 overflow-y-auto">
+                      {archiveWeeksLoading ? (
+                        <ContextMenuItem disabled>Loading saved weeks…</ContextMenuItem>
+                      ) : archivedWeeks.length === 0 ? (
+                        <ContextMenuItem disabled>No earlier weeks</ContextMenuItem>
+                      ) : archivedWeeks.map((week) => (
+                        <ContextMenuItem
+                          key={week.id}
+                          onSelect={() => {
+                            setArchiveWeekId(week.id);
+                            setActiveWeek(String(week.weekNumber));
+                          }}
+                          data-testid={`archive-week-${week.weekNumber}`}
+                        >
+                          {weekLabel(week)}
+                        </ContextMenuItem>
+                      ))}
+                    </ContextMenuSubContent>
+                  </ContextMenuSub>
+                </ContextMenuContent>
+              </ContextMenu>
+              {/* PLANNER1 — step forward one week (unbounded; creates the week on demand). */}
+              {activeWeekData?.weekStartDate && (
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  className="h-7 w-7 text-muted-foreground/60 hover:text-foreground"
+                  onClick={() => goToAdjacentWeek(1)}
+                  disabled={navigatingWeek}
+                  title="Next week"
+                  aria-label="Next week"
+                  data-testid="button-next-week"
+                >
+                  <ChevronRight className="h-4 w-4" />
+                </Button>
+              )}
+            </>
           )}
           {!renameWeekId && activeWeekData && (
             <button
               className="hidden sm:inline-flex p-1 rounded-md text-muted-foreground/40 hover:text-muted-foreground hover:bg-accent/40 transition-colors"
               onClick={() => { setRenameWeekId(activeWeekData.id); setRenameValue(activeWeekData.weekName); }}
               title="Rename week"
+              aria-label="Rename week"
               data-testid={`button-rename-week-${activeWeek}`}
             >
               <Pencil className="h-3 w-3" />
             </button>
           )}
           <div className="hidden md:block h-4 w-px bg-border mx-0.5" />
-          {/* Plan + Send week to basket (desktop only; mobile access via workspace drawer) */}
-          <div className="hidden md:flex items-center gap-1 rounded-md border border-[var(--realm-border)] px-1 py-0.5">
-            <Button
-              size="sm"
-              variant="outline"
-              className="border-0 hidden md:inline-flex px-2.5 text-xs realm-banner-btn"
-              onClick={() => setAssistantMode("smart")}
-              disabled={smartLoading}
-              data-testid="button-plan-my-week"
-            >
-              {smartLoading ? <Loader2 className="mr-1 h-3 w-3 animate-spin" /> : <Sparkles className="mr-1 h-3 w-3" />}
-              {smartLoading ? "Planning…" : "Plan"}
-            </Button>
-            <div className="hidden md:block w-px h-4 bg-[var(--realm-border)]" />
-            <Button size="sm" variant="outline" className="border-0 hidden md:inline-flex px-2.5 text-xs realm-banner-btn" onClick={() => addAllToBasket(sortedDays)} disabled={addToBasketMutation.isPending} data-testid="button-add-all-basket">
-              <ShoppingBasket className="h-3 w-3 mr-1" />
-              {addToBasketMutation.isPending ? "…" : "Send week to basket"}
-            </Button>
-          </div>
+          {/* 2026-11-03 (owner) — the "Plan" shortcut here duplicated the
+              Workspace panel's own "Plan my week" tile one click away
+              (IdlePanelContent, button-idle-smart) — two buttons opening the
+              same assistant at a different point. Removed; Workspace is now
+              the one entry point on desktop, matching mobile (which only
+              ever had the workspace drawer). */}
           {placeholderItems.length > 0 && (
             <button
               onClick={() => setAssistantMode("placeholder-review")}
               className="flex items-center gap-1 h-7 px-2 text-xs rounded-md border border-amber-400/40 text-amber-600 dark:text-amber-400/80 hover:bg-amber-50/60 dark:hover:bg-amber-950/20 transition-colors shrink-0"
               data-testid="button-placeholder-review"
               title="Review unlinked meals"
+              aria-label="Review unlinked meals"
             >
               <BookOpen className="h-3 w-3" />
               <span className="font-medium">{placeholderItems.length}</span>
             </button>
           )}
-          <span className="hidden lg:inline text-[11px] text-muted-foreground/70 ml-auto shrink-0" data-testid="text-week-progress">
-            {weekStats.filled}/{weekStats.total} meals planned
-          </span>
+          {/* PRESENCE1: this read "14/28 meals planned" — a completion state
+              against a denominator (7 days × 4 slots) that no household ever
+              chose, counting a family's dinners. A completion state has a
+              below, and this one sat permanently in the planner's header
+              telling a family they were behind on a target they had not set
+              (GEA13). The count of meals a household HAS planned is a fact
+              they asked for and it stays; the target it was measured against
+              does not. */}
+          {weekStats.filled > 0 && (
+            <span className="hidden lg:inline text-[11px] text-muted-foreground/70 ml-auto shrink-0" data-testid="text-week-progress">
+              {weekStats.filled} meal{weekStats.filled === 1 ? "" : "s"} planned
+            </span>
+          )}
         </div>
       }
       actions={
+        <>
+          <button
+            type="button"
+            className="planner-workspace-toggle"
+            onClick={togglePlannerWorkspace}
+            aria-label={workspacePanelVisible ? "Close planning workspace" : "Open planning workspace"}
+            aria-expanded={workspacePanelVisible}
+            aria-controls="planner-workspace-panel"
+            data-testid="button-planner-workspace-toggle"
+          >
+            <LayoutGrid className="h-4 w-4" aria-hidden="true" />
+            <span>Workspace</span>
+          </button>
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
+            {/* UX2 — THE THIRD APPLE IS RETIRED, for the same reason as the second.
+                This overflow menu rendered the canonical THA apple at 34px, so the
+                Planner's header carried the mark TWICE: once as the house's own
+                signature and once, larger and in full colour, as "more planner
+                actions". BRAND1's finding is that the apple IS the house — spending
+                it on an overflow menu makes a dropdown the loudest brand statement
+                on the page and leaves the real mark competing with a copy of itself.
+                One apple, one meaning. An overflow menu takes an overflow glyph, in
+                the same quiet weight as the basket and account beside it — and this
+                file already uses `MoreHorizontal` for exactly that, twice. */}
             <button
-              className="flex items-center justify-center h-9 w-9 rounded-lg transition-colors hover:bg-black/5 dark:hover:bg-white/5"
-              aria-label="Planner workspace"
+              className="flex items-center justify-center h-9 w-9 rounded-lg transition-colors text-muted-foreground hover:bg-accent hover:text-foreground"
+              aria-label="More Planner actions"
               data-testid="button-planner-workspace-menu"
             >
-              <img src={thaAppleSrc} alt="" className="h-[34px] w-[34px] object-contain" aria-hidden="true" />
+              <MoreHorizontal className="h-4 w-4" />
             </button>
           </DropdownMenuTrigger>
           <DropdownMenuContent align="end" className="w-52">
             <DropdownMenuItem
-              onClick={() => addAllToBasket(sortedDays)}
-              disabled={addToBasketMutation.isPending}
+              onClick={() => openShoppingReview(sortedDays)}
+              disabled={addToBasketMutation.isPending || planShoppingReviewItems.length === 0}
               data-testid="button-add-all-basket-overflow"
             >
               <ShoppingBasket className="h-4 w-4 mr-2" />
@@ -1849,23 +2240,58 @@ export default function WeeklyPlannerPage() {
             </DropdownMenuItem>
           </DropdownMenuContent>
         </DropdownMenu>
+        </>
       }
     />
-    <div className="max-w-screen-xl 2xl:max-w-screen-2xl 3xl:max-w-[1920px] mx-auto px-4 sm:px-6 lg:px-8 pt-3 sm:pt-4" data-realm="planner">
-      <DndContext
-        sensors={dndSensors}
-        collisionDetection={mobileFriendlyCollision}
-        onDragStart={handleDragStart}
-        onDragOver={handleDragOver}
-        onDragEnd={handleDragEnd}
-        onDragCancel={handleDragCancel}
-      >
-      <div className="flex gap-3 items-start">
-      <div className="flex-1 min-w-0">
-      <FirstVisitHint
-        areaKey="planner"
-        message="Plan your meals for the week ahead. Add meals to each day, use templates to get started fast, or tap Plan to get suggestions - then send the whole week to your basket."
+      {/* COMP_UX1 (2026-11-15) — one photo at every width, not three swapped by
+          viewport-width media query. Browser zoom changes the effective CSS
+          viewport width exactly like a resize does, so the old <picture>
+          (desktop/tablet-fallback/mobile sources) would visibly swap the
+          background mid-zoom on the same device — jarring, and not something
+          a media query can distinguish from an actual device-width change.
+          The most recently produced board photo is used everywhere; the
+          responsive aspect-ratio/object-fit rules below still adapt how it's
+          cropped per breakpoint, only the source image itself no longer changes. */}
+      <img
+        className="planner-physical-photo"
+        src="/images/planner/PLANNER_DESKTOP_BOARD_DOMINANT_V2.png"
+        alt=""
+        aria-hidden="true"
       />
+      <div className="planner-physical-content">
+      <div className="planner-physical-main flex-1 min-w-0">
+      {/* UX3 — the first-visit tip is gone: orientation is the Companion's, and
+          the empty-week state below already carries the one next action. */}
+
+      {/* The grid below stays rendered — its cells ARE the affordance, so replacing
+          them with a card would remove the very thing to act on. This names the
+          absence above them and carries the one next action. Plan is otherwise
+          reached through the Workspace panel (desktop: its idle tile; mobile:
+          the workspace drawer), so on a phone this is also the first place the
+          action becomes directly reachable. Same handler, no new capability. */}
+      {activeWeekIsEmpty && (
+        <EmptyState
+          className="planner-empty-guidance"
+          variant="empty"
+          size="compact"
+          icon={Sparkles}
+          title="Nothing planned for this week"
+          description="Tap a day to add a meal you already cook, or let THA suggest a week to start from."
+          action={
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={() => setAssistantMode("smart")}
+              disabled={smartLoading}
+              data-testid="button-plan-empty-week"
+            >
+              {smartLoading ? <Loader2 className="mr-1 h-3 w-3 animate-spin" /> : <Sparkles className="mr-1 h-3 w-3" />}
+              {smartLoading ? "Planning…" : "Plan my week"}
+            </Button>
+          }
+          data-testid="empty-planner-week"
+        />
+      )}
 
       {/* ── Week Content ── */}
       <Tabs value={activeWeek} onValueChange={setActiveWeek} className="w-full">
@@ -1875,23 +2301,27 @@ export default function WeeklyPlannerPage() {
         {householdEaters.length > 0 && activeWeekId && (
           <div className="mb-2" data-testid="section-week-diets">
             <button
-              className="flex items-center gap-1.5 text-xs text-muted-foreground hover:text-foreground transition-colors"
+              type="button"
+              className="planner-household-override-button flex items-center gap-1.5 text-xs text-muted-foreground hover:text-foreground transition-colors"
               onClick={() => setWeekDietsOpen(o => !o)}
+              aria-label={`Household diet overrides, ${weekOverrides.length} differences`}
+              aria-expanded={weekDietsOpen}
+              aria-controls="planner-week-diet-overrides"
+              title="Household diet overrides"
               data-testid="button-toggle-week-diets"
             >
-              <Users className="h-3.5 w-3.5" />
-              <span>This week's household diets</span>
+              <Users className="h-4 w-4" aria-hidden="true" />
+              <span className="sr-only">Household diet overrides</span>
               {weekOverrides.length > 0 && (
-                <Badge variant="secondary" className="text-[10px] px-1.5 py-0 ml-1">{weekOverrides.length} override{weekOverrides.length !== 1 ? "s" : ""}</Badge>
+                <span className="planner-override-count" aria-hidden="true">{weekOverrides.length}</span>
               )}
-              {weekDietsOpen ? <ChevronUp className="h-3 w-3 ml-1" /> : <ChevronDown className="h-3 w-3 ml-1" />}
             </button>
           </div>
         )}
 
         {/* Diets dropdown — expands below the combined row; variety stays above */}
         {householdEaters.length > 0 && activeWeekId && weekDietsOpen && (
-          <Card className="p-4 space-y-3 mb-4" data-testid="card-week-diets">
+          <Card id="planner-week-diet-overrides" className="p-4 space-y-3 mb-4" data-testid="card-week-diets">
             <p className="text-[11px] text-muted-foreground leading-relaxed">
               Override a member's household adaptations for this week only. Hard restrictions are always kept.
             </p>
@@ -1957,19 +2387,18 @@ export default function WeeklyPlannerPage() {
         <PlannerIntelligenceStrip
           weekId={activeWeekId}
           weekIngredients={weekIngredients}
-          onNavigatePlantDiversity={() => navigate("/plant-diversity")}
+          onNavigatePlantDiversity={() => navigate("/food")}
         />
+
+        {/* UX3 — the week's gaps and the noticed-patterns panel spoke about the
+            household, not about the week. Both are the Companion's now; the strip
+            above stays because it is the week's own data. */}
 
         {fullPlanner.map((week) => (
           <TabsContent key={week.id} value={String(week.weekNumber)} className="mt-0">
 
             {/* ── Mobile: single-day view (hidden on sm+) ── */}
-            <div className="sm:hidden mb-6">
-              <FirstVisitHint
-                areaKey="planner-long-press"
-                message="Tip: Long press a meal for quick actions — duplicate, repeat, freeze or remove."
-                className="mb-3"
-              />
+            <div className="md:hidden mb-6">
               {/* Horizontal day row — also droppable for cross-day drag */}
               <div className="mb-3">
                 <div className="flex items-center gap-1">
@@ -1987,7 +2416,7 @@ export default function WeeklyPlannerPage() {
                     <div className="flex-shrink-0 pl-1">
                       <DropdownMenu>
                         <DropdownMenuTrigger asChild>
-                          <button className="p-1.5 rounded-md text-muted-foreground/40 hover:text-muted-foreground hover:bg-accent/40" title="Day actions" data-testid="button-mobile-day-actions">
+                          <button className="p-1.5 rounded-md text-muted-foreground/40 hover:text-muted-foreground hover:bg-accent/40" title="Day actions" aria-label="Day actions" data-testid="button-mobile-day-actions">
                             <MoreHorizontal className="h-4 w-4" />
                           </button>
                         </DropdownMenuTrigger>
@@ -2050,7 +2479,7 @@ export default function WeeklyPlannerPage() {
                                 >
                                   <>
                                     <button
-                                      className={`w-full text-left text-sm transition-colors flex items-start gap-1.5 select-none ${isCooked ? "opacity-50" : ""} ${isPlaceholder ? "text-muted-foreground/70" : "text-foreground hover:text-primary"}`}
+                                      className={`w-full text-left text-sm transition-colors select-none ${isCooked ? "opacity-50" : ""} ${isPlaceholder ? "text-muted-foreground/70" : "text-foreground hover:text-primary"}`}
                                       onClick={() => {
                                         if (isPlaceholder) {
                                           setResolveSession({
@@ -2102,37 +2531,10 @@ export default function WeeklyPlannerPage() {
                                         entryId={entry.id}
                                         isPlaceholder={isPlaceholder}
                                         isCooked={isCooked}
+                                        showImage={cellEntries.length <= 1}
+                                        batchCookLabel={batchCookLabelByEntryId.get(entry.id)}
                                       />
-                                      {isFrozen && !isCooked && <Snowflake className="h-3 w-3 text-blue-400 flex-shrink-0 mt-0.5" />}
-                                      {basketMealIdSet.has(meal.id) && !isCooked && <ShoppingCart className="h-3 w-3 text-emerald-500/70 flex-shrink-0 mt-0.5" />}
-                                      {isCooked && <Check className="h-3 w-3 text-emerald-500/70 flex-shrink-0 mt-0.5" />}
                                     </button>
-                                    {/* Mobile boost indicator */}
-                                    {!isPlaceholder && !isCooked && (() => {
-                                      const isBoosted = boostedMealIds.has(meal.id);
-                                      const serverMatches = upliftByMealId.get(meal.id) ?? [];
-                                      const mergedMatches = buildMergedMatches(meal.name, meal.ingredients ?? [], serverMatches, householdEaters);
-                                      const suggestionCount = selectVisibleBoosts(mergedMatches, weeklyReuseMap, meal.name).length;
-                                      if (isBoosted) {
-                                        return (
-                                          <button
-                                            className="flex items-center gap-0.5 text-[10px] text-emerald-600/70 leading-none mt-0.5"
-                                            onClick={(e) => { e.stopPropagation(); setMealDetail({ entry, meal, dayId: mobileDay.id, mealType: row.mealType ?? row.addMealType, audience: row.audience, isDrink: row.isDrink, dayName: DAY_NAMES[mobileDay.dayOfWeek], slotLabel: row.label }); }}
-                                            title="Nutrition boost applied"
-                                          >
-                                            <Check className="h-2.5 w-2.5 shrink-0" />
-                                            <span>Boosted</span>
-                                          </button>
-                                        );
-                                      }
-                                      if (suggestionCount === 0) return null;
-                                      return (
-                                        <UpliftCardIndicator
-                                          suggestionCount={suggestionCount}
-                                          onClick={() => setMealDetail({ entry, meal, dayId: mobileDay.id, mealType: row.mealType ?? row.addMealType, audience: row.audience, isDrink: row.isDrink, dayName: DAY_NAMES[mobileDay.dayOfWeek], slotLabel: row.label })}
-                                        />
-                                      );
-                                    })()}
                                   </>
                                 </MobileSortableMealEntry>
                               );
@@ -2192,6 +2594,7 @@ export default function WeeklyPlannerPage() {
                                   value={mobileQuickAddName}
                                   onChange={(e) => setMobileQuickAddName(e.target.value)}
                                   placeholder="e.g. Fish cakes"
+                                  aria-label="Meal name"
                                   className="h-7 text-xs flex-1 min-w-0"
                                   data-testid={`input-mobile-name-meal-${row.id}`}
                                 />
@@ -2199,6 +2602,7 @@ export default function WeeklyPlannerPage() {
                                   type="submit"
                                   disabled={!mobileQuickAddName.trim()}
                                   className="h-7 w-7 flex items-center justify-center bg-primary text-primary-foreground rounded-md disabled:opacity-40 flex-shrink-0"
+                                  aria-label="Add named meal"
                                   data-testid={`button-mobile-name-meal-submit-${row.id}`}
                                 >
                                   <Check className="h-3 w-3" />
@@ -2207,6 +2611,7 @@ export default function WeeklyPlannerPage() {
                                   type="button"
                                   onClick={() => { setMobileQuickAdd(null); setMobileQuickAddName(""); }}
                                   className="h-7 w-7 flex items-center justify-center text-muted-foreground hover:text-foreground rounded-md flex-shrink-0"
+                                  aria-label="Cancel naming meal"
                                   data-testid={`button-mobile-name-meal-cancel-${row.id}`}
                                 >
                                   <X className="h-3 w-3" />
@@ -2223,7 +2628,7 @@ export default function WeeklyPlannerPage() {
                         size="sm"
                         variant="outline"
                         className="w-full h-8 text-xs"
-                        onClick={() => addDayToBasket(mobileDay)}
+                        onClick={() => openShoppingReview([mobileDay])}
                         disabled={addToBasketMutation.isPending}
                         data-testid="button-mobile-add-day-basket"
                       >
@@ -2237,13 +2642,13 @@ export default function WeeklyPlannerPage() {
             </div>
 
             {/* ── Desktop Matrix Grid (hidden on mobile) ── */}
-            <div className="hidden sm:block overflow-x-auto -mx-4 px-4 sm:mx-0 sm:px-0 mb-6">
-              <div style={{ minWidth: "900px" }}>
+            <div className="planner-physical-grid hidden md:block overflow-x-auto -mx-4 px-4 md:mx-0 md:px-0 mb-6">
+              <div>
                 <Card className="overflow-hidden">
                   <div
                     style={{
                       display: "grid",
-                      gridTemplateColumns: "var(--ws-col-label) repeat(7, 1fr)",
+                      gridTemplateColumns: "var(--ws-col-label) repeat(7, minmax(0, 1fr))",
                     }}
                   >
                     {/* ── Header row: corner + day names ── */}
@@ -2253,7 +2658,7 @@ export default function WeeklyPlannerPage() {
                       return (
                         <div
                           key={day.id}
-                          className={`relative bg-muted/40 border-b-2 border-l border-border px-2 py-2.5 text-center transition-colors group/day-hdr ${
+                          className={`relative bg-muted/40 border-b-2 border-l border-border/60 px-2 py-2.5 text-center transition-colors group/day-hdr ${
                             isSelected ? "bg-primary/10" : "hover:bg-accent/30"
                           }`}
                         >
@@ -2267,9 +2672,10 @@ export default function WeeklyPlannerPage() {
                             </div>
                           </button>
                           <button
-                            className="absolute top-1 right-1 opacity-0 group-hover/day-hdr:opacity-50 hover:!opacity-100 rounded p-0.5 hover:bg-accent/60 transition-opacity"
+                            className="absolute top-1 right-1 hover-reveal group-hover/day-hdr:opacity-50 hover:!opacity-100 rounded p-0.5 hover:bg-accent/60 transition-opacity"
                             onClick={(e) => { e.stopPropagation(); setCopyDaySourceId(day.id); setCopyDayTargetId(""); setCopyDayOpen(true); }}
                             title="Copy this day"
+                            aria-label="Copy this day"
                             data-testid={`button-copy-day-${day.dayOfWeek}`}
                           >
                             <Copy className="h-2.5 w-2.5" />
@@ -2282,31 +2688,38 @@ export default function WeeklyPlannerPage() {
                     {visibleRows.map((row, rowIdx) => {
                       const isLastRow = rowIdx === visibleRows.length - 1;
                       const RowIcon = row.icon;
+                      // UX_REFINE1 — this fragment was keyless, which is the React warning
+                      // EXPERIENCE_VERIFY1 recorded as D1 and could not locate statically.
+                      // `row.id` is the same key the sibling mobile map already uses on its
+                      // own `visibleRows.map`, so this adopts the file's own convention.
                       return (
-                        <>
-                          {/* Row label - sticky left */}
+                        <Fragment key={row.id}>
+                          {/* Row label - sticky left. Breakfast/Lunch/Dinner read as the three
+                              principal rows of the hanging planner; every other row (snacks,
+                              drinks, kids, baby) stays fully present but reads as a lighter,
+                              secondary addition rather than a fourth+ principal row. */}
                           <div
                             key={row.id + "-label"}
-                            className={`flex flex-col justify-center px-2 py-1.5 border-r border-border sticky left-0 z-10 group ${!isLastRow ? "border-b border-border" : ""}`}
-                            style={{ backgroundColor: "hsl(var(--background))" }}
+                            className={`flex flex-col justify-center px-2 border-r border-border/60 sticky left-0 z-10 group ${row.isPrincipal ? "py-2.5" : "py-1"} ${!isLastRow ? "border-b border-border/60" : ""}`}
                           >
                             <div className="flex items-center gap-1">
-                              <RowIcon className={`h-3.5 w-3.5 flex-shrink-0 ${row.iconColor}`} />
-                              <span className="text-xs font-medium text-muted-foreground whitespace-nowrap">{row.label}</span>
+                              <RowIcon className={`${row.isPrincipal ? "h-3.5 w-3.5" : "h-3 w-3"} flex-shrink-0 ${row.iconColor}`} />
+                              <span className={`whitespace-nowrap ${row.isPrincipal ? "text-xs font-medium text-muted-foreground" : "text-[11px] font-normal text-muted-foreground/70"}`}>{row.label}</span>
                             </div>
                             {row.mealType && (
                               <Tooltip>
                                 <TooltipTrigger asChild>
                                   <button
                                     className="mt-1 rounded transition-colors text-muted-foreground hover:text-foreground self-center"
-                                    onClick={() => addSlotToBasket(row.mealType!, sortedDays)}
+                                    onClick={() => openShoppingReview(sortedDays, row.mealType!)}
                                     disabled={addToBasketMutation.isPending}
+                                    aria-label={`Add ${pluralizeMealLabel(row.label)} to basket`}
                                     data-testid={`button-add-slot-${row.mealType}-basket`}
                                   >
                                     <ShoppingBasket className="h-4 w-4" />
                                   </button>
                                 </TooltipTrigger>
-                                <TooltipContent side="right"><p className="text-xs">Add {row.label}s to basket</p></TooltipContent>
+                                <TooltipContent side="right"><p className="text-xs">Add {pluralizeMealLabel(row.label)} to basket</p></TooltipContent>
                               </Tooltip>
                             )}
                           </div>
@@ -2318,13 +2731,14 @@ export default function WeeklyPlannerPage() {
                             const isUpdating = upsertEntryMutation.isPending || addEntryMutation.isPending;
 
                             return (
+                              <ContextMenu key={day.id + row.id}>
+                              <ContextMenuTrigger asChild>
                               <DroppablePlannerCell
-                                key={day.id + row.id}
                                 dayId={day.id}
                                 mealType={row.mealType ?? row.addMealType}
                                 audience={row.audience}
                                 isDrink={row.isDrink}
-                                className={`relative p-2 min-h-[68px] flex flex-col gap-0.5 border-l border-border ${!isLastRow ? "border-b border-border" : ""}`}
+                                className={`relative min-w-0 p-2 flex flex-col gap-0.5 border-l border-border/60 ${row.isPrincipal ? "min-h-[68px]" : "min-h-[40px]"} ${!isLastRow ? "border-b border-border/60" : ""}`}
                                 data-testid={`cell-${row.id}-${day.dayOfWeek}`}
                               >
                                 {/* Meal name pills — each slot is its own sortable context for within-slot reorder */}
@@ -2338,6 +2752,17 @@ export default function WeeklyPlannerPage() {
                                   const isPlaceholder = meal.mealSourceType === "planner-placeholder";
                                   const isFrozen = freezerMeals.some(f => f.mealId === meal.id && f.remainingPortions > 0);
                                   const isCooked = cookedEntryIds.has(entry.id);
+                                  // COMP_UX1 — the boost-idea/boosted indicator used to render as its own
+                                  // always-visible row under the card ("blotter clutter" per owner feedback);
+                                  // it's now a context-menu item like everything else that isn't the photo/name.
+                                  const isBoosted = boostedMealIds.has(meal.id);
+                                  const boostSuggestionCount = isPlaceholder
+                                    ? 0
+                                    : selectVisibleBoosts(upliftByMealId.get(meal.id) ?? [], weeklyReuseMap, meal.name).length;
+                                  const openBoostDetail = () => setMealDetail({
+                                    entry, meal, dayId: day.id, mealType: row.mealType ?? row.addMealType,
+                                    audience: row.audience, isDrink: row.isDrink, dayName: DAY_NAMES[day.dayOfWeek], slotLabel: row.label,
+                                  });
                                   return (
                                     <SortablePlannerEntry
                                       key={entry.id}
@@ -2347,9 +2772,11 @@ export default function WeeklyPlannerPage() {
                                       audience={row.audience}
                                       isDrink={row.isDrink}
                                     >
-                                      <div className={`relative group/entry w-full transition-opacity ${isCooked ? "opacity-50" : ""}`}>
+                                      <ContextMenu>
+                                      <ContextMenuTrigger asChild>
+                                      <div className={`relative w-full min-w-0 transition-opacity ${isCooked ? "opacity-50" : ""}`}>
                                         <button
-                                          className={`w-full text-left text-sm leading-snug transition-colors flex items-start gap-0.5 ${isPlaceholder ? "text-muted-foreground/70 hover:text-muted-foreground" : "text-foreground hover:text-primary"}`}
+                                          className={`w-full min-w-0 text-left text-sm leading-snug transition-colors ${isPlaceholder ? "text-muted-foreground/70 hover:text-muted-foreground" : "text-foreground hover:text-primary"}`}
                                           onClick={() => {
                                             if (isPlaceholder) {
                                               setResolveSession({
@@ -2386,167 +2813,130 @@ export default function WeeklyPlannerPage() {
                                             entryId={entry.id}
                                             isPlaceholder={isPlaceholder}
                                             isCooked={isCooked}
+                                            showImage={cellEntries.length <= 1}
                                           />
-                                          {isFrozen && !isCooked && <Snowflake className="h-3 w-3 text-blue-400 flex-shrink-0 mt-0.5" />}
-                                          {basketMealIdSet.has(meal.id) && !isCooked && (
-                                            <ShoppingCart className="h-3 w-3 text-emerald-500/70 flex-shrink-0 mt-0.5" data-testid={`icon-in-basket-${meal.id}`} />
-                                          )}
-                                          {isCooked && <Check className="h-3 w-3 text-emerald-500/70 flex-shrink-0 mt-0.5" />}
                                         </button>
-                                        {/* Nutrition Boost indicator — subtle, async, non-blocking */}
-                                        {!isPlaceholder && (() => {
-                                          const isBoosted = boostedMealIds.has(meal.id);
-                                          const serverMatches = upliftByMealId.get(meal.id) ?? [];
-                                          const mergedMatches = buildMergedMatches(meal.name, meal.ingredients ?? [], serverMatches, householdEaters);
-                                          const suggestionCount = selectVisibleBoosts(mergedMatches, weeklyReuseMap, meal.name).length;
-                                          if (isBoosted) {
-                                            return (
-                                              <button
-                                                className="flex items-center gap-0.5 text-[10px] text-emerald-600/70 leading-none mt-0.5"
-                                                onClick={(e) => { e.stopPropagation(); setMealDetail({ entry, meal, dayId: day.id, mealType: row.mealType ?? row.addMealType, audience: row.audience, isDrink: row.isDrink, dayName: DAY_NAMES[day.dayOfWeek], slotLabel: row.label }); }}
-                                                title="Nutrition boost applied"
-                                                data-testid={`uplift-boosted-${meal.id}`}
-                                              >
-                                                <Check className="h-2.5 w-2.5 shrink-0" />
-                                                <span>Boosted</span>
-                                              </button>
-                                            );
-                                          }
-                                          if (suggestionCount === 0) return null;
-                                          return (
-                                            <UpliftCardIndicator
-                                              suggestionCount={suggestionCount}
-                                              onClick={() => setMealDetail({
-                                                entry,
-                                                meal,
-                                                dayId: day.id,
-                                                mealType: row.mealType ?? row.addMealType,
-                                                audience: row.audience,
-                                                isDrink: row.isDrink,
-                                                dayName: DAY_NAMES[day.dayOfWeek],
-                                                slotLabel: row.label,
-                                              })}
-                                            />
-                                          );
-                                        })()}
-                                        {/* Phase 5A + Phase 1 execution: entry operations menu */}
-                                        <DropdownMenu>
-                                          <DropdownMenuTrigger asChild>
-                                            <button
-                                              className="absolute top-0 right-0 h-4 w-4 flex items-center justify-center rounded opacity-0 group-hover/entry:opacity-60 hover:!opacity-100 hover:bg-accent/60 transition-opacity"
-                                              onClick={(e) => e.stopPropagation()}
-                                              data-testid={`button-entry-ops-${entry.id}`}
-                                              title="Entry actions"
-                                            >
-                                              <MoreHorizontal className="h-2.5 w-2.5" />
-                                            </button>
-                                          </DropdownMenuTrigger>
-                                          <DropdownMenuContent align="end" className="w-52">
-                                            {/* Phase 1A: Mark cooked */}
-                                            {!isPlaceholder && (
-                                              <DropdownMenuItem
-                                                onClick={() => toggleCooked(entry.id)}
-                                                data-testid={`mi-cooked-${entry.id}`}
-                                              >
-                                                <Check className={`h-3.5 w-3.5 mr-2 ${isCooked ? "text-emerald-500" : "text-muted-foreground"}`} />
-                                                {isCooked ? "Unmark cooked" : "Mark as cooked"}
-                                              </DropdownMenuItem>
-                                            )}
-                                            {!isPlaceholder && <DropdownMenuSeparator />}
-                                            {!isPlaceholder && (
-                                              <DropdownMenuItem onClick={() => duplicateEntryMutation.mutate({ entryId: entry.id })} data-testid={`mi-dup-${entry.id}`}>
-                                                <Copy className="h-3.5 w-3.5 mr-2" />
-                                                Duplicate here
-                                              </DropdownMenuItem>
-                                            )}
-                                            {!isPlaceholder && getNextDay(day.id) && (
-                                              <DropdownMenuItem onClick={() => handleRepeatTomorrow(entry, day.id, sortedDays)} data-testid={`mi-repeat-${entry.id}`}>
-                                                <RefreshCw className="h-3.5 w-3.5 mr-2" />
-                                                Repeat tomorrow
-                                              </DropdownMenuItem>
-                                            )}
-                                            {/* Phase 1C: Duplicate next week */}
-                                            {!isPlaceholder && (
-                                              <DropdownMenuItem onClick={() => handleDuplicateNextWeek(entry)} data-testid={`mi-next-week-${entry.id}`}>
-                                                <CalendarDays className="h-3.5 w-3.5 mr-2" />
-                                                Duplicate next week
-                                              </DropdownMenuItem>
-                                            )}
-                                            {isPlaceholder && (
-                                              <DropdownMenuItem onClick={() => duplicateEntryMutation.mutate({ entryId: entry.id })}>
-                                                <Copy className="h-3.5 w-3.5 mr-2" />
-                                                Duplicate meal idea
-                                              </DropdownMenuItem>
-                                            )}
-                                            {/* Phase 1B: Move to another day */}
-                                            <DropdownMenuSub>
-                                              <DropdownMenuSubTrigger data-testid={`mi-move-day-${entry.id}`}>
-                                                <Calendar className="h-3.5 w-3.5 mr-2" />
-                                                Move to day
-                                              </DropdownMenuSubTrigger>
-                                              <DropdownMenuSubContent className="w-48 max-h-64 overflow-y-auto">
-                                                {allPlannerDays
-                                                  .filter(({ day: d }) => d.id !== day.id)
-                                                  .map(({ week, day: d }) => (
-                                                    <DropdownMenuItem
-                                                      key={d.id}
-                                                      onClick={() => handleMoveToDay(entry, d.id, row.mealType ?? row.addMealType)}
-                                                      data-testid={`mi-move-to-${entry.id}-${d.id}`}
-                                                    >
-                                                      <span className="text-[10px] text-muted-foreground mr-1.5 shrink-0">{week.weekName}</span>
-                                                      {DAY_NAMES[d.dayOfWeek]}
-                                                    </DropdownMenuItem>
-                                                  ))
-                                                }
-                                              </DropdownMenuSubContent>
-                                            </DropdownMenuSub>
-                                            <DropdownMenuSeparator />
-                                            {/* Phase 1D: Send to shopping */}
-                                            {!isPlaceholder && (
-                                              <DropdownMenuItem
-                                                onClick={() => addToBasketMutation.mutate([{ mealId: meal.id, count: 1 }])}
-                                                data-testid={`mi-shopping-${entry.id}`}
-                                              >
-                                                <ShoppingCart className="h-3.5 w-3.5 mr-2" />
-                                                Send to shopping
-                                              </DropdownMenuItem>
-                                            )}
-                                            {meal.isFreezerEligible && !isPlaceholder && (
-                                              <DropdownMenuItem onClick={() => addToFreezerMutation.mutate(meal.id)} data-testid={`mi-freeze-${entry.id}`}>
-                                                <Snowflake className="h-3.5 w-3.5 mr-2" />
-                                                Add to freezer
-                                              </DropdownMenuItem>
-                                            )}
-                                            <DropdownMenuSeparator />
-                                            <DropdownMenuItem
-                                              className="text-muted-foreground focus:text-foreground"
-                                              onClick={() => { setExpandedDayId(day.id); setExpandedDayLabel(DAY_NAMES[day.dayOfWeek]); setAssistantMode("day"); }}
-                                              data-testid={`mi-open-day-${day.dayOfWeek}`}
-                                            >
-                                              <LayoutList className="h-3.5 w-3.5 mr-2" />
-                                              View day
-                                            </DropdownMenuItem>
-                                            <DropdownMenuSeparator />
-                                            <DropdownMenuItem
-                                              className="text-muted-foreground focus:text-foreground"
-                                              onClick={() => setClearSlotConfirm({ dayId: day.id, mealType: row.mealType, audience: row.audience, isDrink: row.isDrink, dayName: DAY_NAMES[day.dayOfWeek], slotLabel: row.label })}
-                                              data-testid={`mi-clear-slot-${row.id}-${day.dayOfWeek}`}
-                                            >
-                                              <Trash2 className="h-3.5 w-3.5 mr-2" />
-                                              Clear this slot
-                                            </DropdownMenuItem>
-                                            <DropdownMenuSeparator />
-                                            <DropdownMenuItem
-                                              className="text-destructive focus:text-destructive"
-                                              onClick={() => deleteEntryMutation.mutate(entry.id)}
-                                              data-testid={`mi-remove-${entry.id}`}
-                                            >
-                                              <X className="h-3.5 w-3.5 mr-2" />
-                                              Remove
-                                            </DropdownMenuItem>
-                                          </DropdownMenuContent>
-                                        </DropdownMenu>
                                       </div>
+                                      </ContextMenuTrigger>
+                                      {/* Phase 5A + Phase 1 execution: entry operations menu — right-click/long-press
+                                          triggered (COMP_UX1) rather than a hover-only corner button, which was
+                                          undiscoverable on touch and easy to miss on desktop. */}
+                                      <ContextMenuContent className="w-52">
+                                        {/* Nutrition boost — used to be an always-visible leaf-icon row under the
+                                            card; now a menu item like every other non-photo/name affordance. */}
+                                        {!isPlaceholder && (isBoosted || boostSuggestionCount > 0) && (
+                                          <>
+                                            <ContextMenuItem onClick={openBoostDetail} data-testid={`mi-boost-${entry.id}`}>
+                                              <Leaf className={`h-3.5 w-3.5 mr-2 ${isBoosted ? "text-emerald-500" : "text-muted-foreground"}`} />
+                                              {isBoosted ? "Nutrition boost applied" : `${boostSuggestionCount} nutrition boost idea${boostSuggestionCount === 1 ? "" : "s"}`}
+                                            </ContextMenuItem>
+                                            <ContextMenuSeparator />
+                                          </>
+                                        )}
+                                        {/* Phase 1A: Mark cooked */}
+                                        {!isPlaceholder && (
+                                          <ContextMenuItem
+                                            onClick={() => toggleCooked(entry.id)}
+                                            data-testid={`mi-cooked-${entry.id}`}
+                                          >
+                                            <Check className={`h-3.5 w-3.5 mr-2 ${isCooked ? "text-emerald-500" : "text-muted-foreground"}`} />
+                                            {isCooked ? "Unmark cooked" : "Mark as cooked"}
+                                          </ContextMenuItem>
+                                        )}
+                                        {!isPlaceholder && <ContextMenuSeparator />}
+                                        {!isPlaceholder && (
+                                          <ContextMenuItem onClick={() => duplicateEntryMutation.mutate({ entryId: entry.id })} data-testid={`mi-dup-${entry.id}`}>
+                                            <Copy className="h-3.5 w-3.5 mr-2" />
+                                            Duplicate here
+                                          </ContextMenuItem>
+                                        )}
+                                        {!isPlaceholder && getNextDay(day.id) && (
+                                          <ContextMenuItem onClick={() => handleRepeatTomorrow(entry, day.id, sortedDays)} data-testid={`mi-repeat-${entry.id}`}>
+                                            <RefreshCw className="h-3.5 w-3.5 mr-2" />
+                                            Repeat tomorrow
+                                          </ContextMenuItem>
+                                        )}
+                                        {/* Phase 1C: Duplicate next week */}
+                                        {!isPlaceholder && (
+                                          <ContextMenuItem onClick={() => handleDuplicateNextWeek(entry)} data-testid={`mi-next-week-${entry.id}`}>
+                                            <CalendarDays className="h-3.5 w-3.5 mr-2" />
+                                            Duplicate next week
+                                          </ContextMenuItem>
+                                        )}
+                                        {isPlaceholder && (
+                                          <ContextMenuItem onClick={() => duplicateEntryMutation.mutate({ entryId: entry.id })}>
+                                            <Copy className="h-3.5 w-3.5 mr-2" />
+                                            Duplicate meal idea
+                                          </ContextMenuItem>
+                                        )}
+                                        {/* Phase 1B: Move to another day */}
+                                        <ContextMenuSub>
+                                          <ContextMenuSubTrigger data-testid={`mi-move-day-${entry.id}`}>
+                                            <Calendar className="h-3.5 w-3.5 mr-2" />
+                                            Move to day
+                                          </ContextMenuSubTrigger>
+                                          <ContextMenuSubContent className="w-48 max-h-64 overflow-y-auto">
+                                            {allPlannerDays
+                                              .filter(({ day: d }) => d.id !== day.id)
+                                              .map(({ week, day: d }) => (
+                                                <ContextMenuItem
+                                                  key={d.id}
+                                                  onClick={() => handleMoveToDay(entry, d.id, row.mealType ?? row.addMealType)}
+                                                  data-testid={`mi-move-to-${entry.id}-${d.id}`}
+                                                >
+                                                  <span className="text-[10px] text-muted-foreground mr-1.5 shrink-0">{week.weekName}</span>
+                                                  {DAY_NAMES[d.dayOfWeek]}
+                                                </ContextMenuItem>
+                                              ))
+                                            }
+                                          </ContextMenuSubContent>
+                                        </ContextMenuSub>
+                                        <ContextMenuSeparator />
+                                        {/* Phase 1D: Send to shopping */}
+                                        {!isPlaceholder && (
+                                          <ContextMenuItem
+                                            onClick={() => openShoppingReview([day], undefined, entry.id)}
+                                            data-testid={`mi-shopping-${entry.id}`}
+                                          >
+                                            <ShoppingCart className={`h-3.5 w-3.5 mr-2 ${basketMealIdSet.has(meal.id) ? "text-emerald-500" : ""}`} />
+                                            {basketMealIdSet.has(meal.id) ? "In shopping list — send again" : "Send to shopping"}
+                                          </ContextMenuItem>
+                                        )}
+                                        {meal.isFreezerEligible && !isPlaceholder && (
+                                          <ContextMenuItem onClick={() => openFreezerConfirmation(meal)} data-testid={`mi-freeze-${entry.id}`}>
+                                            <Snowflake className={`h-3.5 w-3.5 mr-2 ${isFrozen ? "text-blue-400" : ""}`} />
+                                            {isFrozen ? "Already in freezer" : "Add to freezer"}
+                                          </ContextMenuItem>
+                                        )}
+                                        <ContextMenuSeparator />
+                                        <ContextMenuItem
+                                          className="text-muted-foreground focus:text-foreground"
+                                          onClick={() => { setExpandedDayId(day.id); setExpandedDayLabel(DAY_NAMES[day.dayOfWeek]); setAssistantMode("day"); }}
+                                          data-testid={`mi-open-day-${day.dayOfWeek}`}
+                                        >
+                                          <LayoutList className="h-3.5 w-3.5 mr-2" />
+                                          View day
+                                        </ContextMenuItem>
+                                        <ContextMenuSeparator />
+                                        <ContextMenuItem
+                                          className="text-muted-foreground focus:text-foreground"
+                                          onClick={() => setClearSlotConfirm({ dayId: day.id, mealType: row.mealType, audience: row.audience, isDrink: row.isDrink, dayName: DAY_NAMES[day.dayOfWeek], slotLabel: row.label })}
+                                          data-testid={`mi-clear-slot-${row.id}-${day.dayOfWeek}`}
+                                        >
+                                          <Trash2 className="h-3.5 w-3.5 mr-2" />
+                                          Clear this slot
+                                        </ContextMenuItem>
+                                        <ContextMenuSeparator />
+                                        <ContextMenuItem
+                                          className="text-destructive focus:text-destructive"
+                                          onClick={() => deleteEntryMutation.mutate(entry.id)}
+                                          data-testid={`mi-remove-${entry.id}`}
+                                        >
+                                          <X className="h-3.5 w-3.5 mr-2" />
+                                          Remove
+                                        </ContextMenuItem>
+                                      </ContextMenuContent>
+                                      </ContextMenu>
                                     </SortablePlannerEntry>
                                   );
                                 })}
@@ -2555,9 +2945,13 @@ export default function WeeklyPlannerPage() {
                                 {cellEntries.length > 2 && (
                                   <span className="text-[10px] text-muted-foreground">+{cellEntries.length - 2} more</span>
                                 )}
-                                {/* Add button */}
-                                <button
-                                  className="mt-auto text-muted-foreground/40 hover:text-primary transition-colors self-start leading-none"
+                              </DroppablePlannerCell>
+                              </ContextMenuTrigger>
+                              {/* COMP_UX1 — the always-visible "+" add button was removed from the
+                                  cell (owner feedback: it's clutter on the blotter); adding a meal to
+                                  this slot is now a right-click item, same as every other cell action. */}
+                              <ContextMenuContent>
+                                <ContextMenuItem
                                   onClick={() => openPicker({
                                     dayId: day.id,
                                     mealType: row.addMealType,
@@ -2566,15 +2960,15 @@ export default function WeeklyPlannerPage() {
                                   })}
                                   disabled={isUpdating}
                                   data-testid={`button-add-${row.id}-${day.dayOfWeek}`}
-                                  title={`Add ${row.label}`}
                                 >
-                                  <Plus className="h-3 w-3" />
-                                </button>
-
-                              </DroppablePlannerCell>
+                                  <Plus className="h-3.5 w-3.5 mr-2" />
+                                  Add {row.label}
+                                </ContextMenuItem>
+                              </ContextMenuContent>
+                              </ContextMenu>
                             );
                           })}
-                        </>
+                        </Fragment>
                       );
                     })}
 
@@ -2600,7 +2994,7 @@ export default function WeeklyPlannerPage() {
                           return (
                             <div
                               key={day.id}
-                              className="bg-muted/30 border-t-2 border-l border-border px-2 py-2.5 text-center"
+                              className="bg-muted/30 border-t-2 border-l border-border/60 px-2 py-2.5 text-center"
                               data-testid={`summary-day-${day.dayOfWeek}`}
                             >
                               {dayCalories > 0 ? (
@@ -2614,6 +3008,12 @@ export default function WeeklyPlannerPage() {
                                       ? `${(dayCalories / 1000).toFixed(1)}k`
                                       : dayCalories}
                                   </span>
+                                  {/* Trust & Clarity (LHXP3): name the unit. The bare
+                                      figure beside a flame, in a cell headed "Summary",
+                                      could read as a grade; the meal dialog already
+                                      labels the same number "kcal". This says plainly
+                                      it is the food's energy, not a verdict (GEA13). */}
+                                  <span className="text-[9px] text-muted-foreground/60 ml-0.5">kcal</span>
                                 </div>
                               ) : (
                                 <div className="h-4" />
@@ -2636,12 +3036,19 @@ export default function WeeklyPlannerPage() {
             {week.weekNumber === Number(activeWeek) && activeWeekId && (
               <DroppableProvisioning weekId={activeWeekId} className="mt-4 mb-2" data-testid="section-weekly-provisioning">
                 <button
+                  type="button"
                   className="w-full flex items-center gap-2 px-3 py-2.5 rounded-lg border border-border bg-card hover:bg-muted/30 transition-colors text-left"
                   onClick={() => setProvisioningOpen(v => !v)}
+                  aria-label={`The week's provisions, ${provisioningItems.length} items`}
+                  aria-expanded={provisioningOpen}
+                  aria-controls="planner-provisioning-items"
+                  title="The week's provisions"
                   data-testid="button-toggle-provisioning"
                 >
                   <ShoppingCart className="h-4 w-4 text-emerald-600 shrink-0" />
-                  <span className="text-sm font-medium text-foreground flex-1">Weekly Provisioning</span>
+                  <span className="text-sm font-medium text-foreground flex-1">
+                    {provisioningItems.length === 0 ? "Workspace Search · drop here" : "Provisions"}
+                  </span>
                   {provisioningItems.length > 0 && (
                     <span className="text-xs text-muted-foreground/70 mr-1">{provisioningItems.length} item{provisioningItems.length !== 1 ? "s" : ""}</span>
                   )}
@@ -2651,15 +3058,8 @@ export default function WeeklyPlannerPage() {
                 </button>
 
                 {provisioningOpen && (
-                  <div className="mt-1 px-3 py-2.5 rounded-lg border border-border bg-card/50 space-y-2" data-testid="section-provisioning-items">
-                    <p className="text-[11px] text-muted-foreground/60 leading-relaxed">
-                      Household items needed this week — not tied to a specific day. These inform shopping and availability.
-                    </p>
-                    {provisioningItems.length === 0 ? (
-                      <p className="text-xs text-muted-foreground/50 py-1">
-                        No provisioning items yet. Use <span className="font-medium">Add to Week</span> from the Analyser to add household items here.
-                      </p>
-                    ) : (
+                  <div id="planner-provisioning-items" className="mt-1 px-3 py-2.5 rounded-lg border border-border bg-card/50 space-y-2" data-testid="section-provisioning-items">
+                    {provisioningItems.length > 0 && (
                       <div className="space-y-1">
                         {provisioningItems.map(item => (
                           <div key={item.id} className="flex items-center gap-2 group" data-testid={`prov-item-${item.id}`}>
@@ -2669,7 +3069,7 @@ export default function WeeklyPlannerPage() {
                               <span className="text-xs text-muted-foreground/60 truncate max-w-[120px]">{item.note}</span>
                             )}
                             <button
-                              className="opacity-0 group-hover:opacity-100 transition-opacity text-muted-foreground hover:text-destructive shrink-0"
+                              className="hover-reveal group-hover:opacity-100 transition-opacity text-muted-foreground hover:text-destructive shrink-0"
                               onClick={() => deleteProvisioningMutation.mutate(item.id)}
                               aria-label="Remove provisioning item"
                               data-testid={`button-remove-prov-${item.id}`}
@@ -2689,15 +3089,13 @@ export default function WeeklyPlannerPage() {
           </TabsContent>
         ))}
       </Tabs>
-      </div>{/* end flex-1 min-w-0 */}
-      <PlannerAssistantPanel
+      </div>{/* end planner main content */}
+      </div>{/* end planner-physical-content */}
+      </div>{/* end planner-physical-stage */}
+      </div>{/* end planner-physical-scene-holder */}
+      {workspacePanelVisible && <PlannerAssistantPanel
         mode={assistantMode}
-        onClose={() => {
-          if (plannerScanOpen) handlePlannerScanOpenChange(false);
-          if (assistantMode === "resolve") setResolveSession(null);
-          setAssistantMode(null);
-          setMobileAssistantOpen(false);
-        }}
+        onClose={closePlannerWorkspace}
         reviewContent={
           assistantMode === "smart-review" ? (
             <SmartReviewPanelContent
@@ -2711,6 +3109,7 @@ export default function WeeklyPlannerPage() {
               smartLoading={smartLoading}
               mealById={mealById}
               activeWeek={activeWeek}
+              activeWeekLabel={activeWeekFriendlyLabel}
               toggleLockEntry={toggleLockEntry}
               regenerateSingleEntry={regenerateSingleEntry}
               applySmartSuggestion={applySmartSuggestion}
@@ -2780,10 +3179,14 @@ export default function WeeklyPlannerPage() {
         consumedProposalId={consumedProposalId}
         onSharePlan={() => setSharePlanOpen(true)}
         shoppingHandoff={shoppingHandoff}
+        onRecordFreezer={(mealId, toFreeze) => {
+          const meal = mealById.get(mealId);
+          if (meal) openFreezerConfirmation(meal, toFreeze);
+        }}
         basketMealsCount={basketMealIds.length}
         buildInitialTitle={resolveSession?.mealName ?? undefined}
         onBuildCreated={(mealId) => {
-          qc.invalidateQueries({ queryKey: ["/api/meals"] });
+          invalidateMealLibrary(qc);
           if (resolveSession) {
             const ctx = resolveSession;
             setResolveSession(null);
@@ -2800,7 +3203,7 @@ export default function WeeklyPlannerPage() {
                         toast({ title: "Linked to planner", description: `${ctx.mealName} resolved.` });
                       },
                       onError: () => {
-                        toast({ title: "Failed to link recipe", variant: "destructive" });
+                        toast({ title: "Couldn't link the recipe", description: "Try again in a moment.", variant: "destructive" });
                       },
                     });
                   }}
@@ -2811,8 +3214,8 @@ export default function WeeklyPlannerPage() {
             });
           }
         }}
-      />
-      </div>{/* end flex gap-3 */}
+      />}
+      </div>{/* end planner-physical-layout */}
       <DragOverlay dropAnimation={null} modifiers={[snapOverlayToCursor]}>
         {activeDrag ? (
           <div className="flex items-center gap-2 w-[200px] bg-background border border-primary/70 rounded-lg px-3 py-2 text-sm font-medium shadow-lg opacity-90 cursor-grabbing pointer-events-none">
@@ -2835,6 +3238,10 @@ export default function WeeklyPlannerPage() {
           {contextEntry && (() => {
             const isPlaceholder = contextEntry.meal.mealSourceType === "planner-placeholder";
             const isCooked = cookedEntryIds.has(contextEntry.entry.id);
+            const isBoosted = boostedMealIds.has(contextEntry.meal.id);
+            const boostSuggestionCount = isPlaceholder
+              ? 0
+              : selectVisibleBoosts(upliftByMealId.get(contextEntry.meal.id) ?? [], weeklyReuseMap, contextEntry.meal.name).length;
             return (
               <>
                 <div className="px-4 pt-5 pb-3 border-b border-border">
@@ -2843,6 +3250,14 @@ export default function WeeklyPlannerPage() {
                   {isCooked && <p className="text-xs text-emerald-600/80 dark:text-emerald-400/80 mt-0.5">Cooked</p>}
                 </div>
                 <div className="flex flex-col py-1" role="menu">
+                  {/* Nutrition boost — same relocation as the desktop context menu */}
+                  {!isPlaceholder && (isBoosted || boostSuggestionCount > 0) && (
+                    <button className="flex items-center gap-3 px-4 py-3.5 text-sm text-foreground active:bg-accent/60 text-left w-full border-b border-border/60" role="menuitem" data-testid="button-ctx-boost"
+                      onClick={() => { setContextEntry(null); setMealDetail({ entry: contextEntry.entry, meal: contextEntry.meal, dayId: contextEntry.dayId, mealType: contextEntry.mealType, audience: contextEntry.audience, isDrink: contextEntry.isDrink, dayName: contextEntry.dayName, slotLabel: contextEntry.slotLabel }); }}>
+                      <Leaf className={`h-4 w-4 shrink-0 ${isBoosted ? "text-emerald-500" : "text-muted-foreground"}`} />
+                      {isBoosted ? "Nutrition boost applied" : `${boostSuggestionCount} nutrition boost idea${boostSuggestionCount === 1 ? "" : "s"}`}
+                    </button>
+                  )}
                   {/* Phase 1A: Mark cooked */}
                   {!isPlaceholder && (
                     <button className="flex items-center gap-3 px-4 py-3.5 text-sm text-foreground active:bg-accent/60 text-left w-full" role="menuitem" data-testid="button-ctx-cooked"
@@ -2880,14 +3295,16 @@ export default function WeeklyPlannerPage() {
                   {/* Phase 1D: Send to shopping */}
                   {!isPlaceholder && (
                     <button className="flex items-center gap-3 px-4 py-3.5 text-sm text-foreground active:bg-accent/60 text-left w-full" role="menuitem" data-testid="button-ctx-shopping"
-                      onClick={() => { addToBasketMutation.mutate([{ mealId: contextEntry.meal.id, count: 1 }]); setContextEntry(null); }}>
-                      <ShoppingCart className="h-4 w-4 text-muted-foreground shrink-0" />Send to shopping
+                      onClick={() => { openShoppingReview(sortedDays, undefined, contextEntry.entry.id); setContextEntry(null); }}>
+                      <ShoppingCart className={`h-4 w-4 shrink-0 ${basketMealIdSet.has(contextEntry.meal.id) ? "text-emerald-500" : "text-muted-foreground"}`} />
+                      {basketMealIdSet.has(contextEntry.meal.id) ? "In shopping list — send again" : "Send to shopping"}
                     </button>
                   )}
                   {contextEntry.meal.isFreezerEligible && !isPlaceholder && (
                     <button className="flex items-center gap-3 px-4 py-3.5 text-sm text-foreground active:bg-accent/60 text-left w-full" role="menuitem" data-testid="button-ctx-freeze"
-                      onClick={() => { addToFreezerMutation.mutate(contextEntry.meal.id); setContextEntry(null); }}>
-                      <Snowflake className="h-4 w-4 text-muted-foreground shrink-0" />Add to freezer
+                      onClick={() => { openFreezerConfirmation(contextEntry.meal); setContextEntry(null); }}>
+                      <Snowflake className={`h-4 w-4 shrink-0 ${freezerMeals.some(f => f.mealId === contextEntry.meal.id && f.remainingPortions > 0) ? "text-blue-400" : "text-muted-foreground"}`} />
+                      {freezerMeals.some(f => f.mealId === contextEntry.meal.id && f.remainingPortions > 0) ? "Already in freezer" : "Add to freezer"}
                     </button>
                   )}
                   <div className="h-px bg-border/60 mx-4 my-1" aria-hidden="true" />
@@ -2983,7 +3400,7 @@ export default function WeeklyPlannerPage() {
             })}>
               Cancel
             </Button>
-            <Button
+            <Button variant="default"
               onClick={confirmRecipeLink}
               disabled={replacePlaceholderMealMutation.isPending}
             >
@@ -3006,15 +3423,6 @@ export default function WeeklyPlannerPage() {
             // Resolve meal from the live query so ingredient list reflects accepted boosts
             // without requiring the dialog to be closed and reopened.
             const meal = meals.find(m => m.id === mealSnapshot.id) ?? mealSnapshot;
-            // PROOF STEP 5 — meal resolution in dialog
-            console.log("[BOOST-PROOF] STEP5 dialog meal resolution:", {
-              mealSnapshotId: mealSnapshot.id,
-              resolvedFromCache: meals.some(m => m.id === mealSnapshot.id),
-              resolvedMealId: meal.id,
-              ingredientsCount: meal.ingredients?.length ?? 0,
-              ingredients: meal.ingredients ?? [],
-              plannerEntryMealId: entry.mealId,
-            });
             const calories = nutritionMap.get(meal.id);
             const isFrozen = freezerMeals.some(f => f.mealId === meal.id && f.remainingPortions > 0);
             const instructions = meal.instructions || [];
@@ -3069,6 +3477,11 @@ export default function WeeklyPlannerPage() {
                         <UtensilsCrossed className="h-3 w-3 mr-1" />Ready Meal
                       </Badge>
                     )}
+                    {!meal.isReadyMeal && (meal.ingredients?.length ?? 0) === 0 && (
+                      <Badge variant="outline" className="text-xs border-sky-400/40 text-sky-500">
+                        <Zap className="h-3 w-3 mr-1" />Quick Meal
+                      </Badge>
+                    )}
                     {isFrozen && (
                       <Badge variant="outline" className="text-xs border-blue-400/40 text-blue-500">
                         <Snowflake className="h-3 w-3 mr-1" />In Freezer
@@ -3116,9 +3529,11 @@ export default function WeeklyPlannerPage() {
                               return (
                                 <label
                                   key={eater.id}
+                                  htmlFor={`entry-eater-${entry.id}-${eater.id}`}
                                   className="flex items-center gap-2 text-sm cursor-pointer select-none"
                                 >
                                   <Checkbox
+                                    id={`entry-eater-${entry.id}-${eater.id}`}
                                     checked={checked}
                                     onCheckedChange={(next) => {
                                       const currentIds = entryEaters.map(e => Number(e.id));
@@ -3130,9 +3545,10 @@ export default function WeeklyPlannerPage() {
                                     }}
                                   />
                                   <span className="text-foreground/90">{eater.displayName}</span>
-                                  {eater.kind === "child" && (
-                                    <span className="text-[10px] text-muted-foreground">(child)</span>
-                                  )}
+                                  {/* CONV1 BEH-1 — a "(child)" tag stood here, derived from
+                                      `kind`, which means "has no THA account" and says nothing
+                                      about age. Deleted rather than reworded: whether someone
+                                      holds an account has no bearing on who is eating this meal. */}
                                 </label>
                               );
                             })}
@@ -3157,6 +3573,7 @@ export default function WeeklyPlannerPage() {
                               <div className="border border-border rounded-md p-2.5 space-y-2 mb-2 bg-muted/20" data-testid="form-add-guest">
                                 <Input
                                   placeholder="Guest name"
+                                  aria-label="Guest name"
                                   value={guestName}
                                   onChange={e => setGuestName(e.target.value)}
                                   className="h-7 text-xs"
@@ -3208,7 +3625,7 @@ export default function WeeklyPlannerPage() {
                                   <Button size="sm" variant="ghost" className="h-7 text-xs" onClick={() => { setAddGuestOpen(false); setGuestName(""); setGuestDietTypes([]); setGuestRestrictions([]); }}>
                                     Cancel
                                   </Button>
-                                  <Button
+                                  <Button variant="default"
                                     size="sm"
                                     className="h-7 text-xs"
                                     disabled={!guestName.trim() || addGuestMutation.isPending}
@@ -3316,6 +3733,7 @@ export default function WeeklyPlannerPage() {
                               size="sm"
                               className="h-7 px-2"
                               onClick={() => setAdaptationOpen(o => !o)}
+                              aria-label={adaptationOpen ? "Hide adaptation details" : "Show adaptation details"}
                             >
                               {adaptationOpen
                                 ? <ChevronUp className="h-3.5 w-3.5" />
@@ -3336,7 +3754,10 @@ export default function WeeklyPlannerPage() {
                             {/* Per-eater compatibility rows */}
                             <ul className="space-y-0 divide-y divide-border/40">
                               {result.adaptations.map((a, i) => {
-                                const isChild = householdEaters.find(e => e.displayName === a.eaterName)?.kind === "child";
+                                // CONV1 BEH-1 — an `isChild` flag derived from `kind` tagged
+                                // rows here. `kind` means "has no THA account"; it is not an
+                                // age, and account backing has no bearing on whether a meal
+                                // suits someone — which is the only question this list asks.
                                 const needsChange = a.changeType !== "none";
                                 const noData = !!a.hasNoDietaryData;
                                 return (
@@ -3355,9 +3776,6 @@ export default function WeeklyPlannerPage() {
                                     <div className="flex-1 min-w-0">
                                       <div className="flex items-center gap-1.5 flex-wrap">
                                         <span className="text-sm font-medium text-foreground">{a.eaterName}</span>
-                                        {isChild && (
-                                          <span className="text-[10px] text-muted-foreground/70 bg-muted px-1 py-0.5 rounded">child</span>
-                                        )}
                                       </div>
                                       <p className="text-xs mt-0.5">
                                         {needsChange ? (
@@ -3395,6 +3813,32 @@ export default function WeeklyPlannerPage() {
                             {/* ── Household-safe unified preview ── */}
                             {(() => {
                               const preview = result.householdSafePreview;
+                              // PROD6 — the server WITHHELD a household-safe version because the
+                              // AI's proposal violated a household restriction, or because the
+                              // household could not be resolved. Say so. Rendering nothing here
+                              // is safe but silent, and a household that asked for a safe version
+                              // and got no answer is owed the reason (Core Principle 6 — honest
+                              // gaps). What was proposed is never shown: surfacing the unsafe
+                              // suggestion in the act of withholding it defeats the gate.
+                              if (!preview && result.householdSafeUnavailableReason) {
+                                const unresolved =
+                                  result.householdSafeUnavailableReason === "safety-context-unavailable";
+                                return (
+                                  <div className="mt-1 border-t border-border/40 pt-3">
+                                    <p className="text-xs text-muted-foreground flex items-start gap-1.5">
+                                      <ShieldAlert className="h-3.5 w-3.5 text-amber-500 shrink-0 mt-0.5" />
+                                      <span>
+                                        {unresolved
+                                          ? safetyUnavailableNote({
+                                              subject: "this meal",
+                                              consequence: "we haven't suggested a household-safe version",
+                                            })
+                                          : "We couldn't find a household-safe version of this meal that suits everyone eating it, so we haven't suggested one."}
+                                      </span>
+                                    </p>
+                                  </div>
+                                );
+                              }
                               if (!preview) return null;
                               return (
                                 <div className="mt-1 border-t border-border/40 pt-3 space-y-3">
@@ -3612,32 +4056,25 @@ export default function WeeklyPlannerPage() {
                    * which are affected by this removal.
                    */}
 
-                  {/* Single Nutrition Boost panel — merges server uplift with deterministic
-                      fallback boosts from nutrition-boosts.ts. All visible suggestions are
-                      actionable (Add to meal). Fallback boosts are deduplicated against
-                      server suggestions using normalised ingredient keys. */}
+                  {/* Single Nutrition Boost panel — the uplift rules the canonical owner
+                      authored and reviewed. All visible suggestions are actionable
+                      (Add to meal). */}
                   {(() => {
                     const serverMatches = upliftByMealId.get(meal.id) ?? [];
-                    const mergedMatches = buildMergedMatches(
-                      meal.name,
-                      meal.ingredients ?? [],
-                      serverMatches,
-                      householdEaters,
-                    );
                     const hasBoostedThisSession = boostedMealIds.has(meal.id);
-                    if (mergedMatches.length === 0 && !hasBoostedThisSession) return null;
+                    if (serverMatches.length === 0 && !hasBoostedThisSession) return null;
                     return (
                       <MealUpliftPanel
                         mealId={meal.id}
                         plannerEntryId={entry.id}
                         mealSlot={mealType}
-                        upliftMatches={mergedMatches}
+                        upliftMatches={serverMatches}
                         currentMealName={meal.name}
                         weeklyReuseMap={weeklyReuseMap}
                         onMealForked={(newMealId) => {
                           // Synchronously update planner cache so entry.mealId points to
                           // the fork — prevents close/reopen from re-targeting the original
-                          qc.setQueryData<FullWeek[]>(["/api/planner/full"], (prev) => {
+                          qc.setQueryData<FullWeek[]>(["/api/planner/full", "recent", archiveWeekId], (prev) => {
                             if (!prev) return prev;
                             return prev.map((week) => ({
                               ...week,
@@ -3650,7 +4087,7 @@ export default function WeeklyPlannerPage() {
                             }));
                           });
                           qc.invalidateQueries({ queryKey: ["/api/planner/full"] });
-                          qc.invalidateQueries({ queryKey: ["/api/meals"] });
+                          invalidateMealLibrary(qc);
                         }}
                         onUpliftAccepted={handleUpliftAccepted}
                         onUpliftRemoved={handleUpliftRemoved}
@@ -3661,12 +4098,10 @@ export default function WeeklyPlannerPage() {
                   {/* WX3 — Reused Meal Intelligence (Supports / Introduces /
                       seasonal / household). Fetches only while the meal-detail
                       dialog is open (active), so there is no N+1 across cards.
-                      showUplift=false: the actionable uplift is already shown by
-                      MealUpliftPanel above. Hidden entirely when empty. */}
+                      Hidden entirely when empty. */}
                   <CookbookMealIntelligenceStrip
                     mealId={meal.id}
                     active={!!mealDetail}
-                    showUplift={false}
                   />
 
                   {/* Two-column layout: Ingredients + Instructions */}
@@ -3894,7 +4329,7 @@ export default function WeeklyPlannerPage() {
                         Edit Recipe
                       </Button>
                     )}
-                    <Button
+                    <Button variant="default"
                       size="sm"
                       className="realm-banner-btn"
                       onClick={() => setMealDetail(null)}
@@ -3946,6 +4381,7 @@ export default function WeeklyPlannerPage() {
           </DialogHeader>
           <Input
             placeholder="e.g. Family Favourites"
+            aria-label="Saved week name"
             value={saveWeekName}
             onChange={(e) => setSaveWeekName(e.target.value)}
             onKeyDown={(e) => { if (e.key === "Enter" && saveWeekName.trim() && activeWeekData) saveWeekMutation.mutate({ weekId: activeWeekData.id, name: saveWeekName.trim() }); }}
@@ -3954,7 +4390,7 @@ export default function WeeklyPlannerPage() {
           />
           <DialogFooter>
             <Button variant="outline" onClick={() => setSaveWeekOpen(false)}>Cancel</Button>
-            <Button
+            <Button variant="default"
               onClick={() => activeWeekData && saveWeekMutation.mutate({ weekId: activeWeekData.id, name: saveWeekName.trim() })}
               disabled={!saveWeekName.trim() || saveWeekMutation.isPending}
               data-testid="button-confirm-save-week"
@@ -4007,7 +4443,7 @@ export default function WeeklyPlannerPage() {
           </DialogHeader>
           <div className="py-2">
             <Select value={copyDayTargetId} onValueChange={setCopyDayTargetId}>
-              <SelectTrigger data-testid="select-copy-day-target">
+              <SelectTrigger aria-label="Target day" data-testid="select-copy-day-target">
                 <SelectValue placeholder="Select target day" />
               </SelectTrigger>
               <SelectContent>
@@ -4025,7 +4461,7 @@ export default function WeeklyPlannerPage() {
             <Button variant="outline" size="sm" onClick={() => { setCopyDayOpen(false); setCopyDaySourceId(null); setCopyDayTargetId(""); }}>
               Cancel
             </Button>
-            <Button
+            <Button variant="default"
               size="sm"
               disabled={!copyDayTargetId || copyDayMutation.isPending}
               onClick={() => {
@@ -4114,7 +4550,7 @@ export default function WeeklyPlannerPage() {
         scanError={plannerRecipeScanError}
         onSaved={() => setPlannerRecipeScanData(null)}
         onMealCreated={(mealId, mealName) => {
-          qc.invalidateQueries({ queryKey: ["/api/meals"] });
+          invalidateMealLibrary(qc);
           const ctx = resolveSession;
           if (ctx) {
             replacePlaceholderMealMutation.mutate({ entryId: ctx.entryId, mealId }, {
@@ -4146,6 +4582,41 @@ export default function WeeklyPlannerPage() {
         }}
         data-testid="input-planner-recipe-scan-file"
       />
+
+      <PlanToShoppingReviewDialog
+        open={planShoppingReviewOpen}
+        weekName={activeWeekData?.weekName ?? `Week ${activeWeek}`}
+        items={shoppingReviewItems}
+        pending={addToBasketMutation.isPending}
+        onOpenChange={setPlanShoppingReviewOpen}
+        onConfirm={confirmPlanShopping}
+      />
+
+      <Dialog open={!!freezerCandidate} onOpenChange={open => { if (!open) setFreezerCandidate(null); }}>
+        <DialogContent className="max-w-md" data-testid="dialog-confirm-frozen-servings">
+          <DialogHeader>
+            <DialogTitle>Record cooked food in your freezer</DialogTitle>
+            <DialogDescription>
+              One freezer portion feeds one person. Record only the servings of {freezerCandidate?.name} you have cooked and actually frozen. A recipe normally serves {freezerCandidate?.servings ?? 1}.
+            </DialogDescription>
+          </DialogHeader>
+          <label className="text-sm">Person servings frozen
+            <Input type="number" min="1" step="1" value={frozenServings} onChange={event => setFrozenServings(event.target.value)} className="mt-1" data-testid="input-frozen-servings" />
+          </label>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setFreezerCandidate(null)} disabled={addToFreezerMutation.isPending}>Cancel</Button>
+            <Button
+              variant="default"
+              disabled={!freezerCandidate || !Number.isInteger(Number(frozenServings)) || Number(frozenServings) < 1 || addToFreezerMutation.isPending}
+              onClick={() => {
+                if (!freezerCandidate) return;
+                addToFreezerMutation.mutate({ mealId: freezerCandidate.id, servings: Number(frozenServings) }, { onSuccess: () => setFreezerCandidate(null) });
+              }}
+              data-testid="button-confirm-frozen-servings"
+            >{addToFreezerMutation.isPending ? "Recording…" : "Record frozen servings"}</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       {/* ── Adaptation Review Sheet — mounted at page level to avoid Dialog z-index conflicts ── */}
       {mealDetail && (() => {

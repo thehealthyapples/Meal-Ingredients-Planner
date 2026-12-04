@@ -13,20 +13,52 @@
 //     for storage/internal use but MUST NOT be surfaced to users yet. Prefer
 //     getFoodBenefitsForDisplay() / getNutrientBenefitsForDisplay(), which strip
 //     the evidence signal before it can reach the UI.
+//   • PKC Phase 0 (Rule KC8) — the Layer-2 claim-trust gate: a benefit claim
+//     reaches a user ONLY if it is evidence-backed (≥1 valid SourceRef + human
+//     reviewedAt sign-off, shared/knowledge/evidence.ts). Unsourced claims are
+//     honest gaps — absent, never rendered.
+//   • KNOW5 — the gate now spans the FULL CHAIN. A food-level benefit chip
+//     requires BOTH edges of the nutrient bridge to be evidence-backed:
+//       food → nutrient      (the food-specific premise — the composition edge)
+//       nutrient → benefit   (the physiological claim)
+//     Before KNOW5 only the second was gated, so a chip inherited a genuine
+//     NHS/EFSA citation that attested "fibre supports gut health" while its
+//     premise — "this food is a notable fibre source" — was an unreviewed AI
+//     draft. `plain-wheat-flour → gut-health [NHS]` rendered on that hole.
+//     The chip now carries the citations for BOTH edges, and its Evidence
+//     Confidence is derived from the chain, never from an authored `confidence`
+//     column (which an AI draft may set to "established" about itself).
+import {
+  deriveClaimConfidence,
+  deriveEvidenceConfidence,
+  isEvidenceBackedClaim,
+  isRenderableConfidence,
+  strongerConfidence,
+  type EvidenceConfidence,
+  type KnowledgeSourceRef,
+} from "@shared/knowledge/evidence";
 import { normalizeIngredientKey } from "@shared/normalize";
 import { resolveIngredientAlias } from "@shared/ingredient-aliases";
 import { db } from "../db";
-import { and, asc, eq, inArray } from "drizzle-orm";
+import { and, asc, eq, inArray, sql } from "drizzle-orm";
 import {
   knowledgeFoods,
   knowledgeNutrients,
   knowledgeHealthBenefits,
   knowledgeFoodNutrients,
+  knowledgeFoodNutrientAmounts,
   knowledgeFoodBenefits,
   knowledgeNutrientBenefits,
+  knowledgePreparations,
+  knowledgeFoodPreparations,
+  knowledgePreparationEffects,
+  knowledgeCautions,
+  knowledgeFoodCautions,
   type KnowledgeFood,
   type KnowledgeNutrient,
   type KnowledgeHealthBenefit,
+  type KnowledgePreparation,
+  type KnowledgeCaution,
 } from "@shared/schema";
 
 // ── Entities ─────────────────────────────────────────────────────────────────
@@ -67,30 +99,78 @@ export async function getHealthBenefitBySlug(slug: string): Promise<KnowledgeHea
   return row;
 }
 
+export async function listCautions(opts?: { includeInactive?: boolean }): Promise<KnowledgeCaution[]> {
+  const where = opts?.includeInactive ? undefined : eq(knowledgeCautions.isActive, true);
+  return db.select().from(knowledgeCautions).where(where).orderBy(asc(knowledgeCautions.displayOrder), asc(knowledgeCautions.name));
+}
+
+export async function getCautionBySlug(slug: string): Promise<KnowledgeCaution | undefined> {
+  const [row] = await db.select().from(knowledgeCautions).where(eq(knowledgeCautions.slug, slug)).limit(1);
+  return row;
+}
+
 // ── Relationships ────────────────────────────────────────────────────────────
 
 export interface FoodNutrientLink {
   nutrient: KnowledgeNutrient;
   amount: string | null;
+  /** Authored editorial signal. STORAGE ONLY — the gate never reads it. */
   confidence: string;
   ranking: number;
   source: string;
+  /** KNOW5 — Layer-2 claim-trust fields on the composition edge. */
+  sourceRefs: KnowledgeSourceRef[];
+  reviewedAt: Date | null;
+  reviewedBy: string | null;
+  /** Derived from the citations + sign-off above. Never authored. */
+  evidenceConfidence: EvidenceConfidence;
+  /** KNOW5E — a gram figure from the dedicated `knowledge_food_nutrient_amounts`
+   *  table, gated by THAT row's own reviewedAt (never the composition edge's).
+   *  Null until a human runs the amount sign-off for this exact (food, nutrient)
+   *  pair — a gram figure and the qualitative claim above are different
+   *  decisions and must not share a sign-off. */
+  numericAmount: string | null;
 }
 
-/** Nutrients a food notably contributes, most prominent first. */
+/** Nutrients a food notably contributes, most prominent first.
+ *
+ *  Composition is NOT a health claim, so this list is not evidence-gated: a food
+ *  showing its nutrients and no benefit chip is the honest state KNOW5 creates.
+ *  Each link reports its own `evidenceConfidence` so a caller can see which
+ *  premises are cited and which are still Under Review. */
 export async function getNutrientsForFood(foodSlug: string): Promise<FoodNutrientLink[]> {
-  const links = await db
-    .select()
-    .from(knowledgeFoodNutrients)
-    .where(and(eq(knowledgeFoodNutrients.foodSlug, foodSlug), eq(knowledgeFoodNutrients.isActive, true)))
-    .orderBy(asc(knowledgeFoodNutrients.ranking));
+  const [links, amountRows] = await Promise.all([
+    db
+      .select()
+      .from(knowledgeFoodNutrients)
+      .where(and(eq(knowledgeFoodNutrients.foodSlug, foodSlug), eq(knowledgeFoodNutrients.isActive, true)))
+      .orderBy(asc(knowledgeFoodNutrients.ranking)),
+    db
+      .select()
+      .from(knowledgeFoodNutrientAmounts)
+      .where(and(eq(knowledgeFoodNutrientAmounts.foodSlug, foodSlug), eq(knowledgeFoodNutrientAmounts.isActive, true))),
+  ]);
   if (links.length === 0) return [];
   const nutrients = await listNutrients();
   const bySlug = new Map(nutrients.map((n) => [n.slug, n]));
+  const amountByNutrientSlug = new Map(amountRows.map((a) => [a.nutrientSlug, a]));
   return links
     .map((l) => {
       const nutrient = bySlug.get(l.nutrientSlug);
-      return nutrient ? { nutrient, amount: l.amount, confidence: l.confidence, ranking: l.ranking, source: l.source } : null;
+      if (!nutrient) return null;
+      const amountRow = amountByNutrientSlug.get(l.nutrientSlug);
+      return {
+        nutrient,
+        amount: l.amount,
+        confidence: l.confidence,
+        ranking: l.ranking,
+        source: l.source,
+        sourceRefs: l.sourceRefs,
+        reviewedAt: l.reviewedAt,
+        reviewedBy: l.reviewedBy,
+        evidenceConfidence: deriveClaimConfidence(l),
+        numericAmount: amountRow?.reviewedAt ? amountRow.amount : null,
+      };
     })
     .filter((x): x is FoodNutrientLink => x !== null);
 }
@@ -101,6 +181,9 @@ export interface BenefitLink {
   source: string;
   /** Internal editorial signal — DO NOT show to users yet. */
   evidenceStrength: string;
+  /** Layer-2 claim-trust fields (PKC Phase 0). */
+  sourceRefs: KnowledgeSourceRef[];
+  reviewedAt: Date | null;
 }
 
 /** Health benefits a food supports. Includes evidenceStrength (storage only). */
@@ -110,7 +193,72 @@ export async function getBenefitsForFood(foodSlug: string): Promise<BenefitLink[
     .from(knowledgeFoodBenefits)
     .where(and(eq(knowledgeFoodBenefits.foodSlug, foodSlug), eq(knowledgeFoodBenefits.isActive, true)))
     .orderBy(asc(knowledgeFoodBenefits.ranking));
-  return joinBenefits(links.map((l) => ({ benefitSlug: l.benefitSlug, ranking: l.ranking, source: l.source, evidenceStrength: l.evidenceStrength })));
+  return joinBenefits(links.map((l) => ({ benefitSlug: l.benefitSlug, ranking: l.ranking, source: l.source, evidenceStrength: l.evidenceStrength, sourceRefs: l.sourceRefs, reviewedAt: l.reviewedAt })));
+}
+
+export interface CautionLink {
+  caution: KnowledgeCaution;
+  ranking: number;
+  source: string;
+  /** Internal editorial signal — DO NOT show to users yet. */
+  evidenceStrength: string;
+  /** Layer-2 claim-trust fields (PKC Phase 0). */
+  sourceRefs: KnowledgeSourceRef[];
+  reviewedAt: Date | null;
+}
+
+/** Cautions/triggers a food is editorially linked to. Includes evidenceStrength (storage only). */
+export async function getCautionsForFood(foodSlug: string): Promise<CautionLink[]> {
+  const links = await db
+    .select()
+    .from(knowledgeFoodCautions)
+    .where(and(eq(knowledgeFoodCautions.foodSlug, foodSlug), eq(knowledgeFoodCautions.isActive, true)))
+    .orderBy(asc(knowledgeFoodCautions.ranking));
+  if (links.length === 0) return [];
+  const cautions = await listCautions();
+  const bySlug = new Map(cautions.map((c) => [c.slug, c]));
+  return links
+    .map((l) => {
+      const caution = bySlug.get(l.cautionSlug);
+      return caution
+        ? { caution, ranking: l.ranking, source: l.source, evidenceStrength: l.evidenceStrength, sourceRefs: l.sourceRefs, reviewedAt: l.reviewedAt }
+        : null;
+    })
+    .filter((x): x is CautionLink => x !== null);
+}
+
+export interface DisplayCaution {
+  caution: KnowledgeCaution;
+  ranking: number;
+  source: string;
+  sourceRefs: KnowledgeSourceRef[];
+  confidence: EvidenceConfidence;
+}
+
+/**
+ * Food → cautions, display-safe and evidence-gated.
+ *
+ * Unlike a benefit chip, this is a DIRECT food-level observation ("NHS: garlic
+ * and onion can trigger heartburn for some people") with no nutrient-mediated
+ * physiological claim behind it — so it does not need the benefit chip's
+ * nutrient-bridge chain (KNOW5). `isEvidenceBackedClaim` is applied straight to
+ * this single edge: a cited, signed-off row renders; anything else is an
+ * honest gap, absent from the result.
+ */
+export async function getFoodCautionsForDisplay(foodSlug: string): Promise<DisplayCaution[]> {
+  const links = await getCautionsForFood(foodSlug);
+  const out: DisplayCaution[] = [];
+  for (const link of links) {
+    if (!isEvidenceBackedClaim(link)) continue;
+    out.push({
+      caution: link.caution,
+      ranking: link.ranking,
+      source: link.source,
+      sourceRefs: link.sourceRefs,
+      confidence: deriveClaimConfidence(link),
+    });
+  }
+  return out;
 }
 
 /** Health benefits a nutrient supports. Includes evidenceStrength (storage only). */
@@ -120,7 +268,7 @@ export async function getBenefitsForNutrient(nutrientSlug: string): Promise<Bene
     .from(knowledgeNutrientBenefits)
     .where(and(eq(knowledgeNutrientBenefits.nutrientSlug, nutrientSlug), eq(knowledgeNutrientBenefits.isActive, true)))
     .orderBy(asc(knowledgeNutrientBenefits.ranking));
-  return joinBenefits(links.map((l) => ({ benefitSlug: l.benefitSlug, ranking: l.ranking, source: l.source, evidenceStrength: l.evidenceStrength })));
+  return joinBenefits(links.map((l) => ({ benefitSlug: l.benefitSlug, ranking: l.ranking, source: l.source, evidenceStrength: l.evidenceStrength, sourceRefs: l.sourceRefs, reviewedAt: l.reviewedAt })));
 }
 
 /** Reverse lookup: foods that notably contribute a nutrient, most prominent first. */
@@ -133,41 +281,273 @@ export async function getFoodsForNutrient(nutrientSlug: string): Promise<Knowled
   return foodsBySlugs(links.map((l) => l.foodSlug));
 }
 
-/** Reverse lookup: foods that support a health benefit. */
+/**
+ * 2026-10-31 — reverse lookup for SEVERAL nutrients at once: foods that
+ * notably contribute EVERY one of `nutrientSlugs` (intersection, not union —
+ * "I want foods with vitamin C AND vitamin K AND calcium", not "any of
+ * these"). Same underlying link table and `isActive` gate as the single-
+ * nutrient version above; a food qualifies only when it has an active link
+ * to each distinct nutrient slug requested, counted via
+ * COUNT(DISTINCT nutrient_slug) rather than COUNT(*) so a food cannot
+ * satisfy the requirement twice over on one nutrient if duplicate rows ever
+ * exist. Empty input returns no foods rather than every food — there is no
+ * sensible "foods with none of these required" answer to default to.
+ */
+export async function getFoodsForNutrients(nutrientSlugs: string[]): Promise<KnowledgeFood[]> {
+  const distinct = [...new Set(nutrientSlugs)];
+  if (distinct.length === 0) return [];
+  const rows = await db
+    .select({ foodSlug: knowledgeFoodNutrients.foodSlug })
+    .from(knowledgeFoodNutrients)
+    .where(and(inArray(knowledgeFoodNutrients.nutrientSlug, distinct), eq(knowledgeFoodNutrients.isActive, true)))
+    .groupBy(knowledgeFoodNutrients.foodSlug)
+    .having(sql`count(distinct ${knowledgeFoodNutrients.nutrientSlug}) = ${distinct.length}`);
+  return foodsBySlugs(rows.map((r) => r.foodSlug));
+}
+
+/**
+ * FOODUI7 — foods with a similar nutrient makeup to `foodSlug`, ranked by
+ * Jaccard overlap of their notable-nutrient sets (composition only; this is
+ * NOT a benefit claim, so it carries no evidence gate — same posture as
+ * getNutrientsForFood). Chosen over the curated food-graph `similar_to`
+ * relationship because that graph only covers a small hand-authored subset
+ * of foods; every food in this registry has at least one nutrient link, so
+ * this reaches foods the curated graph has no opinion on. Returns foods with
+ * zero overlap excluded — never pads results with unrelated foods just to
+ * fill a quota.
+ */
+export async function getSimilarFoodsByNutrients(
+  foodSlug: string,
+  limit = 6,
+): Promise<Array<{ food: KnowledgeFood; score: number }>> {
+  const anchorLinks = await getNutrientsForFood(foodSlug);
+  const anchorSet = new Set(anchorLinks.map((l) => l.nutrient.slug));
+  if (anchorSet.size === 0) return [];
+
+  const allLinks = await db
+    .select({ foodSlug: knowledgeFoodNutrients.foodSlug, nutrientSlug: knowledgeFoodNutrients.nutrientSlug })
+    .from(knowledgeFoodNutrients)
+    .where(eq(knowledgeFoodNutrients.isActive, true));
+
+  const setsByFood = new Map<string, Set<string>>();
+  for (const row of allLinks) {
+    if (!setsByFood.has(row.foodSlug)) setsByFood.set(row.foodSlug, new Set());
+    setsByFood.get(row.foodSlug)!.add(row.nutrientSlug);
+  }
+
+  const scored: Array<{ slug: string; score: number }> = [];
+  for (const [slug, set] of setsByFood) {
+    if (slug === foodSlug) continue;
+    let intersection = 0;
+    for (const n of anchorSet) if (set.has(n)) intersection++;
+    const union = anchorSet.size + set.size - intersection;
+    const score = union > 0 ? intersection / union : 0;
+    if (score > 0) scored.push({ slug, score });
+  }
+  scored.sort((a, b) => b.score - a.score);
+  const top = scored.slice(0, limit);
+
+  const foods = await foodsBySlugs(top.map((t) => t.slug));
+  const scoreBySlug = new Map(top.map((t) => [t.slug, t.score]));
+  return foods.map((food) => ({ food, score: scoreBySlug.get(food.slug) ?? 0 }));
+}
+
+/** Reverse lookup: foods that support a health benefit.
+ *
+ *  KNOW5: this must apply exactly the same full-chain gate as
+ *  getFoodBenefitsForDisplay(), or the benefit page lists a food whose own page
+ *  refuses to show the chip. The food carries the benefit editorially AND
+ *  contributes a nutrient via an evidence-backed COMPOSITION link whose link to
+ *  this benefit is itself evidence-backed. */
 export async function getFoodsForBenefit(benefitSlug: string): Promise<KnowledgeFood[]> {
   const links = await db
     .select()
     .from(knowledgeFoodBenefits)
     .where(and(eq(knowledgeFoodBenefits.benefitSlug, benefitSlug), eq(knowledgeFoodBenefits.isActive, true)))
     .orderBy(asc(knowledgeFoodBenefits.ranking));
-  return foodsBySlugs(links.map((l) => l.foodSlug));
+  if (links.length === 0) return [];
+
+  const nbLinks = await db
+    .select()
+    .from(knowledgeNutrientBenefits)
+    .where(and(eq(knowledgeNutrientBenefits.benefitSlug, benefitSlug), eq(knowledgeNutrientBenefits.isActive, true)));
+  const backedNutrients = nbLinks.filter((l) => isEvidenceBackedClaim(l)).map((l) => l.nutrientSlug);
+  if (backedNutrients.length === 0) return [];
+
+  const fnLinks = await db
+    .select()
+    .from(knowledgeFoodNutrients)
+    .where(and(
+      inArray(knowledgeFoodNutrients.foodSlug, links.map((l) => l.foodSlug)),
+      inArray(knowledgeFoodNutrients.nutrientSlug, backedNutrients),
+      eq(knowledgeFoodNutrients.isActive, true),
+    ));
+  // The composition premise must itself be cited and signed off. An uncited
+  // premise corroborates nothing, however well-cited the nutrient claim is.
+  const corroborated = new Set(fnLinks.filter((l) => isEvidenceBackedClaim(l)).map((l) => l.foodSlug));
+  return foodsBySlugs(links.map((l) => l.foodSlug).filter((s) => corroborated.has(s)));
 }
 
-// ── Display-safe helpers (evidence strength stripped) ──────────────────────────
+// ── Display-safe helpers (evidence-gated, evidence strength stripped) ─────────
+//
+// PKC Phase 0 (Rule KC8): these are the ONLY benefit readers a user-facing
+// surface may call. They enforce the Layer-2 claim-trust gate: nothing renders
+// without ≥1 valid SourceRef and a human reviewedAt sign-off. Unsourced rows
+// are absent from the result — an honest gap, never a hidden fabrication.
 
 export interface DisplayBenefit {
   benefit: KnowledgeHealthBenefit;
   ranking: number;
   source: string;
+  /** The citations that earned this claim the right to render. For a food-level
+   *  chip these span the WHOLE chain: the composition premise and the
+   *  nutrient→benefit claim, deduplicated by URL. */
+  sourceRefs: KnowledgeSourceRef[];
+  /** Derived from the evidence chain and review status. Never `under-review` —
+   *  such a claim is absent from this list entirely. */
+  confidence: EvidenceConfidence;
 }
 
-const stripEvidence = (links: BenefitLink[]): DisplayBenefit[] =>
-  links.map(({ benefit, ranking, source }) => ({ benefit, ranking, source }));
-
-/** Food → benefits with evidence strength removed. Safe to pass to the UI. */
+/** Food → benefits, via the nutrient bridge. A chip renders only when the food
+ *  editorially carries the benefit AND contributes a nutrient through a cited,
+ *  signed-off COMPOSITION link whose link to that benefit is itself cited and
+ *  signed off. The chip carries the citations for both edges.
+ *
+ *  The food→benefit row's own evidence, if it has any, raises the chip from
+ *  Strong (derived through the bridge) to Established (directly cited). It can
+ *  never license a chip on its own — that would be the uncited food-specific
+ *  claim this workstream exists to eliminate. */
 export async function getFoodBenefitsForDisplay(foodSlug: string): Promise<DisplayBenefit[]> {
-  return stripEvidence(await getBenefitsForFood(foodSlug));
+  const direct = await getBenefitsForFood(foodSlug);
+  if (direct.length === 0) return [];
+  const backed = await backedBenefitsViaNutrientBridge(foodSlug);
+
+  const out: DisplayBenefit[] = [];
+  for (const link of direct) {
+    const route = backed.get(link.benefit.slug);
+    if (!route) continue; // chain incomplete → Under Review → honest gap.
+
+    // Corroboration from the food→benefit row itself, if it is evidence-backed.
+    const confidence = deriveEvidenceConfidence({
+      composition: route.composition,
+      nutrientBenefit: route.nutrientBenefit,
+      foodBenefit: link,
+    });
+    if (!isRenderableConfidence(confidence)) continue;
+
+    const sourceRefs = [...route.sourceRefs];
+    if (isEvidenceBackedClaim(link)) {
+      const seen = new Set(sourceRefs.map((r) => r.url));
+      for (const ref of link.sourceRefs) if (!seen.has(ref.url)) sourceRefs.push(ref);
+    }
+    out.push({ benefit: link.benefit, ranking: link.ranking, source: route.source, sourceRefs, confidence });
+  }
+  return out;
 }
 
-/** Nutrient → benefits with evidence strength removed. Safe to pass to the UI. */
+/** Nutrient → benefits: only evidence-backed claims (valid SourceRef + sign-off). */
 export async function getNutrientBenefitsForDisplay(nutrientSlug: string): Promise<DisplayBenefit[]> {
-  return stripEvidence(await getBenefitsForNutrient(nutrientSlug));
+  const links = await getBenefitsForNutrient(nutrientSlug);
+  return links
+    .filter((l) => isEvidenceBackedClaim(l))
+    .map(({ benefit, ranking, source, sourceRefs, reviewedAt }) => ({
+      benefit,
+      ranking,
+      source,
+      sourceRefs,
+      confidence: deriveClaimConfidence({ sourceRefs, reviewedAt }),
+    }));
+}
+
+/** One completed evidence chain from a food to a benefit, and the citations that
+ *  earned it. `composition` and `nutrientBenefit` are the two gated edges. */
+interface BackedRoute {
+  source: string;
+  sourceRefs: KnowledgeSourceRef[];
+  composition: { sourceRefs: KnowledgeSourceRef[]; reviewedAt: Date | null };
+  nutrientBenefit: { sourceRefs: KnowledgeSourceRef[]; reviewedAt: Date | null };
+  confidence: EvidenceConfidence;
+}
+
+/**
+ * Benefits reachable from a food's nutrients where BOTH edges of the bridge are
+ * evidence-backed, with the citations from both (deduplicated by URL).
+ *
+ * Where several nutrients reach the same benefit, the best-evidenced route wins
+ * and every qualifying route's citations are merged onto it — a user seeing one
+ * chip should see every source that supports it.
+ */
+async function backedBenefitsViaNutrientBridge(foodSlug: string): Promise<Map<string, BackedRoute>> {
+  const allFnLinks = await db
+    .select()
+    .from(knowledgeFoodNutrients)
+    .where(and(eq(knowledgeFoodNutrients.foodSlug, foodSlug), eq(knowledgeFoodNutrients.isActive, true)));
+
+  // KNOW5 — the composition edge is gated here, before it can corroborate
+  // anything. An unreviewed premise is not a premise.
+  const fnLinks = allFnLinks.filter((l) => isEvidenceBackedClaim(l));
+  if (fnLinks.length === 0) return new Map();
+
+  const nbLinks = await db
+    .select()
+    .from(knowledgeNutrientBenefits)
+    .where(and(
+      inArray(knowledgeNutrientBenefits.nutrientSlug, fnLinks.map((l) => l.nutrientSlug)),
+      eq(knowledgeNutrientBenefits.isActive, true),
+    ));
+
+  const compositionByNutrient = new Map(fnLinks.map((l) => [l.nutrientSlug, l]));
+  const backed = new Map<string, BackedRoute>();
+
+  for (const nb of nbLinks) {
+    if (!isEvidenceBackedClaim(nb)) continue;
+    const composition = compositionByNutrient.get(nb.nutrientSlug);
+    if (!composition) continue;
+
+    // foodBenefit is unknown at this level; the caller folds it in. A route is
+    // therefore at best `strong` here, and may be lifted to `established`.
+    const confidence = deriveEvidenceConfidence({ composition, nutrientBenefit: nb });
+    if (!isRenderableConfidence(confidence)) continue;
+
+    const existing = backed.get(nb.benefitSlug);
+    if (!existing) {
+      backed.set(nb.benefitSlug, {
+        source: nb.source,
+        sourceRefs: dedupeByUrl([...composition.sourceRefs, ...nb.sourceRefs]),
+        composition,
+        nutrientBenefit: nb,
+        confidence,
+      });
+      continue;
+    }
+
+    // Merge citations from this additional route; keep the strongest chain.
+    existing.sourceRefs = dedupeByUrl([...existing.sourceRefs, ...composition.sourceRefs, ...nb.sourceRefs]);
+    if (strongerConfidence(confidence, existing.confidence) === confidence && confidence !== existing.confidence) {
+      existing.source = nb.source;
+      existing.composition = composition;
+      existing.nutrientBenefit = nb;
+      existing.confidence = confidence;
+    }
+  }
+  return backed;
+}
+
+function dedupeByUrl(refs: KnowledgeSourceRef[]): KnowledgeSourceRef[] {
+  const seen = new Set<string>();
+  const out: KnowledgeSourceRef[] = [];
+  for (const ref of refs) {
+    if (seen.has(ref.url)) continue;
+    seen.add(ref.url);
+    out.push(ref);
+  }
+  return out;
 }
 
 // ── Internal join helpers ──────────────────────────────────────────────────────
 
 async function joinBenefits(
-  rows: Array<{ benefitSlug: string; ranking: number; source: string; evidenceStrength: string }>,
+  rows: Array<{ benefitSlug: string; ranking: number; source: string; evidenceStrength: string; sourceRefs: KnowledgeSourceRef[]; reviewedAt: Date | null }>,
 ): Promise<BenefitLink[]> {
   if (rows.length === 0) return [];
   const benefits = await listHealthBenefits();
@@ -175,7 +555,7 @@ async function joinBenefits(
   return rows
     .map((r) => {
       const benefit = bySlug.get(r.benefitSlug);
-      return benefit ? { benefit, ranking: r.ranking, source: r.source, evidenceStrength: r.evidenceStrength } : null;
+      return benefit ? { benefit, ranking: r.ranking, source: r.source, evidenceStrength: r.evidenceStrength, sourceRefs: r.sourceRefs, reviewedAt: r.reviewedAt } : null;
     })
     .filter((x): x is BenefitLink => x !== null);
 }
@@ -233,6 +613,15 @@ const toFoodCard = (f: KnowledgeFood): FoodCard => ({
 
 const toBenefitChip = (b: KnowledgeHealthBenefit): BenefitChip => ({ slug: b.slug, name: b.name, icon: b.icon });
 
+/** A caution reduced to display fields. `icon` is a lucide icon name. */
+export interface CautionChip {
+  slug: string;
+  name: string;
+  icon: string | null;
+}
+
+const toCautionChip = (c: KnowledgeCaution): CautionChip => ({ slug: c.slug, name: c.name, icon: c.icon });
+
 /** A nutrient reduced to display fields. */
 export interface NutrientLite {
   slug: string;
@@ -263,7 +652,17 @@ export async function searchKnowledgeRegistry(rawQuery: string): Promise<Knowled
       f.aliases.some((a) => a.toLowerCase().includes(q)),
   );
   const nutrientMatches = nutrients.filter((n) => n.name.toLowerCase().includes(q) || n.slug.toLowerCase().includes(q));
-  const benefitMatches = benefits.filter((b) => b.name.toLowerCase().includes(q) || b.slug.toLowerCase().includes(q));
+  // COMP_NK1 — a household asking "foods that help with my immune system" named the
+  // benefit in different words than its own name/slug ("Immune Support"); the curated
+  // description already carries that everyday phrasing ("...immune system and immunity
+  // draw on..."), so checking it too lets common phrasings reach the benefit without
+  // inventing a new aliases table for a one-field editorial fix.
+  const benefitMatches = benefits.filter(
+    (b) =>
+      b.name.toLowerCase().includes(q) ||
+      b.slug.toLowerCase().includes(q) ||
+      (b.description?.toLowerCase().includes(q) ?? false),
+  );
 
   return {
     query: rawQuery,
@@ -271,6 +670,45 @@ export async function searchKnowledgeRegistry(rawQuery: string): Promise<Knowled
     nutrients: nutrientMatches.map((n) => ({ slug: n.slug, name: n.name, category: n.category })),
     benefits: benefitMatches.map(toBenefitChip),
   };
+}
+
+/**
+ * FOODUI7 — the single best food match for a query, ranked by how exactly it
+ * matches rather than by `listFoods()`'s display order. `searchKnowledgeRegistry`
+ * (Pantry Explore's search, unchanged) returns every substring match in display
+ * order, which is right for a results LIST but wrong for picking "the" food a
+ * one-box lookup should resolve to — e.g. "apple" substring-matches "Apple
+ * Cider Vinegar" before "Apples" in display order, even though "apple" is a
+ * registered alias of "Apples" and not of the vinegar at all. Exact name/alias
+ * matches win first; only when none exists does this fall back to the first
+ * substring match, same as today's behaviour.
+ */
+export async function findBestFoodMatch(rawQuery: string): Promise<KnowledgeFood | null> {
+  const q = rawQuery.trim().toLowerCase();
+  if (!q) return null;
+  const foods = await listFoods();
+
+  const exactName = foods.find((f) => f.name.toLowerCase() === q);
+  if (exactName) return exactName;
+
+  const exactAlias = foods.find((f) => f.aliases.some((a) => a.toLowerCase() === q));
+  if (exactAlias) return exactAlias;
+
+  const nameStartsWith = foods.find((f) => f.name.toLowerCase().startsWith(q));
+  if (nameStartsWith) return nameStartsWith;
+
+  const aliasStartsWith = foods.find((f) => f.aliases.some((a) => a.toLowerCase().startsWith(q)));
+  if (aliasStartsWith) return aliasStartsWith;
+
+  const substring = foods.find(
+    (f) =>
+      f.name.toLowerCase().includes(q) ||
+      f.slug.toLowerCase().includes(q) ||
+      f.category.toLowerCase().includes(q) ||
+      (f.subcategory?.toLowerCase().includes(q) ?? false) ||
+      f.aliases.some((a) => a.toLowerCase().includes(q)),
+  );
+  return substring ?? null;
 }
 
 /** Distinct food categories with counts, in editorial display order. */
@@ -304,12 +742,28 @@ export interface FoodDetailView {
   };
   benefits: BenefitChip[];
   nutrients: NutrientChip[];
+  /** Foods this app knows, from a cited human-reviewed source, can be a trigger
+   *  or cause a negative effect for some people — the deliberate counterweight
+   *  to `benefits`. A direct food-level edge (see getFoodCautionsForDisplay),
+   *  not derived through the nutrient bridge. Empty is the honest default:
+   *  THA has not fabricated a downside where no reviewed source names one. */
+  cautions: CautionChip[];
+  /** PHASE5A — how people prepare this food, and (only where evidence earns it)
+   *  what that changes. Empty when the owner records no preparations: an honest
+   *  gap, never a default set. Additive — a surface that ignores it is unchanged
+   *  (Rule KC6: enrichment never gates what is already visible). */
+  preparations: PreparationView[];
 }
 
 export async function getFoodDetailView(slug: string): Promise<FoodDetailView | undefined> {
   const food = await getFoodBySlug(slug);
   if (!food || !food.isActive) return undefined;
-  const [benefits, nutrients] = await Promise.all([getFoodBenefitsForDisplay(slug), getNutrientsForFood(slug)]);
+  const [benefits, cautions, nutrients, preparations] = await Promise.all([
+    getFoodBenefitsForDisplay(slug),
+    getFoodCautionsForDisplay(slug),
+    getNutrientsForFood(slug),
+    getPreparationsForFood(slug),
+  ]);
   return {
     food: {
       slug: food.slug,
@@ -324,8 +778,182 @@ export async function getFoodDetailView(slug: string): Promise<FoodDetailView | 
       imageUrl: food.imageUrl,
     },
     benefits: benefits.map((b) => toBenefitChip(b.benefit)),
-    nutrients: nutrients.map((n) => ({ slug: n.nutrient.slug, name: n.nutrient.name, amount: n.amount })),
+    cautions: cautions.map((c) => toCautionChip(c.caution)),
+    // KNOW5E — the gram figure lives ONLY in `knowledge_food_nutrient_amounts`,
+    // a table dedicated to that one decision, gated by its own reviewedAt
+    // (n.numericAmount, already gated in getNutrientsForFood). Deliberately NOT
+    // falling back to the legacy `knowledge_food_nutrients.amount` column here:
+    // that column shares its row (and its reviewedAt) with the unrelated
+    // qualitative "notable source of" claim, so a non-null value there with a
+    // set reviewedAt proves nothing about whether any human ever reviewed it as
+    // a NUMBER — which is exactly the entanglement this table was built to
+    // avoid (Codex review, 2026-11-29: a fallback here would have reopened it).
+    nutrients: nutrients.map((n) => ({
+      slug: n.nutrient.slug,
+      name: n.nutrient.name,
+      amount: n.numericAmount,
+    })),
+    preparations,
   };
+}
+
+// ── Preparation Knowledge (PHASE5A — WS5A) ───────────────────────────────────
+//
+// The ONE MOUTH for preparation knowledge (Rule KC4). Every surface that shows
+// a preparation reads it from here. No surface re-derives a preparation from an
+// ingredient string, and no surface composes its own sentence about what a
+// preparation does — it renders the approved wording this service returns, or
+// it renders the honest state this service returns. Those are the only options.
+//
+// ── The three honest states, and why they are a discriminated union ──────────
+//
+// WS5A §4.3 names the single biggest trust risk in this whole domain: a user
+// who cannot tell "we know it doesn't matter" from "nobody knows yet". The two
+// are completely different facts and they must never collapse into one vague
+// line.
+//
+// They are therefore modelled as three distinct, non-overlapping states, and a
+// caller CANNOT render them identically by accident — it has to switch on
+// `state`, and TypeScript will not let it forget one:
+//
+//   "effect"      an evidence-backed, human-signed-off claim exists. Show the
+//                 approved wording. INFORMATIVE.
+//   "no-change"   an evidence-backed claim exists whose finding is that this
+//                 preparation does NOT meaningfully change the food. This is a
+//                 POSITIVE FINDING, not an absence. REASSURING.
+//   "unreviewed"  no signed-off claim exists. THA does not know. This is the
+//                 default and it is by far the most common — which is correct,
+//                 and which WS5A §4 insists must read as a confident editorial
+//                 position, not as a missing feature. HONEST.
+//
+// The distinction is load-bearing: "no-change" may only ever be produced by a
+// row that cleared the same Layer-2 evidence gate as a benefit chip. It can
+// never be produced by the absence of a row. That is the whole point.
+
+export type PreparationEffectState = "effect" | "no-change" | "unreviewed";
+
+export interface PreparationView {
+  slug: string;
+  name: string;
+  /** state | preservation | cooking | processing (WS5A §1.6). */
+  prepType: string;
+  /** The parent preparation, if this one has a family (e.g. roasted → cooked). */
+  family: string | null;
+  description: string | null;
+  /** Order the editor listed this form in. */
+  ranking: number;
+  /** Which of the three honest states this (food, preparation) pair is in. */
+  state: PreparationEffectState;
+  /** The exact, approved sentence to show. NON-NULL for "effect" and
+   *  "no-change"; ALWAYS null for "unreviewed" — because there is nothing
+   *  truthful to say, and inventing something to say is the failure. */
+  approvedWording: string | null;
+  /** The hedge shown alongside a weaker-than-established claim. */
+  uncertaintyNote: string | null;
+  /** The citations that earned this claim the right to be spoken. Empty for
+   *  "unreviewed" — an unreviewed preparation cites nothing because it claims
+   *  nothing. */
+  sourceRefs: KnowledgeSourceRef[];
+  /** Derived from the evidence, never authored. Absent when "unreviewed". */
+  confidence: EvidenceConfidence | null;
+}
+
+/** The whole catalogue. A reference vocabulary read (Principle 5). */
+export async function listPreparations(): Promise<KnowledgePreparation[]> {
+  return db
+    .select()
+    .from(knowledgePreparations)
+    .where(eq(knowledgePreparations.isActive, true))
+    .orderBy(asc(knowledgePreparations.displayOrder));
+}
+
+/**
+ * How this food is prepared, and what (if anything) the evidence says that
+ * changes.
+ *
+ * EXISTENCE is unconditional: every preparation the owner links to this food is
+ * returned, always. An effect never gates the preparation's visibility (Rule
+ * KC6) — a preparation with no reviewed effect is still shown, in the
+ * "unreviewed" state.
+ *
+ * EFFECT is gated by exactly the same running validator that gates every
+ * benefit chip: `isEvidenceBackedClaim` — ≥1 structurally valid Layer-1
+ * SourceRef AND a named human sign-off. An effect row that fails the gate is
+ * not softened, not hedged and not partially shown. It is absent, and the pair
+ * reports "unreviewed" — which is the truth, because an unsigned claim is not a
+ * weak claim, it is an unmade one.
+ */
+export async function getPreparationsForFood(foodSlug: string): Promise<PreparationView[]> {
+  const links = await db
+    .select({ link: knowledgeFoodPreparations, prep: knowledgePreparations })
+    .from(knowledgeFoodPreparations)
+    .innerJoin(knowledgePreparations, eq(knowledgeFoodPreparations.preparationSlug, knowledgePreparations.slug))
+    .where(and(
+      eq(knowledgeFoodPreparations.foodSlug, foodSlug),
+      eq(knowledgeFoodPreparations.isActive, true),
+      eq(knowledgePreparations.isActive, true),
+    ))
+    .orderBy(asc(knowledgeFoodPreparations.ranking));
+
+  if (links.length === 0) return [];
+
+  const effects = await db
+    .select()
+    .from(knowledgePreparationEffects)
+    .where(and(
+      eq(knowledgePreparationEffects.foodSlug, foodSlug),
+      eq(knowledgePreparationEffects.isActive, true),
+    ));
+
+  // The gate. An effect that has not cleared it does not exist as far as any
+  // surface is concerned — it is not carried in a field a careless caller could
+  // read anyway.
+  const backed = new Map<string, typeof effects[number]>();
+  for (const effect of effects) {
+    if (!isEvidenceBackedClaim(effect)) continue;
+    const existing = backed.get(effect.preparationSlug);
+    // Where a pair has several signed-off effects, the best-evidenced one speaks.
+    if (!existing || strongerConfidence(deriveClaimConfidence(effect), deriveClaimConfidence(existing)) === deriveClaimConfidence(effect)) {
+      backed.set(effect.preparationSlug, effect);
+    }
+  }
+
+  return links.map(({ link, prep }): PreparationView => {
+    const base = {
+      slug: prep.slug,
+      name: prep.name,
+      prepType: prep.prepType,
+      family: prep.family,
+      description: prep.description,
+      ranking: link.ranking,
+    };
+
+    const effect = backed.get(prep.slug);
+    if (!effect) {
+      // The honest default, and the common case. THA has no reviewed note on
+      // this preparation of this food. It says so, and says nothing more.
+      return {
+        ...base,
+        state: "unreviewed",
+        approvedWording: null,
+        uncertaintyNote: null,
+        sourceRefs: [],
+        confidence: null,
+      };
+    }
+
+    return {
+      ...base,
+      // "no-change" is earned by an evidenced FINDING of no meaningful change —
+      // never by the absence of a finding. Both branches below are reached only
+      // from a row that already cleared the evidence gate above.
+      state: effect.direction === "no-meaningful-change" ? "no-change" : "effect",
+      approvedWording: effect.approvedWording,
+      uncertaintyNote: effect.uncertaintyNote,
+      sourceRefs: effect.sourceRefs,
+      confidence: deriveClaimConfidence(effect),
+    };
+  });
 }
 
 /** Nutrient detail: the nutrient, the foods that contribute it, the benefits it supports. */

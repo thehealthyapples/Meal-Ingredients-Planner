@@ -1,0 +1,320 @@
+/**
+ * The Living Larder — production room styles
+ * (LIVING_LARDER_PRODUCTION_IMPLEMENTATION, 2026-07-24).
+ *
+ * A front-on realistic elevation composed from the governed production PNG
+ * assets. One physical scale for everything: --lvcm (px per depicted cm), so
+ * relative scale is structurally constant at every breakpoint. The furniture
+ * is constant; the household's data decides what stands on it.
+ *
+ * Interaction chrome (menus, dock, status chips, add row) reuses the shared
+ * `.lardr-*` vocabulary in index.css — one owner for those styles. This file
+ * owns only the physical composition (`.lv-*`).
+ *
+ * Motion: restrained and household-caused only (GEA14). The single hover lift
+ * and the door-open reveal are disabled under prefers-reduced-motion; state is
+ * always legible without motion (the confirmation is the state change).
+ */
+
+.lv-room {
+  /* px per depicted cm — the ONE scale of the elevation. */
+  --lvcm: clamp(2.1px, 0.26vw + 1.35px, 4px);
+}
+
+/* The room's own morning light on plaster — presentation only, no claim.
+   Direction matches the North Star (v3 "atmosphere pantry"): the warm daylight
+   enters from the window/orchard on the RIGHT, so the pool sits upper-right and
+   the left of the room falls into warmer shadow. (Fidelity fix: it previously
+   pooled upper-left, against the canonical light source.) */
+.lv-light {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background:
+    radial-gradient(120% 72% at 85% 2%, rgba(255, 244, 214, 0.55), transparent 56%),
+    linear-gradient(180deg, rgba(255, 250, 238, 0.25), transparent 40%);
+}
+.dark .lv-light { opacity: 0.25; }
+
+.lv-inner { position: relative; }
+
+/* ── The elevation ──────────────────────────────────────────────────────────── */
+.lv-elevation {
+  display: flex;
+  flex-direction: column;
+  gap: calc(var(--lvcm) * 12);
+  padding: calc(var(--lvcm) * 6) 0 calc(var(--lvcm) * 4);
+}
+
+/* The wall band: cupboard bay · shelf stack · spice rack bay. */
+.lv-wall-band {
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  gap: calc(var(--lvcm) * 12);
+  border-radius: 12px;
+}
+.lv-wall-band.is-over,
+.lv-tablegroup.is-over,
+.lv-store.is-over { outline: 2px dashed #7c8a41; outline-offset: 6px; border-radius: 12px; }
+
+.lv-cupboard-bay { flex: none; }
+.lv-rack-bay { flex: none; padding-top: calc(var(--lvcm) * 10); }
+
+.lv-shelf-stack {
+  display: flex;
+  flex-direction: column;
+  /* Board-to-board spacing leaves headroom for the 26cm jars standing on each. */
+  gap: calc(var(--lvcm) * 30);
+  padding-top: calc(var(--lvcm) * 28);
+  flex: none;
+}
+
+/* The floor bands: furniture standing on one ground line. */
+.lv-floor-band {
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  gap: calc(var(--lvcm) * 14);
+  border-bottom: 3px solid rgba(107, 82, 49, 0.28);
+  padding-bottom: 2px;
+}
+.lv-floor-band.is-second { border-bottom-color: rgba(107, 82, 49, 0.18); }
+
+/* Visual order on the floor (DOM order stays semantic: fruit, fridge, freezer). */
+.lv-order-1 { order: 1; }
+.lv-order-2 { order: 2; }
+.lv-order-3 { order: 3; }
+
+/* ── Physical objects ───────────────────────────────────────────────────────── */
+
+/* An asset drawn as its measured CONTENT box; artwork overflows for shadows. */
+.lv-asset { position: relative; display: block; flex: none; }
+.lv-asset > img {
+  position: absolute;
+  max-width: none;
+  pointer-events: none;
+  user-select: none;
+}
+
+/* A shelf group: the board, with its jars seated on the measured board line. */
+.lv-shelfgroup { position: relative; }
+.lv-shelf-seated {
+  position: absolute;
+  left: 4%;
+  right: 4%;
+  top: 0;
+  transform: translateY(-100%);
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  gap: calc(var(--lvcm) * 4);
+  z-index: 2;
+}
+
+/* The spice rack: small jars seated on the lower rail line, in front of the
+   rack's solid back panel (the artwork is one plate — a jar behind it would
+   vanish, so the jar stands proud of the rail instead). */
+.lv-rackgroup { position: relative; }
+.lv-rack-seated {
+  position: absolute;
+  left: 10%;
+  right: 10%;
+  top: 78%;
+  transform: translateY(-100%);
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  gap: calc(var(--lvcm) * 3);
+  z-index: 2;
+}
+
+/* The preparation table: fruit stands on the measured table top. */
+.lv-tablegroup { position: relative; }
+.lv-table-seated {
+  position: absolute;
+  left: 8%;
+  right: 8%;
+  top: 0;
+  transform: translateY(-100%);
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: flex-end;
+  justify-content: center;
+  /* Wide enough that each piece's hanging caption never collides with its neighbour's. */
+  gap: calc(var(--lvcm) * 11);
+  z-index: 2;
+}
+.lv-table-empty { position: static; transform: none; }
+
+/* An interactive staple object (jar, produce, or honest chalk tag). */
+.lv-object {
+  position: relative;
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  background: none;
+  border: none;
+  padding: 0;
+  cursor: grab;
+  touch-action: none;
+  transition: transform 0.15s ease, filter 0.15s ease;
+}
+.lv-object:hover { transform: translateY(-3px); filter: drop-shadow(0 6px 6px rgba(58, 44, 28, 0.18)); }
+.lv-object:focus-visible { outline: 2px solid #7c8a41; outline-offset: 3px; border-radius: 6px; }
+.lv-object:active { cursor: grabbing; }
+.lv-object.is-dragging { opacity: 0.35; }
+@media (prefers-reduced-motion: reduce) {
+  .lv-object { transition: none; }
+  .lv-object:hover { transform: none; }
+}
+
+/* The jar's runtime chalk label (shared spec label law — never baked wording). */
+.lv-jar-label {
+  position: absolute;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  color: #fff;
+  font-family: "Nunito Sans", sans-serif;
+  font-weight: 500;
+  line-height: 1.12;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+/* Low flag placement on physical objects. */
+.lv-object .lardr-product-flag {
+  position: absolute;
+  top: calc(var(--lvcm) * -3);
+  right: calc(var(--lvcm) * -2);
+  z-index: 3;
+}
+
+/* A quiet caption beneath produce (its name in the household's words). It
+   hangs BELOW the seat line so the object's feet stay on the surface. */
+.lv-caption {
+  position: absolute;
+  top: 100%;
+  left: 50%;
+  transform: translateX(-50%);
+  margin-top: 2px;
+  font-size: max(10px, calc(var(--lvcm) * 2.4));
+  font-weight: 600;
+  color: rgba(58, 44, 28, 0.78);
+  width: max-content;
+  max-width: calc(var(--lvcm) * 34);
+  text-align: center;
+  line-height: 1.15;
+}
+.dark .lv-caption { color: hsl(38 22% 78%); }
+.lv-furniture-caption {
+  display: block;
+  margin: 4px auto 0;
+  font-size: 0.78rem;
+  color: rgba(58, 44, 28, 0.6);
+  text-align: center;
+}
+.dark .lv-furniture-caption { color: hsl(38 16% 62%); }
+
+/* The HONEST GAP: a wooden chalk tag carrying the household's own words.
+   Deliberately NOT a drawn jar or food (Principle 6 — honest gaps). */
+.lv-tag {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 26px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  background: linear-gradient(180deg, #47392a, #382c1f);
+  border: 1px solid rgba(138, 97, 50, 0.75);
+  box-shadow: 0 1px 3px rgba(58, 44, 28, 0.25);
+  color: #efe6d4;
+  font-family: "Nunito Sans", sans-serif;
+  font-weight: 500;
+  font-size: max(10px, calc(var(--lvcm) * 2.1));
+  line-height: 1.15;
+  max-width: calc(var(--lvcm) * 30);
+  text-align: center;
+}
+
+/* ── Furniture with doors (cupboards, drawer units, the pet worktable) ───────── */
+.lv-store { position: relative; display: flex; flex-direction: column; align-items: center; }
+.lv-store-door {
+  position: relative;
+  background: none;
+  border: none;
+  padding: 0;
+  cursor: pointer;
+  display: block;
+}
+.lv-store-door:focus-visible { outline: 2px solid #7c8a41; outline-offset: 4px; border-radius: 8px; }
+
+/* The furniture's quiet name plate — recognition, not a form header. */
+.lv-store-plate {
+  position: absolute;
+  left: 50%;
+  bottom: calc(var(--lvcm) * -1);
+  transform: translate(-50%, 100%);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+  color: rgba(58, 44, 28, 0.78);
+  font-size: 0.78rem;
+}
+.lv-store-plate b { font-weight: 700; }
+.lv-store-plate small { color: rgba(58, 44, 28, 0.55); }
+.dark .lv-store-plate { color: hsl(38 22% 78%); }
+.dark .lv-store-plate small { color: hsl(38 16% 60%); }
+
+/* The opened interior: the REAL contents, on warm timber. */
+.lv-inside {
+  margin-top: calc(var(--lvcm) * 7);
+  width: min(92vw, calc(var(--lvcm) * 120));
+  border-radius: 10px;
+  border: 1px solid rgba(58, 44, 28, 0.18);
+  background: linear-gradient(180deg, #efe3cc, #e7d8ba);
+  box-shadow: inset 0 2px 10px rgba(58, 44, 28, 0.18);
+  padding: 10px;
+  z-index: 4;
+}
+.dark .lv-inside { background: linear-gradient(180deg, hsl(34 16% 18%), hsl(32 14% 14%)); border-color: hsl(38 18% 40% / 0.3); }
+.lv-inside-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  justify-content: center;
+  gap: calc(var(--lvcm) * 3);
+}
+
+/* Drag overlay ghost sizing. */
+.lv-drag-overlay .lv-asset { pointer-events: none; }
+
+/* ── Mobile: the same room, one physical section at a time ──────────────────── */
+@media (max-width: 860px) {
+  .lv-room { --lvcm: clamp(2px, calc((100vw - 48px) / 170), 3.2px); }
+
+  .lv-elevation { gap: calc(var(--lvcm) * 16); }
+
+  .lv-wall-band {
+    flex-direction: column;
+    align-items: center;
+    gap: calc(var(--lvcm) * 16);
+  }
+  .lv-rack-bay { padding-top: 0; }
+
+  .lv-floor-band {
+    flex-direction: column;
+    align-items: center;
+    gap: calc(var(--lvcm) * 16);
+    border-bottom: none;
+  }
+  /* Semantic order IS the visual order on mobile. */
+  .lv-order-1 { order: 0; }
+  .lv-order-2 { order: 0; }
+  .lv-order-3 { order: 0; }
+
+  .lv-store-plate { position: static; transform: none; margin-top: 4px; white-space: normal; justify-content: center; }
+}

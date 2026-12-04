@@ -2,8 +2,10 @@ import { useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Link } from "wouter";
 import { Leaf, Check, ChevronRight, Compass } from "lucide-react";
-import { isPlantIngredient, getPlantCategory } from "@shared/canonical/plant-classifier";
+import { isPlantIngredient, getPlantCategory, plantDiversityGroup } from "@shared/canonical/plant-classifier";
 import type { PlantCategory } from "@shared/canonical/plant-classifier";
+import { parseIngredient } from "@shared/parse-ingredient";
+import { singularizeIngredientKey } from "@shared/normalize";
 import { normaliseForReuse } from "@/lib/ingredient-reuse";
 import { getCategoryEmoji } from "@/lib/ingredient-imagery";
 import { HEALTH_DISCLAIMER } from "@/lib/health-benefits-model";
@@ -12,7 +14,16 @@ import {
   type CanonicalVarietyDisplay,
 } from "@shared/canonical/variety";
 import { FoodReport } from "@/components/FoodReport";
+import { FoodQuickLook } from "@/components/intelligence";
+import { Card } from "@/components/ui/card";
 
+// MAT1 — imported, not redeclared. This file held its own `= 30`; so did two other
+// client surfaces and the shared core, so the platform's single most user-visible
+// number was declared four times. One owner, one source of truth.
+// PRESENCE1: this room no longer imports WEEKLY_PLANT_TARGET. It has nothing to
+// compare a household against. The constant remains the single owner of the
+// target for the consumers that legitimately reason about it; the Nutrition
+// room is simply no longer one of them.
 // ─── Types ────────────────────────────────────────────────────────────────────
 
 export interface WeekMealEntry {
@@ -23,7 +34,7 @@ export interface WeekMealEntry {
 
 type ReportSection = "plant-based" | "meat" | "dairy" | "eggs" | "other";
 
-interface IngredientRow {
+export interface IngredientRow {
   displayKey: string;
   canonicalKey: string;
   displayName: string;
@@ -56,7 +67,6 @@ export interface PlantDiversityReportProps {
 
 // ─── Constants ────────────────────────────────────────────────────────────────
 
-const WEEKLY_PLANT_TARGET = 30;
 
 const CATEGORY_ORDER: PlantCategory[] = [
   "Vegetables",
@@ -70,17 +80,13 @@ const CATEGORY_ORDER: PlantCategory[] = [
   "Fermented Foods",
 ];
 
-const CATEGORY_SUGGESTIONS: Record<PlantCategory, string[]> = {
-  Vegetables:        ["Spinach", "Kale"],
-  Fruits:            ["Avocado", "Blueberries"],
-  Legumes:           ["Chickpeas", "Lentils"],
-  "Whole Grains":    ["Oats", "Brown Rice"],
-  Seeds:             ["Pumpkin Seeds", "Chia Seeds"],
-  Nuts:              ["Walnuts", "Almonds"],
-  "Herbs & Spices":  ["Basil", "Coriander"],
-  "Olive Oil":       ["Extra Virgin Olive Oil"],
-  "Fermented Foods": ["Sauerkraut", "Kimchi"],
-};
+// PRESENCE1: CATEGORY_SUGGESTIONS and the BroadenYourWeek panel it fed are
+// retired here. The panel took the categories a household had NOT eaten and
+// advised them, in the room's own voice, what to add — authored advice, written
+// before this household existed, that could never detect it had become wrong
+// (GEA8, GEA9). Suggesting is the Companion's, which composes from the same
+// facts at the moment it speaks. Retired in the same change under GEA18 rather
+// than left unadopted beside its replacement.
 
 const DAY_ORDER = [
   "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday",
@@ -135,8 +141,29 @@ function matchesKeywords(text: string, keywords: readonly string[]): boolean {
   return keywords.some((w) => containsKeyword(text, w));
 }
 
+/**
+ * NUT_VERIFY1 — a raw recipe line reduced to the canonical ingredient slug.
+ *
+ * This is the EXACT chain the server already uses (`server/routes.ts` — the
+ * 30-plants counter converged by PUB1): parse off quantity/unit/prep notes,
+ * then singularise. It introduces no rule and owns no classification; it only
+ * hands `shared/canonical/*` the key shape those owners can actually resolve.
+ *
+ * It exists because `resolveCanonicalFood` is EXACT-KEY, never substring
+ * (`shared/canonical/resolver.ts:10-11`). Passing it a whole recipe line —
+ * "400g tin chickpeas, drained" — cannot match, and returns UNRESOLVED, which
+ * every caller downstream reads as "not a plant". Bare "chickpeas" resolves.
+ */
+function canonicalIngredientSlug(raw: string): string {
+  return singularizeIngredientKey(parseIngredient(raw).normalizedName);
+}
+
 function getSectionForIngredient(raw: string): ReportSection {
-  if (isPlantIngredient(raw)) return "plant-based";
+  // NUT_VERIFY1 — was `isPlantIngredient(raw)`, on the unparsed line. Every
+  // quantity-prefixed plant fell through to "other", which is why the Plant
+  // Based section contained only "Black Pepper" — the one ingredient
+  // conventionally written with no quantity.
+  if (isPlantIngredient(canonicalIngredientSlug(raw))) return "plant-based";
   const lower = raw.toLowerCase();
   if (matchesKeywords(lower, MEAT_KEYWORDS)) return "meat";
   if (matchesKeywords(lower, DAIRY_KEYWORDS)) return "dairy";
@@ -250,17 +277,37 @@ function computeAllRows(
   totalIngredients: number;
   categoriesFound: Set<PlantCategory>;
 } {
-  // Pass 1 — plant count (UNCHANGED, source of truth).
-  // Uses normaliseForReuse(raw) directly, same as before WS3A.
-  const plantCountKeys = new Set<string>();
+  // Pass 1 — plant count.
+  //
+  // NUT_VERIFY1 fixed TWO defects here, both of which LAUNCH1 § "Plant
+  // diversity" had already named and which pushed the number in OPPOSITE
+  // directions, so the figure on screen had no bounded error:
+  //
+  //   1. UNDER-COUNT — the predicate ran on the RAW recipe line. The canonical
+  //      resolver is exact-key (`resolver.ts:10-11`), so "400g tin chickpeas,
+  //      drained" never resolved and read as "not a plant". Measured against 14
+  //      real founding-cookbook recipes (147 ingredient lines): 1 plant counted.
+  //
+  //   2. OVER-COUNT — it deduped on the INGREDIENT key. The Source of Truth
+  //      Register, Domain 4, is explicit: "One diversity group = one plant …
+  //      A counter that dedupes on the ingredient slug over-counts and is a
+  //      defect (CPI1 S1-2)." Kale and cavolo nero are one plant; every tomato
+  //      variety is one plant.
+  //
+  // Both are fixed by adopting the chain the server counter already used —
+  // parse → singularise → `plantDiversityGroup()` → dedupe on the GROUP. This
+  // file now owns no counting rule of its own; `plantDiversityGroup()` remains
+  // the sole owner of "does this count as a plant, and which one". Same 14
+  // recipes after the fix: 31 plants.
+  const plantGroups = new Set<string>();
   for (const meal of weekMeals) {
     for (const raw of meal.ingredients) {
-      if (!raw.trim() || !isPlantIngredient(raw)) continue;
-      const key = normaliseForReuse(raw);
-      if (key) plantCountKeys.add(key);
+      if (!raw.trim()) continue;
+      const group = plantDiversityGroup(canonicalIngredientSlug(raw));
+      if (group) plantGroups.add(group);
     }
   }
-  const plantCount = plantCountKeys.size;
+  const plantCount = plantGroups.size;
 
   // Pass 2 — display rows, grouped by getDisplayKey (measurement-stripped).
   type RowAcc = {
@@ -286,9 +333,23 @@ function computeAllRows(
       const section = getSectionForIngredient(raw);
 
       if (!rowMap.has(displayKey)) {
+        // UX_REFINE1 (R2) — the CATEGORY now comes from the canonical chain, the
+        // same one the count and the section already use.
+        //
+        // It was fed `displayKey`, which comes from `getDisplayKey` — a private
+        // normalisation that strips a different set of words and produces keys
+        // like "cucumber or finely". Those do not resolve, so the category fell
+        // through to the `?? "Vegetables"` default: chickpeas and lentils were
+        // counted as plants while **Legumes** stayed unticked, and anything the
+        // seed did not classify was silently filed as a vegetable.
+        //
+        // The `?? "Vegetables"` fallback is removed with it. A category THA does
+        // not know is now absent rather than guessed — `plantCategory` is
+        // already `PlantCategory | null` and every consumer handles null, so an
+        // unknown category simply is not claimed (Core Principle 6).
         const plantCategory =
           section === "plant-based"
-            ? (getPlantCategory(displayKey) ?? "Vegetables")
+            ? getPlantCategory(canonicalIngredientSlug(raw))
             : null;
         const knowledge = knowledgeMap[displayKey];
         rowMap.set(displayKey, {
@@ -436,97 +497,35 @@ function sortRows(rows: IngredientRow[], sortKey: SortKey): IngredientRow[] {
 
 // ─── Sub-components ───────────────────────────────────────────────────────────
 
+// PRESENCE1: this was a nine-row coverage checklist — ticks against what the
+// household ate and empty circles against what they did not. The empty circles
+// were the deficit: they named, every week, exactly what a family had failed to
+// put on the table, and a checklist with unticked rows is a score with the
+// number removed. GEA13's test settles it — three unticked circles labelled
+// Seeds, Nuts and Fermented Foods do not measure food, they grade a week.
+//
+// What the household is shown now is what their week actually contained. The
+// absent categories are still known to the platform and still reach the
+// household — through the Companion, which may notice and suggest, because it
+// is the one voice permitted to (GEA8).
 function CategoryGrid({ categoriesFound }: { categoriesFound: Set<PlantCategory> }) {
+  const present = CATEGORY_ORDER.filter((cat) => categoriesFound.has(cat));
+  if (present.length === 0) return null;
+
   return (
     <div className="px-5 py-4 border-b border-border/50">
       <p className="text-[11px] font-medium text-muted-foreground/60 uppercase tracking-wide mb-3">
-        Categories Covered
+        In Your Week
       </p>
       <div className="grid grid-cols-2 sm:grid-cols-3 gap-x-4 gap-y-2">
-        {CATEGORY_ORDER.map((cat) => {
-          const covered = categoriesFound.has(cat);
-          return (
-            <div
-              key={cat}
-              className={`flex items-center gap-2 text-xs ${
-                covered ? "text-foreground/80" : "text-muted-foreground/35"
-              }`}
-            >
-              {covered ? (
-                <span className="flex h-4 w-4 items-center justify-center rounded-full bg-emerald-500/15 flex-shrink-0">
-                  <Check className="h-2.5 w-2.5 text-emerald-600 dark:text-emerald-400" />
-                </span>
-              ) : (
-                <span className="h-4 w-4 rounded-full border border-muted-foreground/20 flex-shrink-0" />
-              )}
-              {cat}
-            </div>
-          );
-        })}
-      </div>
-    </div>
-  );
-}
-
-function BroadenYourWeek({
-  categoriesFound,
-  knowledgeMap,
-}: {
-  categoriesFound: Set<PlantCategory>;
-  knowledgeMap: Record<string, IngredientKnowledge>;
-}) {
-  const missingCategories = CATEGORY_ORDER.filter((cat) => !categoriesFound.has(cat));
-  if (missingCategories.length === 0) return null;
-
-  return (
-    <div className="rounded-2xl border border-border/50 bg-background overflow-hidden">
-      <div className="px-5 py-4 border-b border-border/50">
-        <div className="flex items-center gap-2">
-          <span className="text-base" aria-hidden="true">🌿</span>
-          <h3 className="text-sm font-semibold">Ideas to Broaden Your Week</h3>
-        </div>
-        <p className="text-xs text-muted-foreground/55 mt-0.5">
-          Small additions that bring new plant categories into your week.
-        </p>
-      </div>
-      <div className="px-5 py-4 space-y-4">
-        {missingCategories.map((cat) => {
-          const suggestions = CATEGORY_SUGGESTIONS[cat];
-          return (
-            <div key={cat}>
-              <div className="flex items-center justify-between mb-2">
-                <p className="text-[11px] font-medium text-muted-foreground/50 uppercase tracking-wide">
-                  {cat}
-                </p>
-                <Link
-                  href="/pantry?mode=explore"
-                  className="text-[10px] font-medium text-emerald-700/70 dark:text-emerald-400/70 hover:underline"
-                  data-testid={`link-explore-category-${cat}`}
-                >
-                  Explore in Pantry →
-                </Link>
-              </div>
-              <div className="flex flex-wrap gap-2">
-                {suggestions.map((name) => {
-                  const knowledge = knowledgeMap[normaliseForReuse(name)];
-                  return (
-                    <div
-                      key={name}
-                      className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-muted/30 border border-border/40"
-                    >
-                      <span className="text-xs font-medium text-foreground/80">{name}</span>
-                      {knowledge && knowledge.nutrients.length > 0 && (
-                        <span className="text-[11px] text-emerald-700/60 dark:text-emerald-400/60 font-medium">
-                          {knowledge.nutrients.slice(0, 2).join(" · ")}
-                        </span>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
-          );
-        })}
+        {present.map((cat) => (
+          <div key={cat} className="flex items-center gap-2 text-xs text-foreground/80">
+            <span className="flex h-4 w-4 items-center justify-center rounded-full bg-emerald-500/15 flex-shrink-0">
+              <Check className="h-2.5 w-2.5 text-emerald-600 dark:text-emerald-400" />
+            </span>
+            {cat}
+          </div>
+        ))}
       </div>
     </div>
   );
@@ -633,7 +632,6 @@ function ReportRow({
 }) {
   const hasBenefitSummary = !!row.benefitSummary;
   const hasNutrients = row.keyNutrients.length > 0;
-  const mealCount = row.mealNames.length;
 
   return (
     <>
@@ -663,31 +661,24 @@ function ReportRow({
               {getCategoryEmoji(row.plantCategory ?? undefined)}
             </span>
             <div className="min-w-0">
+              {/* PX1-W2: the mobile stacked summary is retired — it compensated
+                  for the hidden Category/Meals columns, which now always render. */}
               <span className="block text-sm font-medium text-foreground/90 truncate">
                 {row.displayName}
-              </span>
-              {/* Mobile stacked summary */}
-              <span className="md:hidden block text-[11px] text-muted-foreground/55 mt-0.5 truncate">
-                {row.reportCategory}
-                {mealCount > 0 && (
-                  <span className="ml-2 text-muted-foreground/40">
-                    · {mealCount === 1 ? "1 meal" : `${mealCount} meals`}
-                  </span>
-                )}
               </span>
             </div>
           </div>
         </td>
 
-        {/* Category — desktop */}
-        <td className="hidden md:table-cell px-3 py-2.5 align-middle">
+        {/* Category */}
+        <td className="px-3 py-2.5 align-middle">
           <span className="text-[11px] text-foreground/65 whitespace-nowrap">
             {row.reportCategory}
           </span>
         </td>
 
-        {/* Supports / Benefits — desktop */}
-        <td className="hidden md:table-cell px-3 py-2.5 align-middle">
+        {/* Supports / Benefits */}
+        <td className="px-3 py-2.5 align-middle">
           {hasBenefitSummary ? (
             <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] bg-muted/50 text-foreground/70 border border-border/40 truncate max-w-[160px]">
               {row.benefitSummary}
@@ -697,8 +688,8 @@ function ReportRow({
           )}
         </td>
 
-        {/* Key Nutrients — desktop */}
-        <td className="hidden md:table-cell px-3 py-2.5 align-middle">
+        {/* Key Nutrients */}
+        <td className="px-3 py-2.5 align-middle">
           {hasNutrients ? (
             <span className="text-[11px] text-emerald-700/60 dark:text-emerald-400/60 font-medium whitespace-nowrap">
               {row.keyNutrients.slice(0, 2).join(" · ")}
@@ -708,13 +699,13 @@ function ReportRow({
           )}
         </td>
 
-        {/* Days — desktop */}
-        <td className="hidden md:table-cell px-3 py-2.5 align-middle">
+        {/* Days */}
+        <td className="px-3 py-2.5 align-middle">
           <DaysCell row={row} />
         </td>
 
-        {/* Meals — desktop */}
-        <td className="hidden md:table-cell px-4 py-2.5 align-middle text-right">
+        {/* Meals */}
+        <td className="px-4 py-2.5 align-middle text-right">
           <div className="flex items-center justify-end gap-1">
             <MealsCell row={row} />
             <ChevronRight
@@ -759,6 +750,14 @@ function ReportRow({
                 </div>
               )}
 
+              {/* NUTUI-EXPAND1 — benefits + the connected-food web (Domain 1, Food
+                  Intelligence), complementing FoodReport's key-nutrients/variety
+                  content above (Domain 23) rather than repeating it. Previously
+                  this row had no way to reach this content at all — the only
+                  path anywhere in Nutrition was the Nutrients tab's full-page
+                  navigation (fnd-food-detail-disjointed). */}
+              <FoodQuickLook slug={variety?.canonicalSlug ?? row.canonicalKey} />
+
               {/* Day → Meal mapping (all rows) */}
               <ExpandedDayMealList row={row} />
             </div>
@@ -783,41 +782,48 @@ function ReportTable({
   if (rows.length === 0) return null;
 
   return (
-    <table className="w-full text-left border-collapse">
-      <thead>
-        <tr className="bg-muted/20 border-b border-border/50">
-          <th className="px-4 py-2 text-[10px] font-medium text-muted-foreground/50 uppercase tracking-wide">
-            Ingredient
-          </th>
-          <th className="hidden md:table-cell px-3 py-2 text-[10px] font-medium text-muted-foreground/50 uppercase tracking-wide">
-            Category
-          </th>
-          <th className="hidden md:table-cell px-3 py-2 text-[10px] font-medium text-muted-foreground/50 uppercase tracking-wide whitespace-nowrap">
-            Supports
-          </th>
-          <th className="hidden md:table-cell px-3 py-2 text-[10px] font-medium text-muted-foreground/50 uppercase tracking-wide whitespace-nowrap">
-            Key Nutrients
-          </th>
-          <th className="hidden md:table-cell px-3 py-2 text-[10px] font-medium text-muted-foreground/50 uppercase tracking-wide">
-            Days
-          </th>
-          <th className="hidden md:table-cell px-4 py-2 text-[10px] font-medium text-muted-foreground/50 uppercase tracking-wide text-right">
-            Meals
-          </th>
-        </tr>
-      </thead>
-      <tbody>
-        {rows.map((row) => (
-          <ReportRow
-            key={row.displayKey}
-            row={row}
-            variety={varietyByRowKey.get(row.displayKey)}
-            expanded={expandedKeys.has(row.displayKey)}
-            onToggle={() => onToggle(row.displayKey)}
-          />
-        ))}
-      </tbody>
-    </table>
+    // PX1-W2 (fnd-px-plant-columns-unreachable): five of six columns were
+    // `hidden md:table-cell` inside an overflow-hidden card — display:none with
+    // no scroller to recover them, so on a phone the entire "why this plant
+    // matters" payload was invisible. The columns now always render and the
+    // table scrolls horizontally where it does not fit.
+    <div className="overflow-x-auto">
+      <table className="w-full min-w-[640px] text-left border-collapse">
+        <thead>
+          <tr className="bg-muted/20 border-b border-border/50">
+            <th className="px-4 py-2 text-[10px] font-medium text-muted-foreground/50 uppercase tracking-wide">
+              Ingredient
+            </th>
+            <th className="px-3 py-2 text-[10px] font-medium text-muted-foreground/50 uppercase tracking-wide">
+              Category
+            </th>
+            <th className="px-3 py-2 text-[10px] font-medium text-muted-foreground/50 uppercase tracking-wide whitespace-nowrap">
+              Supports
+            </th>
+            <th className="px-3 py-2 text-[10px] font-medium text-muted-foreground/50 uppercase tracking-wide whitespace-nowrap">
+              Key Nutrients
+            </th>
+            <th className="px-3 py-2 text-[10px] font-medium text-muted-foreground/50 uppercase tracking-wide">
+              Days
+            </th>
+            <th className="px-4 py-2 text-[10px] font-medium text-muted-foreground/50 uppercase tracking-wide text-right">
+              Meals
+            </th>
+          </tr>
+        </thead>
+        <tbody>
+          {rows.map((row) => (
+            <ReportRow
+              key={row.displayKey}
+              row={row}
+              variety={varietyByRowKey.get(row.displayKey)}
+              expanded={expandedKeys.has(row.displayKey)}
+              onToggle={() => onToggle(row.displayKey)}
+            />
+          ))}
+        </tbody>
+      </table>
+    </div>
   );
 }
 
@@ -841,7 +847,7 @@ function SectionBlock({
   if (sortedRows.length === 0 && !children) return null;
 
   return (
-    <div className="rounded-2xl border border-border/50 bg-background overflow-hidden">
+    <Card className="overflow-hidden">
       <div className="px-5 py-4 border-b border-border/50">
         <div className="flex items-center gap-2">
           <span className="text-lg" aria-hidden="true">
@@ -868,10 +874,10 @@ function SectionBlock({
         />
       ) : (
         <div className="px-5 py-8 text-center text-sm text-muted-foreground/45">
-          No {getSectionLabel(section).toLowerCase()} ingredients this week.
+          No {getSectionLabel(section).toLowerCase()} ingredients on the table this week yet.
         </div>
       )}
-    </div>
+    </Card>
   );
 }
 
@@ -884,59 +890,44 @@ function ThirtyPlantsTracker({
   plantCount: number;
   categoriesFound: Set<PlantCategory>;
 }) {
-  const pct = Math.min((plantCount / WEEKLY_PLANT_TARGET) * 100, 100);
-  const isComplete = plantCount >= WEEKLY_PLANT_TARGET;
-  const isOnTrack = plantCount >= Math.round(WEEKLY_PLANT_TARGET * 0.6);
-
-  const barColor = isComplete
-    ? "bg-emerald-500"
-    : isOnTrack
-      ? "bg-teal-500"
-      : "bg-amber-400";
-
-  const statusMessage = isComplete
-    ? "You've hit 30 plants this week — brilliant variety."
-    : isOnTrack
-      ? `${WEEKLY_PLANT_TARGET - plantCount} more plants to reach 30 this week.`
-      : `${WEEKLY_PLANT_TARGET - plantCount} plants still to go. Every meal is a chance to add more.`;
-
+  // PRESENCE1: this was a target (30) the household never set, a progress bar
+  // toward it, a colour ramp grading how close they were, and a sentence that
+  // either praised them or told them what they were short of. All four are
+  // forbidden by GEA13, and the sentence additionally spoke in a voice no room
+  // owns (GEA8). What remains is the count itself, which is the only part the
+  // household actually asked for.
   return (
     <>
-      {/* 30 Plants progress */}
+      {/* Plants in this week — a count, not a score */}
       <div className="px-5 pt-4 pb-3 border-b border-border/50">
         <div className="flex items-center gap-2 mb-2">
           <Leaf className="h-3.5 w-3.5 text-emerald-600/70 dark:text-emerald-400/70 flex-shrink-0" />
           <p className="text-[11px] font-medium text-muted-foreground/60 uppercase tracking-wide">
-            30 Plants This Week
+            Different Plants This Week
           </p>
         </div>
-        <div className="flex items-baseline gap-1.5 mb-2">
+        <div className="flex items-baseline gap-1.5">
           <span
-            className={`text-3xl font-bold tabular-nums ${
-              isComplete ? "text-emerald-600 dark:text-emerald-400" : "text-foreground"
-            }`}
+            className="text-3xl font-bold tabular-nums text-foreground"
             data-testid="text-plant-count"
           >
             {plantCount}
           </span>
-          <span className="text-lg text-muted-foreground/60 font-medium">
-            / {WEEKLY_PLANT_TARGET}
+          <span className="text-sm text-muted-foreground/50 ml-1">
+            plant{plantCount === 1 ? "" : "s"}
           </span>
-          <span className="text-sm text-muted-foreground/50 ml-1">plants</span>
         </div>
-        <div className="h-2 w-full bg-muted/40 rounded-full overflow-hidden mb-2">
-          <div
-            className={`h-full rounded-full transition-all duration-500 ${barColor}`}
-            style={{ width: `${pct}%` }}
-            role="progressbar"
-            aria-valuenow={plantCount}
-            aria-valuemax={WEEKLY_PLANT_TARGET}
-          />
-        </div>
-        <p className="text-xs text-muted-foreground/60 leading-relaxed">{statusMessage}</p>
+        {/* Trust & Clarity (LHXP3): the count is an approximation resolved from
+            ingredient names, not a measured value — so the provenance travels
+            with the prominent number, not only in the page-foot disclaimer.
+            Distinguishes estimated from known at the point of display (GEA17;
+            Core Principle 6 — no number shown without its source). */}
+        <p className="text-[11px] text-muted-foreground/45 mt-1.5">
+          Approximate — counted from ingredient names
+        </p>
       </div>
 
-      {/* Categories covered */}
+      {/* The plants the week actually contained */}
       <CategoryGrid categoriesFound={categoriesFound} />
     </>
   );
@@ -953,65 +944,34 @@ function ReportSummary({
   totalIngredients: number;
   categoriesFound: Set<PlantCategory>;
 }) {
-  const isComplete = plantCount >= WEEKLY_PLANT_TARGET;
-  const pct = Math.min((plantCount / WEEKLY_PLANT_TARGET) * 100, 100);
-
+  // Lead with the number of ingredients in the selected week. Keep the same
+  // three sourced counts and their existing meanings; the plant count remains
+  // visible but is not the headline while its register entry is being reconciled.
   return (
-    <div className="rounded-2xl border border-border/50 bg-background overflow-hidden">
-      <div className="px-5 py-4 grid grid-cols-3 divide-x divide-border/40">
-        <div className="pr-4">
-          <p className="text-[10px] font-medium text-muted-foreground/50 uppercase tracking-wide mb-1">
-            Plants
-          </p>
-          <p
-            className={`text-xl font-bold tabular-nums ${
-              isComplete ? "text-emerald-600 dark:text-emerald-400" : "text-foreground"
-            }`}
-          >
-            {plantCount}
-            <span className="text-sm font-normal text-muted-foreground/50 ml-1">
-              / {WEEKLY_PLANT_TARGET}
-            </span>
-          </p>
-          <div className="h-1 w-full bg-muted/40 rounded-full overflow-hidden mt-1.5">
-            <div
-              className={`h-full rounded-full transition-all ${
-                isComplete ? "bg-emerald-500" : pct >= 60 ? "bg-teal-500" : "bg-amber-400"
-              }`}
-              style={{ width: `${pct}%` }}
-            />
+    <Card className="overflow-hidden p-4 sm:p-5">
+      <div className="flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between">
+        <div>
+          <p className="text-sm font-medium text-muted-foreground">Distinct ingredients this week</p>
+          <p className="mt-1 text-numeric tabular-nums text-foreground">{totalIngredients}</p>
+        </div>
+        <div className="grid grid-cols-2 gap-x-6 gap-y-3 border-t border-border/50 pt-3 sm:min-w-[18rem] sm:border-l sm:border-t-0 sm:pl-6 sm:pt-0">
+          <div>
+            <p className="text-xs text-muted-foreground">Plants</p>
+            <p className="mt-1 text-lg font-medium tabular-nums text-foreground">{plantCount}</p>
+          </div>
+          <div>
+            <p className="text-xs text-muted-foreground">Plant categories</p>
+            <p className="mt-1 text-lg font-medium tabular-nums text-foreground">{categoriesFound.size}</p>
           </div>
         </div>
-        <div className="px-4">
-          <p className="text-[10px] font-medium text-muted-foreground/50 uppercase tracking-wide mb-1">
-            Ingredients
-          </p>
-          <p className="text-xl font-bold tabular-nums">{totalIngredients}</p>
-          <p className="text-[11px] text-muted-foreground/45 mt-1">this week</p>
-        </div>
-        <div className="pl-4">
-          <p className="text-[10px] font-medium text-muted-foreground/50 uppercase tracking-wide mb-1">
-            Plant Categories
-          </p>
-          <p className="text-xl font-bold tabular-nums">
-            {categoriesFound.size}
-            <span className="text-sm font-normal text-muted-foreground/50 ml-1">
-              / {CATEGORY_ORDER.length}
-            </span>
-          </p>
-          <p className="text-[11px] text-muted-foreground/45 mt-1">covered</p>
-        </div>
       </div>
-    </div>
+    </Card>
   );
 }
 
 // ─── Main component ───────────────────────────────────────────────────────────
 
-export function PlantDiversityReport({ weekMeals }: PlantDiversityReportProps) {
-  const [expandedKeys, setExpandedKeys] = useState<Set<string>>(new Set());
-  const [sortKey, setSortKey] = useState<SortKey>("category");
-
+export function useWeekFoodRows(weekMeals: WeekMealEntry[]) {
   // Collect all ingredient keys: week-meal rows + static suggestion names.
   // Single deduplicated set fed to the WS0 batch lookup.
   const allLookupKeys = useMemo(() => {
@@ -1020,12 +980,6 @@ export function PlantDiversityReport({ weekMeals }: PlantDiversityReportProps) {
       for (const raw of meal.ingredients) {
         if (!raw.trim()) continue;
         const key = getDisplayKey(raw);
-        if (key) keys.add(key);
-      }
-    }
-    for (const suggestions of Object.values(CATEGORY_SUGGESTIONS)) {
-      for (const name of suggestions) {
-        const key = normaliseForReuse(name);
         if (key) keys.add(key);
       }
     }
@@ -1050,6 +1004,17 @@ export function PlantDiversityReport({ weekMeals }: PlantDiversityReportProps) {
     staleTime: 10 * 60 * 1000,
   });
 
+  const result = useMemo(() => computeAllRows(weekMeals, ingredientKnowledge), [weekMeals, ingredientKnowledge]);
+  return {
+    ...result,
+    rows: [result.plantRows, result.meatRows, result.dairyRows, result.eggRows, result.otherRows].flat(),
+  };
+}
+
+export function PlantDiversityReport({ weekMeals }: PlantDiversityReportProps) {
+  const [expandedKeys, setExpandedKeys] = useState<Set<string>>(new Set());
+  const [sortKey, setSortKey] = useState<SortKey>("category");
+
   const {
     plantRows,
     meatRows,
@@ -1059,7 +1024,7 @@ export function PlantDiversityReport({ weekMeals }: PlantDiversityReportProps) {
     plantCount,
     totalIngredients,
     categoriesFound,
-  } = useMemo(() => computeAllRows(weekMeals, ingredientKnowledge), [weekMeals, ingredientKnowledge]);
+  } = useWeekFoodRows(weekMeals);
 
   // Sort within each section independently
   const sortedPlantRows  = useMemo(() => sortRows(plantRows,  sortKey), [plantRows,  sortKey]);
@@ -1094,13 +1059,13 @@ export function PlantDiversityReport({ weekMeals }: PlantDiversityReportProps) {
 
   if (!hasAnyIngredients) {
     return (
-      <div className="rounded-2xl border border-border/50 bg-background overflow-hidden">
+      <Card className="overflow-hidden">
         <div className="px-5 py-16 text-center">
           <p className="text-sm text-muted-foreground/50">
-            Your Nutrition Report will appear here once meals are added to your week.
+            Once your week has a few meals, the variety on your table will show here.
           </p>
         </div>
-      </div>
+      </Card>
     );
   }
 
@@ -1135,7 +1100,7 @@ export function PlantDiversityReport({ weekMeals }: PlantDiversityReportProps) {
         />
         {sortedPlantRows.length === 0 && (
           <div className="px-5 py-6 text-center text-sm text-muted-foreground/45 border-b border-border/30">
-            No plant-based ingredients found this week.
+            No plant-based ingredients on the table this week yet.
           </div>
         )}
       </SectionBlock>
@@ -1185,19 +1150,18 @@ export function PlantDiversityReport({ weekMeals }: PlantDiversityReportProps) {
       )}
 
       {/* Broaden Your Week — at the end (Stage 7) */}
-      <BroadenYourWeek categoriesFound={categoriesFound} knowledgeMap={ingredientKnowledge} />
 
       {/* Cross-link to Pantry */}
-      <div className="rounded-2xl border border-border/50 bg-background px-5 py-4">
+      <Card className="px-5 py-4">
         <Link
           href="/pantry?mode=explore"
           className="inline-flex items-center gap-2 text-xs font-medium text-emerald-700 dark:text-emerald-400 hover:underline"
           data-testid="link-explore-pantry"
         >
           <Compass className="h-3.5 w-3.5" />
-          Explore health benefits, nutrients and foods in your Pantry
+          Explore health benefits, nutrients and foods in your Larder
         </Link>
-      </div>
+      </Card>
 
       {/* Disclaimer */}
       <div className="px-1 space-y-1">

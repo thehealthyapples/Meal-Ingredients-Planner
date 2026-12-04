@@ -1,4 +1,5 @@
-import React, { useState, useMemo, useEffect } from "react";
+import React, { useState, useMemo } from "react";
+import { Skeleton } from "@/components/ui/skeleton";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useLocation } from "wouter";
 import { Button } from "@/components/ui/button";
@@ -6,9 +7,13 @@ import { Badge } from "@/components/ui/badge";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import {
+  AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent,
+  AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
+import {
   Loader2, Lock, Sparkles, DollarSign, HelpCircle, RefreshCw,
   ShoppingBasket, Pencil, Globe, Snowflake, Microscope, UtensilsCrossed,
-  Flame, Beef, Cookie, Droplets, Droplet, Wheat,
+  Flame, Beef, Cookie, Droplets, Droplet, Wheat, Repeat,
 } from "lucide-react";
 import { useToast } from "@/hooks/use-toast";
 import { apiRequest } from "@/lib/queryClient";
@@ -18,20 +23,7 @@ import { NutritionVarietyDots } from "@/components/nutrition-variety-chips";
 import { MealNutrientTags } from "@/components/nutrition-insights-panel";
 import type { Meal, Nutrition } from "@shared/schema";
 import type { SmartSuggestEntry, SmartSuggestResult } from "@/lib/planner-types";
-import { MealPreviewBubble, MealPreviewInline, useMealPreview, type PreviewItem } from "@/components/MealPreviewBubble";
-
-function useIsMobile() {
-  const [isMobile, setIsMobile] = useState(
-    () => typeof window !== "undefined" ? window.innerWidth < 768 : false,
-  );
-  useEffect(() => {
-    const mq = window.matchMedia("(max-width: 767px)");
-    const handler = (e: MediaQueryListEvent) => setIsMobile(e.matches);
-    mq.addEventListener("change", handler);
-    return () => mq.removeEventListener("change", handler);
-  }, []);
-  return isMobile;
-}
+import { MealPreviewInline, type PreviewItem } from "@/components/MealPreviewBubble";
 
 // ── UPF helpers ───────────────────────────────────────────────────────────────
 
@@ -63,17 +55,14 @@ interface SmartMealEntryCardProps {
   onRefresh: () => void;
   onExpandExplain: () => void;
   onNutritionRefresh: () => void;
-  onOpenPreview: (item: PreviewItem, el: HTMLElement) => void;
-  onScheduleClose: () => void;
-  isMobile: boolean;
 }
 
-function SmartMealEntryCard({ entry, meal, nutrition, nutritionLoading, locked, expanded, smartLoading, onLock, onRefresh, onExpandExplain, onNutritionRefresh, onOpenPreview, onScheduleClose, isMobile }: SmartMealEntryCardProps) {
+function SmartMealEntryCard({ entry, meal, nutrition, nutritionLoading, locked, expanded, smartLoading, onLock, onRefresh, onExpandExplain, onNutritionRefresh }: SmartMealEntryCardProps) {
   const { toast } = useToast();
   const qc = useQueryClient();
   const [, navigate] = useLocation();
   const [qty, setQty] = useState(1);
-  const [showMobilePreview, setShowMobilePreview] = useState(false);
+  const [showPreview, setShowPreview] = useState(false);
   const [hfExpanded, setHfExpanded] = useState(false);
   const mealId = !entry.candidate.isExternal ? Number(entry.candidate.id) : null;
   const key = `${entry.dayOfWeek}-${entry.slot}`;
@@ -85,7 +74,18 @@ function SmartMealEntryCard({ entry, meal, nutrition, nutritionLoading, locked, 
       return res.json();
     },
     onSuccess: () => { qc.invalidateQueries({ queryKey: ['/api/shopping-list'] }); toast({ title: "Added to basket" }); },
-    onError: () => toast({ title: "Failed to add", variant: "destructive" }),
+    onError: () => toast({ title: "Couldn't add that", description: "Try again in a moment.", variant: "destructive" }),
+  });
+
+  const addToFreezerMutation = useMutation({
+    mutationFn: async () => {
+      if (!mealId) throw new Error('No meal id');
+      const totalPortions = qty || meal?.servings || 1;
+      const res = await apiRequest('POST', '/api/freezer', { mealId, totalPortions, remainingPortions: totalPortions });
+      return res.json();
+    },
+    onSuccess: () => { qc.invalidateQueries({ queryKey: ['/api/freezer'] }); toast({ title: "Added to freezer" }); },
+    onError: () => toast({ title: "Couldn't add that to the freezer", description: "Try again in a moment.", variant: "destructive" }),
   });
 
   const analyzeMutation = useMutation({
@@ -149,19 +149,7 @@ function SmartMealEntryCard({ entry, meal, nutrition, nutritionLoading, locked, 
     <div className="flex flex-col">
       <div className="flex items-start gap-2 px-3 py-2.5">
         {/* Interactive area: image + info — hover/tap to preview */}
-        <div
-          role="button"
-          tabIndex={0}
-          className="flex items-start gap-2.5 flex-1 min-w-0 rounded-md cursor-pointer"
-          onClick={() => { if (isMobile) setShowMobilePreview(v => !v); }}
-          onMouseEnter={(e) => { if (!isMobile) onOpenPreview(previewItem, e.currentTarget); }}
-          onMouseLeave={() => { if (!isMobile) onScheduleClose(); }}
-          onFocus={(e) => { if (!isMobile) onOpenPreview(previewItem, e.currentTarget); }}
-          onBlur={() => { if (!isMobile) onScheduleClose(); }}
-          onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); setShowMobilePreview(v => !v); } }}
-          aria-label={`Preview ${entry.candidate.name}`}
-          aria-expanded={isMobile ? showMobilePreview : undefined}
-        >
+        <div className="flex items-start gap-2.5 flex-1 min-w-0 rounded-md">
           <div className="h-14 w-14 rounded-lg overflow-hidden bg-muted shrink-0 border flex items-center justify-center">
             {mealImg
               ? <img src={mealImg} alt={entry.candidate.name} className="h-full w-full object-cover" onError={(e) => { (e.target as HTMLImageElement).style.display = 'none'; }} />
@@ -172,6 +160,11 @@ function SmartMealEntryCard({ entry, meal, nutrition, nutritionLoading, locked, 
               <span className="text-xs font-medium text-muted-foreground capitalize">{entry.slot}</span>
               <span className="text-muted-foreground/40">·</span>
               <span className="text-xs text-muted-foreground">{sourceName}</span>
+              {entry.batchLeftoverOf && (
+                <Badge variant="outline" className="text-[10px] h-4 px-1 gap-0.5 border-blue-500/50 text-blue-600 dark:text-blue-400">
+                  <Repeat className="h-2.5 w-2.5" />Batch cook — {entry.batchLeftoverOf.day} dinner
+                </Badge>
+              )}
               {dietTypes.includes('vegetarian') && <Badge variant="outline" className="text-[10px] h-4 px-1 border-green-500/50 text-green-600 dark:text-green-400">Vegetarian</Badge>}
               {dietTypes.includes('vegan') && <Badge variant="outline" className="text-[10px] h-4 px-1 border-green-500/50 text-green-600 dark:text-green-400">Vegan</Badge>}
               {dietTypes.includes('gluten-free') && <Badge variant="outline" className="text-[10px] h-4 px-1 border-amber-500/50 text-amber-600 dark:text-amber-400">GF</Badge>}
@@ -180,16 +173,24 @@ function SmartMealEntryCard({ entry, meal, nutrition, nutritionLoading, locked, 
             <NutritionVarietyDots score={varietyScore} />
             <MealNutrientTags nutrients={nutrientTags} />
             {entry.candidate.householdFit && (() => {
-              const { compatibleCount, totalCount, memberChanges } = entry.candidate.householdFit;
-              const allFit = compatibleCount === totalCount;
+              const { memberChanges } = entry.candidate.householdFit;
+              // 2026-11-22 (owner-reported) — "Fits 0 of 2 household members" read
+              // as "neither of them can eat this" for a meal BOTH of them genuinely
+              // can eat, once a real substitution exists (courgetti for pasta,
+              // omit the cheese) — THA's core premise is the household eating the
+              // SAME meal together with individual swaps, not a compatibility
+              // headcount that makes an adaptable meal sound like a failed one.
+              // "Full abidance" / "Needs changes" names what's actually true:
+              // nothing to change, or exactly what to change and for whom (the
+              // expandable detail below already names it per person).
               const hasAdaptations = memberChanges.length > 0;
               return (
                 <div className="mt-0.5">
                   <div className="flex items-center gap-1 text-xs">
-                    {allFit ? (
-                      <span className="text-green-600 dark:text-green-400">✓ Fits all household members</span>
+                    {!hasAdaptations ? (
+                      <span className="text-green-600 dark:text-green-400">✓ Full abidance to your diet</span>
                     ) : (
-                      <span className="text-muted-foreground">⚠ Fits {compatibleCount} of {totalCount} household members</span>
+                      <span className="text-amber-600 dark:text-amber-400">⚠ Needs changes</span>
                     )}
                     {hasAdaptations && (
                       <button
@@ -201,9 +202,6 @@ function SmartMealEntryCard({ entry, meal, nutrition, nutritionLoading, locked, 
                       </button>
                     )}
                   </div>
-                  {hasAdaptations && (
-                    <p className="text-xs text-amber-600 dark:text-amber-400">Needs household adaptations</p>
-                  )}
                 </div>
               );
             })()}
@@ -216,6 +214,18 @@ function SmartMealEntryCard({ entry, meal, nutrition, nutritionLoading, locked, 
           </div>
         </div>
         <div className="flex flex-col gap-1 shrink-0">
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            className="h-7 px-2 text-xs"
+            onClick={() => setShowPreview(true)}
+            aria-expanded={showPreview}
+            aria-controls={`smart-preview-${key}`}
+            data-testid={`button-preview-${key}`}
+          >
+            Preview
+          </Button>
           <button onClick={onRefresh} disabled={smartLoading} className="p-1.5 rounded-md text-muted-foreground hover:text-foreground hover:bg-accent/40 transition-colors disabled:opacity-40" title="Get a different meal for this slot" data-testid={`button-refresh-${key}`}>
             <RefreshCw className="h-3.5 w-3.5" />
           </button>
@@ -231,7 +241,7 @@ function SmartMealEntryCard({ entry, meal, nutrition, nutritionLoading, locked, 
           {nutritionLoading && !nutritionItems.length ? (
             <div className="grid grid-cols-3 gap-1">
               {[...Array(6)].map((_, i) => (
-                <div key={i} className="h-5 rounded-md bg-muted animate-pulse" />
+                <Skeleton key={i} className="h-5" />
               ))}
             </div>
           ) : nutritionItems.length > 0 ? (
@@ -287,7 +297,7 @@ function SmartMealEntryCard({ entry, meal, nutrition, nutritionLoading, locked, 
             <Tooltip>
               <TooltipTrigger asChild>
                 <a href={sourceUrl} target="_blank" rel="noopener noreferrer" onClick={(e) => e.stopPropagation()} data-testid={`link-recipe-${key}`}>
-                  <Button size="icon" variant="ghost" className="h-7 w-7" asChild><span><Globe className="h-4 w-4" /></span></Button>
+                  <Button size="icon" variant="ghost" className="h-7 w-7" aria-label="View the original recipe" asChild><span><Globe className="h-4 w-4" /></span></Button>
                 </a>
               </TooltipTrigger>
               <TooltipContent><p className="text-xs">View original recipe</p></TooltipContent>
@@ -297,7 +307,7 @@ function SmartMealEntryCard({ entry, meal, nutrition, nutritionLoading, locked, 
           {mealId && (
             <Tooltip>
               <TooltipTrigger asChild>
-                <Button size="icon" variant="ghost" className="h-7 w-7" onClick={() => navigate(`/meals/${mealId}`)} data-testid={`button-edit-${key}`}>
+                <Button size="icon" variant="ghost" className="h-7 w-7" aria-label="View and edit this recipe" onClick={() => navigate(`/meals/${mealId}`)} data-testid={`button-edit-${key}`}>
                   <Pencil className="h-4 w-4" />
                 </Button>
               </TooltipTrigger>
@@ -308,7 +318,7 @@ function SmartMealEntryCard({ entry, meal, nutrition, nutritionLoading, locked, 
           {mealId && (
             <Tooltip>
               <TooltipTrigger asChild>
-                <Button size="icon" variant="ghost" className="h-7 w-7" onClick={() => addToListMutation.mutate()} disabled={addToListMutation.isPending} data-testid={`button-basket-${key}`}>
+                <Button size="icon" variant="ghost" className="h-7 w-7" aria-label="Add to basket" onClick={() => addToListMutation.mutate()} disabled={addToListMutation.isPending} data-testid={`button-basket-${key}`}>
                   {addToListMutation.isPending ? <Loader2 className="h-4 w-4 animate-spin" /> : <ShoppingBasket className="h-4 w-4" />}
                 </Button>
               </TooltipTrigger>
@@ -319,7 +329,7 @@ function SmartMealEntryCard({ entry, meal, nutrition, nutritionLoading, locked, 
           {mealId && (
             <Tooltip>
               <TooltipTrigger asChild>
-                <Button size="icon" variant="ghost" className="h-7 w-7" onClick={() => analyzeMutation.mutate()} disabled={analyzeMutation.isPending} data-testid={`button-analyse-${key}`}>
+                <Button size="icon" variant="ghost" className="h-7 w-7" aria-label="Analyse nutrition" onClick={() => analyzeMutation.mutate()} disabled={analyzeMutation.isPending} data-testid={`button-analyse-${key}`}>
                   {analyzeMutation.isPending ? <Loader2 className="h-4 w-4 animate-spin" /> : <Microscope className="h-4 w-4" />}
                 </Button>
               </TooltipTrigger>
@@ -330,8 +340,8 @@ function SmartMealEntryCard({ entry, meal, nutrition, nutritionLoading, locked, 
           {isFreezerEligible && mealId && (
             <Tooltip>
               <TooltipTrigger asChild>
-                <Button size="icon" variant="ghost" className="h-7 w-7 text-blue-400" data-testid={`button-freeze-${key}`}>
-                  <Snowflake className="h-4 w-4" />
+                <Button size="icon" variant="ghost" className="h-7 w-7 text-blue-400" aria-label="Add to freezer" onClick={() => addToFreezerMutation.mutate()} disabled={addToFreezerMutation.isPending} data-testid={`button-freeze-${key}`}>
+                  {addToFreezerMutation.isPending ? <Loader2 className="h-4 w-4 animate-spin" /> : <Snowflake className="h-4 w-4" />}
                 </Button>
               </TooltipTrigger>
               <TooltipContent><p className="text-xs">Add to freezer</p></TooltipContent>
@@ -351,9 +361,35 @@ function SmartMealEntryCard({ entry, meal, nutrition, nutritionLoading, locked, 
         )}
       </div>
 
+      {/* PLAN1's evidence trail, surfaced (PLAN2 activation).
+
+          `reasons` are DERIVED from `evidence` and capped at six; the trail itself is
+          uncapped and carries the `source` — the named owner each sentence was read
+          from. That field has been on the wire since PLAN1 shipped with ZERO readers,
+          so the household saw the claim and never the citation, and any reason ranked
+          seventh or lower was composed server-side and then dropped on the floor.
+
+          Nothing new is computed here. This renders what the server already sent.
+          `evidence` is optional by contract — sessions generated before PLAN1 carry
+          `reasons` without a trail — so the reasons list stays the primary render and
+          the trail is additive. */}
       {expanded && entry.explanation && (
         <div className="px-3 pb-3 text-xs text-muted-foreground space-y-0.5 bg-muted/20 border-t pt-2">
           {entry.explanation.reasons.map((r, i) => <p key={i}>• {r}</p>)}
+
+          {entry.explanation.evidence && entry.explanation.evidence.length > 0 && (
+            <div className="pt-2 mt-1.5 border-t border-border/40 space-y-1" data-testid={`evidence-trail-${key}`}>
+              <p className="text-[11px] uppercase tracking-wide text-muted-foreground/70">
+                What this was read from
+              </p>
+              {entry.explanation.evidence.map((e, i) => (
+                <p key={i} className="text-[11px] leading-snug">
+                  <span className="text-foreground/70">{e.source}</span>
+                  <span className="text-muted-foreground/60"> — {e.detail}</span>
+                </p>
+              ))}
+            </div>
+          )}
         </div>
       )}
 
@@ -368,12 +404,11 @@ function SmartMealEntryCard({ entry, meal, nutrition, nutritionLoading, locked, 
         </div>
       )}
 
-      {isMobile && showMobilePreview && (
+      {showPreview && (
         <MealPreviewInline
+          id={`smart-preview-${key}`}
           item={previewItem}
-          onAction={mealId ? () => { setShowMobilePreview(false); navigate(`/meals/${mealId}`); } : undefined}
-          actionLabel={mealId ? "View recipe" : undefined}
-          onDismiss={() => setShowMobilePreview(false)}
+          onDismiss={() => setShowPreview(false)}
           showAllIngredients
         />
       )}
@@ -394,9 +429,12 @@ export interface SmartReviewPanelContentProps {
   smartLoading: boolean;
   mealById: Map<number, Meal>;
   activeWeek: string;
+  /** 2026-11-22 — "this week" / "next week" / the dated range, never the raw
+   *  internal week ordinal (see weekly-planner-page.tsx's computation). */
+  activeWeekLabel: string;
   toggleLockEntry: (key: string) => void;
   regenerateSingleEntry: (entry: SmartSuggestEntry) => void;
-  applySmartSuggestion: () => void;
+  applySmartSuggestion: (mode: "add" | "replace") => void;
   runSmartSuggest: (preserveLocks?: boolean) => void;
   setNutritionFetchTick: React.Dispatch<React.SetStateAction<number>>;
   onCancel: () => void;
@@ -415,6 +453,7 @@ export function SmartReviewPanelContent({
   smartLoading,
   mealById,
   activeWeek,
+  activeWeekLabel,
   toggleLockEntry,
   regenerateSingleEntry,
   applySmartSuggestion,
@@ -424,15 +463,10 @@ export function SmartReviewPanelContent({
   restoredFromSession,
   onDismissRestoreBanner,
 }: SmartReviewPanelContentProps) {
-  const isMobile = useIsMobile();
-  const { previewItem, previewAnchor, openPreview, scheduleClose, cancelClose, closePreview } = useMealPreview();
-
-  useEffect(() => {
-    if (!previewItem) return;
-    const handler = (e: KeyboardEvent) => { if (e.key === "Escape") closePreview(); };
-    document.addEventListener("keydown", handler);
-    return () => document.removeEventListener("keydown", handler);
-  }, [previewItem, closePreview]);
+  // 2026-11-22 — apply used to fire immediately and stack onto whatever was
+  // already on the week (the planner allows multiple items per slot), which is
+  // why a second "Apply" could look like nothing happened. Ask first.
+  const [applyConfirmOpen, setApplyConfirmOpen] = useState(false);
 
   if (!smartResult) return null;
 
@@ -502,9 +536,6 @@ export function SmartReviewPanelContent({
                     onRefresh={() => regenerateSingleEntry(entry)}
                     onExpandExplain={() => setExpandedExplanation(expandedExplanation === exKey ? null : exKey)}
                     onNutritionRefresh={() => setNutritionFetchTick(t => t + 1)}
-                    onOpenPreview={openPreview}
-                    onScheduleClose={scheduleClose}
-                    isMobile={isMobile}
                   />
                 );
               })}
@@ -531,15 +562,15 @@ export function SmartReviewPanelContent({
           {smartLoading ? <Loader2 className="h-3.5 w-3.5 mr-1 animate-spin" /> : <Sparkles className="h-3.5 w-3.5 mr-1" />}
           Regenerate
         </Button>
-        <Button
+        <Button variant="default"
           size="sm"
           className="w-full"
-          onClick={applySmartSuggestion}
+          onClick={() => setApplyConfirmOpen(true)}
           disabled={applyingSmartPlan}
           data-testid="button-smart-apply"
         >
           {applyingSmartPlan ? <Loader2 className="h-3.5 w-3.5 mr-1 animate-spin" /> : null}
-          Apply to Week {activeWeek}
+          Apply to {activeWeekLabel}
         </Button>
         <Button
           variant="ghost"
@@ -552,15 +583,35 @@ export function SmartReviewPanelContent({
         </Button>
       </div>
 
-      {!isMobile && previewItem && previewAnchor && (
-        <MealPreviewBubble
-          item={previewItem}
-          anchor={previewAnchor}
-          onMouseEnter={cancelClose}
-          onMouseLeave={scheduleClose}
-          showAllIngredients
-        />
-      )}
+      <AlertDialog open={applyConfirmOpen} onOpenChange={setApplyConfirmOpen}>
+        <AlertDialogContent data-testid="dialog-smart-apply-mode">
+          <AlertDialogHeader>
+            <AlertDialogTitle>Apply to {activeWeekLabel}</AlertDialogTitle>
+            <AlertDialogDescription>
+              {activeWeekLabel} may already have meals planned. Add these suggestions
+              alongside what's already there, or clear {activeWeekLabel} first so only
+              this new plan remains?
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter className="flex-col sm:flex-row gap-2">
+            <AlertDialogCancel data-testid="button-smart-apply-mode-cancel">Cancel</AlertDialogCancel>
+            <AlertDialogAction
+              onClick={() => { setApplyConfirmOpen(false); applySmartSuggestion("add"); }}
+              data-testid="button-smart-apply-mode-add"
+            >
+              Add alongside existing
+            </AlertDialogAction>
+            <AlertDialogAction
+              onClick={() => { setApplyConfirmOpen(false); applySmartSuggestion("replace"); }}
+              className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
+              data-testid="button-smart-apply-mode-replace"
+            >
+              Clear {activeWeekLabel} first
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
     </div>
   );
 }

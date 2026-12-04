@@ -10,6 +10,7 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "
 import { Skeleton } from "@/components/ui/skeleton";
 import { apiRequest } from "@/lib/queryClient";
 import { useToast } from "@/hooks/use-toast";
+import { useTrackedMutation } from "@/hooks/use-tracked-mutation";
 import {
   Sparkles, Loader2, Trash2, Pencil, RefreshCw, Check, X,
   Plus, ChevronDown, ChevronRight, LayoutGrid, Camera,
@@ -104,7 +105,7 @@ function TemplatePreview({ templateId, importMode, onImport, isImporting, canImp
       <div className="flex items-center justify-between mb-3">
         <span className="text-sm text-muted-foreground">{template?.items.length || 0} meals across 6 weeks</span>
         {canImport && (
-          <Button
+          <Button variant="default"
             size="sm"
             onClick={() => onImport({ type: "all" })}
             disabled={isImporting}
@@ -249,7 +250,10 @@ export function TemplatesPanel({ open, onClose, user, inline }: TemplatePanelPro
   const privateCount = myTemplates.length;
   const atFreeLimit = !hasPremium && privateCount >= maxFree;
 
-  const importMutation = useMutation({
+  // PX1-W0 (fnd-px-technical-errors-to-household): the failure toast forwarded
+  // err.message, so a failed import told the household "500: Internal Server Error".
+  // Declared copy only now; the error itself is logged for us.
+  const importMutation = useTrackedMutation({
     mutationFn: async ({ templateId, scope }: { templateId: string; scope: { type: "all" | "week" | "day" | "meal"; weekNumber?: number; dayOfWeek?: number; mealSlot?: string } }) => {
       const res = await apiRequest("POST", `/api/plan-templates/${templateId}/import`, {
         scope: scope.type,
@@ -260,20 +264,23 @@ export function TemplatesPanel({ open, onClose, user, inline }: TemplatePanelPro
       });
       if (!res.ok) {
         const err = await res.json();
-        throw new Error(err.message || "Import failed");
+        throw new Error(err.message || "We couldn't import this plan.");
       }
       return res.json();
     },
-    onSuccess: (data) => {
+    feedback: {
+      success: "Plan imported",
+      successDescription: (data) =>
+        `Added ${data.createdCount} meals, updated ${data.updatedCount}, skipped ${data.skippedCount}.`,
+      failure: "Couldn't import this plan",
+      failureDescription: "The plan hasn't been added. Have a look at your week, then please try again.",
+    },
+    onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["/api/planner/full"] });
-      toast({
-        title: "Plan imported",
-        description: `Added ${data.createdCount} meals, updated ${data.updatedCount}, skipped ${data.skippedCount}.`,
-      });
       setImportingId(null);
     },
-    onError: (err: Error) => {
-      toast({ title: "Import failed", description: err.message, variant: "destructive" });
+    onError: (err) => {
+      console.error("[templates:import-plan]", err);
       setImportingId(null);
     },
   });
@@ -283,7 +290,9 @@ export function TemplatesPanel({ open, onClose, user, inline }: TemplatePanelPro
     importMutation.mutate({ templateId, scope });
   };
 
-  const saveTemplateMutation = useMutation({
+  // PX1-W0 (fnd-px-technical-errors-to-household): the failure toast forwarded
+  // err.message (the raw response body). Declared copy only now.
+  const saveTemplateMutation = useTrackedMutation({
     mutationFn: async () => {
       const res = await fetch("/api/plan-templates/mine", {
         method: "POST",
@@ -297,15 +306,20 @@ export function TemplatesPanel({ open, onClose, user, inline }: TemplatePanelPro
       }
       return res.json();
     },
-    onSuccess: (data) => {
+    feedback: {
+      success: "Template saved",
+      successDescription: (data) => data.name,
+      failure: "Couldn't save this template",
+      failureDescription: "Your plan is still in the planner, so nothing is lost. Please try again.",
+    },
+    onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["/api/plan-templates/library"] });
-      toast({ title: "Template saved", description: data.name });
       setSaveDialogOpen(false);
       setSaveName("");
       setSaveDescription("");
     },
-    onError: (err: Error) => {
-      toast({ title: "Couldn't save template", description: err.message, variant: "destructive" });
+    onError: (err) => {
+      console.error("[templates:save-template]", err);
     },
   });
 
@@ -320,7 +334,7 @@ export function TemplatesPanel({ open, onClose, user, inline }: TemplatePanelPro
       setEditingId(null);
       toast({ title: "Template updated" });
     },
-    onError: () => toast({ title: "Failed to update", variant: "destructive" }),
+    onError: () => toast({ title: "Couldn't update the template", description: "Try again in a moment.", variant: "destructive" }),
   });
 
   const deleteMutation = useMutation({
@@ -333,7 +347,7 @@ export function TemplatesPanel({ open, onClose, user, inline }: TemplatePanelPro
       setDeleteConfirmId(null);
       toast({ title: "Template deleted" });
     },
-    onError: () => toast({ title: "Failed to delete", variant: "destructive" }),
+    onError: () => toast({ title: "Couldn't delete the template", description: "It's still here — try again.", variant: "destructive" }),
   });
 
   const reSnapshotMutation = useMutation({
@@ -369,7 +383,7 @@ export function TemplatesPanel({ open, onClose, user, inline }: TemplatePanelPro
       setAdminNewDesc("");
       toast({ title: "Template created as draft" });
     },
-    onError: () => toast({ title: "Failed to create", variant: "destructive" }),
+    onError: () => toast({ title: "Couldn't create the template", description: "Try again in a moment.", variant: "destructive" }),
   });
 
   const adminSnapshotMutation = useMutation({
@@ -400,7 +414,7 @@ export function TemplatesPanel({ open, onClose, user, inline }: TemplatePanelPro
       qc.invalidateQueries({ queryKey: ["/api/plan-templates/library"] });
       toast({ title: "Template updated" });
     },
-    onError: () => toast({ title: "Couldn't update template", description: "Something went wrong - try again", variant: "destructive" }),
+    onError: () => toast({ title: "Couldn't update the template", description: "Try again in a moment.", variant: "destructive" }),
   });
 
   const renderGlobalTemplateCard = (t: MealPlanTemplate) => {
@@ -410,7 +424,20 @@ export function TemplatesPanel({ open, onClose, user, inline }: TemplatePanelPro
 
     return (
       <div key={t.id} className={`border rounded-lg overflow-hidden transition-colors ${isSelected ? "border-primary" : "border-border"}`} data-testid={`card-template-${t.id}`}>
-        <div className="p-3 cursor-pointer" onClick={() => setSelectedGlobalId(isSelected ? null : t.id)}>
+        <div
+          className="p-3 cursor-pointer"
+          role="button"
+          tabIndex={0}
+          aria-expanded={isSelected}
+          aria-label={`Select plan ${t.name}`}
+          onClick={() => setSelectedGlobalId(isSelected ? null : t.id)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              setSelectedGlobalId(isSelected ? null : t.id);
+            }
+          }}
+        >
           <div className="flex items-start justify-between gap-2">
             <div className="flex-1 min-w-0">
               <div className="flex items-center gap-1.5 flex-wrap">
@@ -518,13 +545,27 @@ export function TemplatesPanel({ open, onClose, user, inline }: TemplatePanelPro
       <div key={t.id} className={`border rounded-lg overflow-hidden transition-colors ${isSelected ? "border-primary" : "border-border"}`} data-testid={`card-template-${t.id}`}>
         <div className="p-3">
           <div className="flex items-start justify-between gap-2">
-            <div className="flex-1 min-w-0 cursor-pointer" onClick={() => !isEditing && setSelectedPrivateId(isSelected ? null : t.id)}>
+            <div
+              className="flex-1 min-w-0 cursor-pointer"
+              role="button"
+              tabIndex={0}
+              aria-expanded={isSelected}
+              aria-label={`Select plan ${t.name}`}
+              onClick={() => !isEditing && setSelectedPrivateId(isSelected ? null : t.id)}
+              onKeyDown={(e) => {
+                if (isEditing) return;
+                if (e.key === "Enter" || e.key === " ") {
+                  e.preventDefault();
+                  setSelectedPrivateId(isSelected ? null : t.id);
+                }
+              }}
+            >
               {isEditing ? (
                 <div className="space-y-1.5" onClick={e => e.stopPropagation()}>
                   <Input className="h-7 text-sm" value={editName} onChange={e => setEditName(e.target.value)} placeholder="Template name" />
                   <Input className="h-7 text-sm" value={editDescription} onChange={e => setEditDescription(e.target.value)} placeholder="Description (optional)" />
                   <div className="flex gap-1">
-                    <Button size="sm" className="h-6 text-xs" onClick={() => updateMutation.mutate({ id: t.id, name: editName, description: editDescription })} disabled={updateMutation.isPending}>Save</Button>
+                    <Button variant="default" size="sm" className="h-6 text-xs" onClick={() => updateMutation.mutate({ id: t.id, name: editName, description: editDescription })} disabled={updateMutation.isPending}>Save</Button>
                     <Button size="sm" variant="outline" className="h-6 text-xs" onClick={() => setEditingId(null)}>Cancel</Button>
                   </div>
                 </div>
@@ -543,6 +584,7 @@ export function TemplatesPanel({ open, onClose, user, inline }: TemplatePanelPro
               <div className="flex items-center gap-0.5 shrink-0">
                 <Button size="icon" variant="ghost" className="h-6 w-6"
                   onClick={() => { setEditingId(t.id); setEditName(t.name); setEditDescription(t.description ?? ""); }}
+                  aria-label={`Rename the plan template “${t.name}”`}
                   data-testid={`button-edit-template-${t.id}`}
                 >
                   <Pencil className="h-3 w-3" />
@@ -557,6 +599,7 @@ export function TemplatesPanel({ open, onClose, user, inline }: TemplatePanelPro
                 </Button>
                 <Button size="icon" variant="ghost" className="h-6 w-6 text-destructive"
                   onClick={() => setDeleteConfirmId(t.id)}
+                  aria-label={`Delete the plan template “${t.name}”`}
                   data-testid={`button-delete-template-${t.id}`}
                 >
                   <Trash2 className="h-3 w-3" />
@@ -725,7 +768,7 @@ export function TemplatesPanel({ open, onClose, user, inline }: TemplatePanelPro
           </div>
           <DialogFooter>
             <Button variant="outline" onClick={() => setSaveDialogOpen(false)}>Cancel</Button>
-            <Button
+            <Button variant="default"
               onClick={() => saveTemplateMutation.mutate()}
               disabled={!saveName.trim() || saveTemplateMutation.isPending}
               data-testid="button-confirm-save-template"
@@ -778,7 +821,7 @@ export function TemplatesPanel({ open, onClose, user, inline }: TemplatePanelPro
           </div>
           <DialogFooter>
             <Button variant="outline" onClick={() => setAdminCreateOpen(false)}>Cancel</Button>
-            <Button
+            <Button variant="default"
               onClick={() => adminCreateMutation.mutate()}
               disabled={!adminNewName.trim() || adminCreateMutation.isPending}
               data-testid="button-create-global-template"
