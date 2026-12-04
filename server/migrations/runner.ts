@@ -817,6 +817,13 @@ const MIGRATIONS: Migration[] = [
   CONSTRAINT "user_preferences_pkey" PRIMARY KEY (id),
   CONSTRAINT "user_preferences_user_id_unique" UNIQUE (user_id)
 )`,
+      // companion_personality was added to this migration's table-creation SQL above (this
+      // same migration) but never given a matching ALTER TABLE -- same class as
+      // meals.acquisition_* just below and a no-op on any database where user_preferences
+      // already existed. Confirmed live: production's GET /api/profile crashed with "column
+      // \"companion_personality\" does not exist" immediately after today's hotfix deploy,
+      // reproduced directly against production's database before this fix.
+      `ALTER TABLE user_preferences ADD COLUMN IF NOT EXISTS companion_personality TEXT NOT NULL DEFAULT 'companion'`,
       `CREATE TABLE IF NOT EXISTS "user_streaks" (
   "id" serial NOT NULL,
   "user_id" integer NOT NULL,
@@ -4028,6 +4035,21 @@ const MIGRATIONS: Migration[] = [
     id: "2026-12-03_know_nutrients_family_column",
     statements: [
       `ALTER TABLE knowledge_nutrients ADD COLUMN IF NOT EXISTS family TEXT`,
+    ],
+  },
+
+  // conversation_turns.fallback_state (INT39, shared/schema.ts + conversation-store.ts) was
+  // applied to dev/staging only via scripts/apply-companion-goal-columns.ts -- a one-off ad-hoc
+  // DDL script that explicitly refuses to run against production (guardAdHocDdl) -- and was
+  // never added to this reviewed migration chain. conversation-gateway.ts's appendTurn() writes
+  // this column unconditionally on every single Companion turn (user and assistant), so on
+  // production this was failing every Companion chat exchange with "column \"fallback_state\"
+  // does not exist", confirmed via the same production column audit that caught the
+  // user_preferences.companion_personality gap above.
+  {
+    id: "2026-12-04_int39_conversation_turns_fallback_state",
+    statements: [
+      `ALTER TABLE conversation_turns ADD COLUMN IF NOT EXISTS fallback_state TEXT`,
     ],
   },
 
