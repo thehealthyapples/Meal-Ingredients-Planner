@@ -1604,7 +1604,7 @@ entityRefs must ONLY contain items that appear in the context data above with a 
       severity: "error",
       outcome: "error",
       durationMs: Date.now() - generationStarted,
-      metadata: { model: llmProvider.modelName, personalityId },
+      metadata: { model: llmProvider.modelName, personalityId, errInfo },
       ...obs,
     });
     recordObservation({
